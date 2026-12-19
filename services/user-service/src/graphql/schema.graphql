@@ -154,6 +154,11 @@ input InviteMemberInput {
   role: AccountRole!
 }
 
+input RevokeInvitationInput {
+  accountId: ID!
+  invitationId: ID!
+}
+
 input ChangeMemberRoleInput {
   accountId: ID!
   userId: ID!
@@ -200,6 +205,11 @@ type InviteMemberPayload {
   userErrors: [UserError!]!
 }
 
+type RevokeInvitationPayload {
+  invitation: Invitation
+  userErrors: [UserError!]!
+}
+
 type AcceptInvitationPayload {
   account: Account
   role: AccountRole
@@ -240,6 +250,7 @@ type Mutation {
     input: CreateOrganizerAccountInput!
   ): CreateOrganizerAccountPayload!
   inviteMember(input: InviteMemberInput!): InviteMemberPayload!
+  revokeInvitation(input: RevokeInvitationInput!): RevokeInvitationPayload!
   acceptInvitation(token: String!): AcceptInvitationPayload!
   changeMemberRole(input: ChangeMemberRoleInput!): MemberPayload!
   removeMember(input: RemoveMemberInput!): RemoveMemberPayload!

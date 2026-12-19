@@ -419,6 +419,7 @@ type Mutation
   updateBillingAddress(input: BillingAddressInput!): BillingAddress! @join__field(graph: USERS)
   createOrganizerAccount(input: CreateOrganizerAccountInput!): CreateOrganizerAccountPayload! @join__field(graph: USERS)
   inviteMember(input: InviteMemberInput!): InviteMemberPayload! @join__field(graph: USERS)
+  revokeInvitation(input: RevokeInvitationInput!): RevokeInvitationPayload! @join__field(graph: USERS)
   acceptInvitation(token: String!): AcceptInvitationPayload! @join__field(graph: USERS)
   changeMemberRole(input: ChangeMemberRoleInput!): MemberPayload! @join__field(graph: USERS)
   removeMember(input: RemoveMemberInput!): RemoveMemberPayload! @join__field(graph: USERS)
@@ -665,6 +666,20 @@ input RequestRefundInput
 {
   orderId: ID!
   reason: String!
+}
+
+input RevokeInvitationInput
+  @join__type(graph: USERS)
+{
+  accountId: ID!
+  invitationId: ID!
+}
+
+type RevokeInvitationPayload
+  @join__type(graph: USERS)
+{
+  invitation: Invitation
+  userErrors: [UserError!]!
 }
 
 type SavedEventConnection

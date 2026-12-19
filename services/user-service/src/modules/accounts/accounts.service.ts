@@ -247,6 +247,39 @@ export class AccountsService {
     });
   }
 
+  // Revoking needs the same standing as inviting: account.manage_team, and a
+  // role no higher than the actor's own. A pending invitation only.
+  revokeInvitation(
+    accountId: string,
+    actorUserId: string,
+    invitationId: string,
+  ): Promise<Invitation> {
+    this.requireUuid(accountId);
+    this.requireUuid(invitationId);
+    return this.repository.withLockedAccount(accountId, async (repo) => {
+      const actor = await this.requireTeamManager(repo, accountId, actorUserId);
+      const found = await repo.findInvitation(accountId, invitationId);
+      if (!found) throw new NotFoundException("Invitation not found");
+      this.requireCanGrant(actor.role, found.role as Roles);
+      const result = await repo.revokeInvitation(accountId, invitationId);
+      if (result.outcome === "NOT_FOUND") {
+        throw new NotFoundException("Invitation not found");
+      }
+      if (result.outcome === "NOT_PENDING") {
+        throw new ConflictException("Only a pending invitation can be revoked");
+      }
+      await repo.audit({
+        actorUserId,
+        actorAccountId: accountId,
+        action: "invitation.revoked",
+        resource: `account:${accountId}`,
+        before: { invitationId, status: "PENDING" },
+        after: { invitationId, status: "REVOKED", role: found.role },
+      });
+      return result.invitation;
+    });
+  }
+
   async acceptInvitation(
     token: string,
     userId: string,

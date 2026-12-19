@@ -314,12 +314,64 @@ export class AccountsRepository {
     return invitation;
   }
 
+  async findInvitation(
+    accountId: string,
+    invitationId: string,
+  ): Promise<Invitation | undefined> {
+    const [invitation] = await this.db
+      .select()
+      .from(invitations)
+      .where(
+        and(
+          eq(invitations.id, invitationId),
+          eq(invitations.accountId, accountId),
+        ),
+      );
+    return invitation;
+  }
+
   listInvitationsCreatedBy(userId: string): Promise<Invitation[]> {
     return this.db
       .select()
       .from(invitations)
       .where(eq(invitations.createdBy, userId))
       .orderBy(desc(invitations.createdAt), invitations.id);
+  }
+
+  // Locks the invitation row, the same row acceptInvitation locks, so a revoke
+  // and an accept of the same invitation are serialised: whichever commits
+  // first decides, and a revoked invitation can never be accepted afterwards.
+  // Scoped to the account, so another account's invitation reads as not found.
+  async revokeInvitation(
+    accountId: string,
+    invitationId: string,
+  ): Promise<
+    | { outcome: "REVOKED"; invitation: Invitation }
+    | { outcome: "NOT_FOUND" }
+    | { outcome: "NOT_PENDING" }
+  > {
+    return this.db.transaction(async (tx) => {
+      const [invitation] = await tx
+        .select()
+        .from(invitations)
+        .where(
+          and(
+            eq(invitations.id, invitationId),
+            eq(invitations.accountId, accountId),
+          ),
+        )
+        .for("update");
+      if (!invitation) return { outcome: "NOT_FOUND" as const };
+      if (invitation.status !== "PENDING") {
+        return { outcome: "NOT_PENDING" as const };
+      }
+      const [revoked] = await tx
+        .update(invitations)
+        .set({ status: "REVOKED" })
+        .where(eq(invitations.id, invitation.id))
+        .returning();
+      return { outcome: "REVOKED" as const, invitation: revoked };
+    });
   }
 
   // The invitation row is locked, so two people opening the same link cannot

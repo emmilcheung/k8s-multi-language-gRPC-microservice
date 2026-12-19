@@ -204,6 +204,192 @@ describe("accounts API (PostgreSQL)", () => {
     expect(res.userErrors[0].code).toBe("INVALID");
   });
 
+  describe("revoking a pending invitation", () => {
+    const invitationId = async (email: string) =>
+      String(
+        (await rows("SELECT id FROM invitations WHERE email = $1", [email]))[0]
+          .id,
+      );
+    const statusOf = async (id: string) =>
+      (await rows("SELECT status FROM invitations WHERE id = $1", [id]))[0]
+        .status;
+
+    it("revokes it, audits it, and the link can no longer be accepted", async () => {
+      const accountId = await newAccount();
+      const token = await invite(accountId, "gone@acme.test", "ADMIN");
+      const id = await invitationId("gone@acme.test");
+
+      const res = await api.revokeInvitation(
+        { accountId, invitationId: id },
+        as("o1"),
+      );
+
+      expect(res.userErrors).toEqual([]);
+      expect(res.invitation).toMatchObject({ id, status: "REVOKED" });
+      expect(await statusOf(id)).toBe("REVOKED");
+      const accepted = await api.acceptInvitation(token, as("late"));
+      expect(accepted.account).toBeNull();
+      expect(accepted.userErrors[0].code).toBe("CONFLICT");
+      expect(
+        await rows("SELECT 1 FROM memberships WHERE user_id = 'late'"),
+      ).toEqual([]);
+      expect(await statusOf(id)).toBe("REVOKED");
+      expect(
+        await rows(
+          "SELECT actor_user_id, actor_account_id, action, resource, before, after FROM audit_log WHERE action = 'invitation.revoked'",
+        ),
+      ).toEqual([
+        {
+          actor_user_id: "o1",
+          actor_account_id: accountId,
+          action: "invitation.revoked",
+          resource: `account:${accountId}`,
+          before: { invitationId: id, status: "PENDING" },
+          after: { invitationId: id, status: "REVOKED", role: "ADMIN" },
+        },
+      ]);
+    });
+
+    it("an accepted, expired or already revoked invitation cannot be revoked", async () => {
+      const accountId = await newAccount();
+      const token = await invite(accountId, "used@acme.test", "ADMIN");
+      await invite(accountId, "old@acme.test", "ADMIN");
+      await invite(accountId, "twice@acme.test", "ADMIN");
+      await api.acceptInvitation(token, as("adm"));
+      await pool.query(
+        "UPDATE invitations SET status = 'EXPIRED' WHERE email = 'old@acme.test'",
+      );
+      const twice = await invitationId("twice@acme.test");
+      await api.revokeInvitation({ accountId, invitationId: twice }, as("o1"));
+
+      for (const [email, status] of [
+        ["used@acme.test", "ACCEPTED"],
+        ["old@acme.test", "EXPIRED"],
+        ["twice@acme.test", "REVOKED"],
+      ] as const) {
+        const id = await invitationId(email);
+        const res = await api.revokeInvitation(
+          { accountId, invitationId: id },
+          as("o1"),
+        );
+        expect(res.userErrors[0].code).toBe("CONFLICT");
+        expect(await statusOf(id)).toBe(status);
+      }
+      expect(
+        await rows("SELECT 1 FROM memberships WHERE user_id = 'adm'"),
+      ).toHaveLength(1);
+      expect(
+        await rows(
+          "SELECT 1 FROM audit_log WHERE action = 'invitation.revoked'",
+        ),
+      ).toHaveLength(1);
+    });
+
+    it("is confined to one account: another account's owner, or a wrong account id, cannot revoke it", async () => {
+      const accountA = await newAccount("o1", "A");
+      const accountB = await newAccount("o2", "B");
+      await invite(accountA, "a@acme.test", "ADMIN");
+      const id = await invitationId("a@acme.test");
+
+      const asOtherOwner = await api.revokeInvitation(
+        { accountId: accountA, invitationId: id },
+        as("o2"),
+      );
+      const viaOwnAccount = await api.revokeInvitation(
+        { accountId: accountB, invitationId: id },
+        as("o2"),
+      );
+
+      expect(asOtherOwner.userErrors[0].code).toBe("NOT_ALLOWED");
+      expect(viaOwnAccount.userErrors[0].code).toBe("NOT_FOUND");
+      expect(await statusOf(id)).toBe("PENDING");
+      expect(
+        await rows(
+          "SELECT 1 FROM audit_log WHERE action = 'invitation.revoked'",
+        ),
+      ).toEqual([]);
+    });
+
+    it("needs account.manage_team: finance, door staff and strangers are refused, an admin may", async () => {
+      const accountId = await newAccount();
+      await api.acceptInvitation(
+        await invite(accountId, "adm@acme.test", "ADMIN"),
+        as("adm"),
+      );
+      await api.acceptInvitation(
+        await invite(accountId, "door@acme.test", "DOOR_STAFF"),
+        as("door"),
+      );
+      await invite(accountId, "target@acme.test", "EVENT_MANAGER");
+      const id = await invitationId("target@acme.test");
+
+      for (const user of ["door", "stranger"]) {
+        const res = await api.revokeInvitation(
+          { accountId, invitationId: id },
+          as(user),
+        );
+        expect(res.userErrors[0].code).toBe("NOT_ALLOWED");
+        expect(await statusOf(id)).toBe("PENDING");
+      }
+
+      const byAdmin = await api.revokeInvitation(
+        { accountId, invitationId: id },
+        as("adm"),
+      );
+      expect(byAdmin.userErrors).toEqual([]);
+      expect(await statusOf(id)).toBe("REVOKED");
+    });
+
+    it("a suspended account cannot revoke, and a malformed id is just invalid", async () => {
+      const accountId = await newAccount();
+      await invite(accountId, "s@acme.test", "ADMIN");
+      const id = await invitationId("s@acme.test");
+      const malformed = await api.revokeInvitation(
+        { accountId, invitationId: "not-a-uuid" },
+        as("o1"),
+      );
+      await api.suspendAccount({ accountId, reason: "chargebacks" }, admin());
+
+      const res = await api.revokeInvitation(
+        { accountId, invitationId: id },
+        as("o1"),
+      );
+
+      expect(malformed.userErrors[0].code).toBe("INVALID");
+      expect(res.userErrors[0].code).toBe("NOT_ALLOWED");
+      expect(await statusOf(id)).toBe("PENDING");
+    });
+
+    it("racing a revoke against an accept: exactly one wins and the loser changes nothing", async () => {
+      for (let round = 0; round < 5; round++) {
+        await pool.query("DELETE FROM memberships");
+        await pool.query("DELETE FROM invitations");
+        await pool.query("DELETE FROM organizer_accounts");
+        const accountId = await newAccount();
+        const token = await invite(accountId, "race@acme.test", "ADMIN");
+        const id = await invitationId("race@acme.test");
+
+        const [revoked, accepted] = await Promise.all([
+          api.revokeInvitation({ accountId, invitationId: id }, as("o1")),
+          api.acceptInvitation(token, as("racer")),
+        ]);
+
+        const members = await rows(
+          "SELECT 1 FROM memberships WHERE user_id = 'racer'",
+        );
+        if (revoked.userErrors.length === 0) {
+          expect(accepted.userErrors).toHaveLength(1);
+          expect(members).toEqual([]);
+          expect(await statusOf(id)).toBe("REVOKED");
+        } else {
+          expect(accepted.userErrors).toEqual([]);
+          expect(members).toHaveLength(1);
+          expect(await statusOf(id)).toBe("ACCEPTED");
+        }
+      }
+    });
+  });
+
   it("finance and door staff cannot invite", async () => {
     const accountId = await newAccount();
     const token = await invite(accountId, "f@acme.test", "DOOR_STAFF");

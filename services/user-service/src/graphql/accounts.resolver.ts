@@ -163,6 +163,26 @@ export class AccountsResolver {
     );
   }
 
+  @Mutation("revokeInvitation")
+  revokeInvitation(
+    @Args("input") input: { accountId: string; invitationId: string },
+    @Context() ctx: GqlContext,
+  ) {
+    return this.run(
+      async () => {
+        const caller = this.caller(ctx);
+        await this.authorize(caller, "account.manage_team", input.accountId);
+        const invitation = await this.accounts.revokeInvitation(
+          input.accountId,
+          caller.userId,
+          input.invitationId,
+        );
+        return { invitation: this.toInvitation(invitation) };
+      },
+      { invitation: null },
+    );
+  }
+
   @Mutation("acceptInvitation")
   acceptInvitation(@Args("token") token: string, @Context() ctx: GqlContext) {
     return this.run(
