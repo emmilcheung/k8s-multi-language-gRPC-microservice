@@ -207,17 +207,14 @@ func (s *scanService) evaluate(
 	}
 
 	if eventID != "" && claims.EventID != eventID {
-		outcome := &ScanOutcome{
-			Result:       ScanResultWrongEvent,
-			CredentialID: claims.CredentialID,
-			EventID:      claims.EventID,
-		}
+		// The scanner is authorized for eventID only. A valid QR for another event
+		// is answered generically: no identifiers from the token in the response or
+		// logs, no scan row and no credential change.
+		outcome := &ScanOutcome{Result: ScanResultWrongEvent}
 		observeScanByMode(consume, outcome.Result)
-		_ = s.recordScan(ctx, claims, scannerUserID, deviceID, gateID, token, repository.ScanResultDenied)
 		s.log.Info("attendance scan result",
 			zap.String("result", string(outcome.Result)),
-			zap.String("credentialId", outcome.CredentialID),
-			zap.String("eventId", outcome.EventID),
+			zap.String("eventId", eventID),
 			zap.String("scannerUserId", scannerUserID),
 			zap.String("deviceId", deviceID),
 			zap.String("traceId", traceID),
