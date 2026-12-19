@@ -73,6 +73,52 @@ go test -short ./...
 go test ./test/...
 ```
 
+### Check-in against the real accounts service
+
+`test/checkin_accounts_e2e_test.go` drives `POST /api/attendance/scan/check-in`
+through the production handler, permission client and Postgres repositories,
+with permission answers coming over gRPC from a booted user-service
+(`user-service/src/grpc/accounts.harness.integration.spec.ts`). Both databases
+are throwaway Testcontainers, seeded fresh on every run and removed afterwards.
+It is opt-in because it needs Docker, node and pnpm (with user-service
+dependencies installed):
+
+```bash
+ATTENDANCE_E2E_ACCOUNTS=1 go test ./test -run TestCheckIn_RealAccountsServiceAndPostgres -count=1 -v
+```
+
+Simulated boundary: ticket-service. The test supplies each event's owning
+account itself; Kong, JWT/header signing, Apollo and Kafka are not involved,
+and the caller's user id and `X-Organizer-Account` are set directly on the
+request.
+
+### Check-in through Kong
+
+`test/checkin_gateway_smoke_test.go` runs the same scenarios through the real
+gateway. It builds and boots a disposable stack from
+`test/gateway/docker-compose.yml` (Kong, auth-service, Apollo router,
+user-service, ticket-service, attendance-service, plus their own Postgres,
+Mongo, Redis and Kafka) under a unique compose project, with
+`AUTHZ_ENFORCED=on` in that stack only. Users sign up and sign in through Kong;
+accounts, invitations and door-staff scopes go through GraphQL, events through
+`POST /api/tickets`. Only Kong is published, on a free `127.0.0.1` port; keys
+are generated per run and never written to disk. Needs Docker (first run builds
+the images, a few minutes; cached layers make later runs faster):
+
+```bash
+ATTENDANCE_GATEWAY_SMOKE=1 go test ./test -run TestCheckIn_ThroughKong -count=1 -v -timeout 25m
+```
+
+Teardown (`down -v --remove-orphans --rmi local`) is registered with the test
+and removes only that project's containers, network, volumes and built images.
+If a run is killed before it can clean up, remove leftovers with
+`docker compose -p <gwsmoke-…> -f test/gateway/docker-compose.yml down -v --rmi local`.
+
+Simulated boundary: order-service and payment-service are not in the stack, so
+the `orders.order.completed` event that makes attendance-service issue
+credentials is published directly to the stack's Kafka. Venue-service is absent
+(no seated events). Rate limits are the local Kong values.
+
 ## Database schema
 
 Managed by embedded SQL migrations in `internal/migrations/`:

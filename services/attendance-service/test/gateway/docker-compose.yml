@@ -1,0 +1,240 @@
+# Disposable stack for the opt-in check-in gateway smoke test
+# (test/checkin_gateway_smoke_test.go). Not the dev stack: it has its own
+# compose project name (set by the test), network and anonymous volumes,
+# publishes only Kong on 127.0.0.1, and takes every secret from the
+# environment the test generates for the run. `down -v` removes all of it.
+services:
+  postgres-auth:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: auth_db
+      POSTGRES_USER: auth_user
+      POSTGRES_PASSWORD: smoke_auth_pw
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U auth_user -d auth_db"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+
+  postgres-users:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: users_db
+      POSTGRES_USER: users_user
+      POSTGRES_PASSWORD: smoke_users_pw
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U users_user -d users_db"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+
+  postgres-attendance:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: attendance_db
+      POSTGRES_USER: attendance_user
+      POSTGRES_PASSWORD: smoke_attendance_pw
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U attendance_user -d attendance_db"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+
+  mongodb:
+    image: mongo:7
+    environment:
+      MONGO_INITDB_ROOT_USERNAME: smoke_mongo
+      MONGO_INITDB_ROOT_PASSWORD: smoke_mongo_pw
+    healthcheck:
+      test: ["CMD", "mongosh", "--quiet", "--eval", "db.adminCommand('ping').ok"]
+      interval: 3s
+      timeout: 5s
+      retries: 20
+
+  redis:
+    image: redis:7-alpine
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+
+  kafka:
+    image: confluentinc/cp-kafka:7.7.1
+    environment:
+      KAFKA_NODE_ID: 1
+      KAFKA_PROCESS_ROLES: broker,controller
+      KAFKA_LISTENERS: INTERNAL://0.0.0.0:9092,CONTROLLER://0.0.0.0:9094
+      KAFKA_ADVERTISED_LISTENERS: INTERNAL://kafka:9092
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: INTERNAL:PLAINTEXT,CONTROLLER:PLAINTEXT
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka:9094
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_INTER_BROKER_LISTENER_NAME: INTERNAL
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: "true"
+      CLUSTER_ID: "MkU3OEVBNTcwNTJENDM2Qk"
+    healthcheck:
+      test: ["CMD-SHELL", "kafka-broker-api-versions --bootstrap-server kafka:9092 > /dev/null 2>&1"]
+      interval: 5s
+      timeout: 10s
+      retries: 30
+      start_period: 20s
+
+  auth-service:
+    build:
+      context: ../../../auth-service
+    environment:
+      NODE_ENV: development
+      PORT: 3000
+      UV_THREADPOOL_SIZE: 16
+      DATABASE_URL: postgresql://auth_user:smoke_auth_pw@postgres-auth:5432/auth_db
+      JWT_SECRET: "${SMOKE_JWT_SECRET}"
+      JWT_COOKIE_NAME: token
+      KAFKA_BROKERS: kafka:9092
+      REDIS_URL: redis://redis:6379
+      RSA_PRIVATE_KEY: "${SMOKE_RSA_PRIVATE_KEY}"
+      X_USER_ID_SIGNING_KEY: "${SMOKE_X_USER_ID_SIGNING_KEY}"
+      OAUTH_ISSUER: http://localhost:8000
+      OAUTH_ISSUER_ENABLED: "true"
+      OTEL_EXPORTER_OTLP_ENDPOINT: http://otel-collector:4317
+    depends_on:
+      postgres-auth: {condition: service_healthy}
+      kafka: {condition: service_healthy}
+      redis: {condition: service_healthy}
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://localhost:3000/healthz/live"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+      start_period: 20s
+
+  user-service:
+    build:
+      context: ../../../..
+      dockerfile: services/user-service/Dockerfile
+    environment:
+      NODE_ENV: development
+      PORT: 3004
+      GRPC_PORT: 50053
+      DATABASE_URL: postgresql://users_user:smoke_users_pw@postgres-users:5432/users_db
+      DB_POOL_MAX: 20
+      X_USER_ID_SIGNING_KEY: "${SMOKE_X_USER_ID_SIGNING_KEY}"
+    depends_on:
+      postgres-users: {condition: service_healthy}
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://localhost:3004/healthz/ready"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+      start_period: 20s
+
+  ticket-service:
+    build:
+      context: ../../../..
+      dockerfile: services/ticket-service/Dockerfile
+    environment:
+      APP_ENV: development
+      PORT: 3001
+      GRPC_PORT: 50051
+      MONGO_URI: mongodb://smoke_mongo:smoke_mongo_pw@mongodb:27017/tickets_db?authSource=admin
+      MONGO_DB: tickets
+      KAFKA_BROKERS: kafka:9092
+      REDIS_URL: redis://redis:6379
+      LOG_LEVEL: info
+      VENUE_SERVICE_ADDR: venue-service:50052
+      X_USER_ID_SIGNING_KEY: "${SMOKE_X_USER_ID_SIGNING_KEY}"
+      ACCOUNTS_GRPC_ADDR: user-service:50053
+      # Organizer permission checks stay enforced here too, so the event is
+      # created through the same real accounts service the check-in uses.
+      AUTHZ_ENFORCED: "on"
+      OTEL_EXPORTER_OTLP_ENDPOINT: http://otel-collector:4317
+      SEARCH_BACKEND: mongo
+    depends_on:
+      mongodb: {condition: service_healthy}
+      kafka: {condition: service_healthy}
+      redis: {condition: service_healthy}
+      user-service: {condition: service_healthy}
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://localhost:3001/healthz/live"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+      start_period: 20s
+
+  attendance-service:
+    build:
+      context: ../../../..
+      dockerfile: services/attendance-service/Dockerfile
+    environment:
+      APP_ENV: development
+      HTTP_PORT: 3007
+      DATABASE_URL: postgresql://attendance_user:smoke_attendance_pw@postgres-attendance:5432/attendance_db?sslmode=disable
+      KAFKA_BROKERS: kafka:9092
+      QR_SIGNING_KEY: "${SMOKE_QR_SIGNING_KEY}"
+      TICKET_SERVICE_URL: ticket-service:50051
+      X_USER_ID_SIGNING_KEY: "${SMOKE_X_USER_ID_SIGNING_KEY}"
+      ACCOUNTS_GRPC_ADDR: user-service:50053
+      AUTHZ_ENFORCED: "on"
+      OTEL_EXPORTER_OTLP_ENDPOINT: http://otel-collector:4317
+      OTEL_SERVICE_NAME: attendance-service
+    depends_on:
+      postgres-attendance: {condition: service_healthy}
+      kafka: {condition: service_healthy}
+      ticket-service: {condition: service_healthy}
+      user-service: {condition: service_healthy}
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://localhost:3007/healthz/ready"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+      start_period: 20s
+
+  apollo-router:
+    image: ghcr.io/apollographql/router:v2.1.1
+    command: ["--config", "/dist/config/router.yaml", "--supergraph", "/dist/config/supergraph.graphql"]
+    volumes:
+      - ../../../apollo-router:/dist/config:ro
+    environment:
+      APOLLO_ROUTER_LISTEN_ADDRESS: "0.0.0.0:4001"
+      OTEL_EXPORTER_OTLP_ENDPOINT: http://otel-collector:4317
+      OTEL_SERVICE_NAME: apollo-router
+    healthcheck:
+      test: ["CMD", "bash", "-lc", "exec 3<>/dev/tcp/127.0.0.1/8088 && printf 'GET /health HTTP/1.1\\r\\nHost: 127.0.0.1\\r\\nConnection: close\\r\\n\\r\\n' >&3 && head -n 1 <&3 | grep -q '200 OK'"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+      start_period: 15s
+
+  kong:
+    build:
+      context: ../../../kong-gateway
+    environment:
+      KONG_ENV: local
+      KONG_RSA_PUBLIC_KEY: "${SMOKE_RSA_PUBLIC_KEY}"
+      KONG_SIGNING_KEY: "${SMOKE_X_USER_ID_SIGNING_KEY}"
+      KONG_DATABASE: "off"
+      KONG_DECLARATIVE_CONFIG: /etc/kong/kong.yml
+      KONG_PROXY_LISTEN: "0.0.0.0:8000"
+      KONG_ADMIN_LISTEN: "off"
+      KONG_STATUS_LISTEN: "0.0.0.0:8100"
+      KONG_LOG_LEVEL: info
+      KONG_PROXY_ACCESS_LOG: /dev/stdout
+      KONG_PROXY_ERROR_LOG: /dev/stderr
+    ports:
+      - "127.0.0.1:${SMOKE_KONG_PORT}:8000"
+    extra_hosts:
+      - "client:127.0.0.1"
+      - "queue-service:127.0.0.1"
+    depends_on:
+      apollo-router: {condition: service_healthy}
+      auth-service: {condition: service_healthy}
+      ticket-service: {condition: service_healthy}
+      attendance-service: {condition: service_healthy}
+    healthcheck:
+      test: ["CMD", "kong", "health"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+      start_period: 15s

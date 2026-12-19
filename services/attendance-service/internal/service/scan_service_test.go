@@ -186,11 +186,15 @@ func TestScanService_Validate_WrongEventRejected(t *testing.T) {
 		TokenVersion: 1,
 		Status:       repository.CredentialStatusIssued,
 	}
-	svc := newScanSvc(t, cred, &scanRepoDouble{})
+	scans := &scanRepoDouble{}
+	svc := newScanSvc(t, cred, scans)
 
 	outcome, err := svc.Validate(context.Background(), signedToken(t, "cred-1", "event-1", 1), "event-2", "scanner-1", "device-1", nil)
 	require.NoError(t, err)
 	assert.Equal(t, ScanResultWrongEvent, outcome.Result)
+	assert.Empty(t, outcome.CredentialID, "the other event's credential id must not be disclosed")
+	assert.Empty(t, outcome.EventID, "the other event's id must not be disclosed")
+	assert.Empty(t, scans.events, "a wrong-event scan must not be recorded against the other event")
 }
 
 func TestValidate_RecordsValidatedResult(t *testing.T) {

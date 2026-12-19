@@ -1,7 +1,9 @@
 {{- if .Values.networkPolicy.enabled }}
+{{- $meshOn := and (dig "global" "serviceMesh" "enabled" false .Values.AsMap) (eq (dig "global" "serviceMesh" "provider" "" .Values.AsMap) "linkerd") }}
+{{- $cpNs := dig "global" "serviceMesh" "linkerd" "controlPlane" "namespace" "linkerd" .Values.AsMap }}
 # NetworkPolicy for ticket-service
-# Ingress: Kong (HTTP:3001) + order-service (gRPC:50051)
-# Egress:  MongoDB (27017), Kafka (9092), DNS (53)
+# Ingress: Kong (HTTP:3001) + order-service and this release's attendance-service (gRPC:50051)
+# Egress:  MongoDB (27017), Kafka (9092), user-service gRPC (50053), DNS (53)
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
@@ -25,14 +27,43 @@ spec:
       ports:
         - protocol: TCP
           port: {{ .Values.service.httpPort }}
+    # Allow federated GraphQL from this release's Apollo Router pods only
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: apollo-router
+              app.kubernetes.io/instance: {{ .Release.Name }}
+      ports:
+        - protocol: TCP
+          port: {{ .Values.service.httpPort }}
     # Allow gRPC from order-service
     - from:
         - podSelector:
             matchLabels:
               app.kubernetes.io/name: order-service
+              app.kubernetes.io/instance: {{ .Release.Name }}
       ports:
         - protocol: TCP
           port: {{ .Values.service.grpcPort }}
+{{- if $meshOn }}
+        # meshed peers connect to each other's inbound proxy, not the app port
+        - protocol: TCP
+          port: 4143
+{{- end }}
+    # Allow gRPC from this release's attendance-service pods
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: attendance-service
+              app.kubernetes.io/instance: {{ .Release.Name }}
+      ports:
+        - protocol: TCP
+          port: {{ .Values.service.grpcPort }}
+{{- if $meshOn }}
+        # meshed peers connect to each other's inbound proxy, not the app port
+        - protocol: TCP
+          port: 4143
+{{- end }}
   egress:
     # DNS resolution
     - ports:
@@ -48,4 +79,44 @@ spec:
     - ports:
         - protocol: TCP
           port: 9092
+    # user-service permission check (gRPC)
+    - to:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: user-service
+              app.kubernetes.io/instance: {{ .Release.Name }}
+      ports:
+        - protocol: TCP
+          port: 50053
+{{- if $meshOn }}
+        # meshed peers connect to each other's inbound proxy, not the app port
+        - protocol: TCP
+          port: 4143
+{{- end }}
+{{- if $meshOn }}
+    # Linkerd proxy -> control plane, exact namespace AND pod, per-target ports:
+    # identity (8080), destination (8086) and policy controller (8090).
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ $cpNs | quote }}
+          podSelector:
+            matchLabels:
+              linkerd.io/control-plane-component: identity
+      ports:
+        - protocol: TCP
+          port: 8080
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ $cpNs | quote }}
+          podSelector:
+            matchLabels:
+              linkerd.io/control-plane-component: destination
+      ports:
+        - protocol: TCP
+          port: 8086
+        - protocol: TCP
+          port: 8090
+{{- end }}
 {{- end }}

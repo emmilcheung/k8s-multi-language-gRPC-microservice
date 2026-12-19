@@ -43,3 +43,11 @@ Prepends global.serviceImageRegistry when set (non-empty), otherwise uses reposi
 {{- printf "%s:%s" $repo $tag }}
 {{- end }}
 {{- end }}
+
+{{/*
+Default accounts gRPC address: the same-release user-service Service
+(<release>-user-service, as user-service.fullname) on its gRPC port.
+*/}}
+{{- define "venue-service.accountsGrpcAddr" -}}
+{{- printf "%s:50053" (printf "%s-user-service" .Release.Name | trunc 63 | trimSuffix "-") }}
+{{- end }}
