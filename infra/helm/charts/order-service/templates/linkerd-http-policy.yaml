@@ -26,6 +26,6 @@ spec:
   client:
     meshTLS:
       identities:
-        - {{ printf "ticketing-kong.%s.serviceaccount.identity.linkerd.%s" .Release.Namespace .Values.global.serviceMesh.linkerd.identityDomain | quote }}
-        - {{ printf "payment-service.%s.serviceaccount.identity.linkerd.%s" .Release.Namespace .Values.global.serviceMesh.linkerd.identityDomain | quote }}
+        - {{ printf "%s-kong.%s.serviceaccount.identity.linkerd.%s" .Release.Name .Release.Namespace .Values.global.serviceMesh.linkerd.identityDomain | quote }}
+        - {{ printf "%s-payment-service.%s.serviceaccount.identity.linkerd.%s" .Release.Name .Release.Namespace .Values.global.serviceMesh.linkerd.identityDomain | quote }}
 {{- end }}

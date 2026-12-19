@@ -37,6 +37,11 @@ global:
       grpcServerPolicy:
         enabled: true
       identityDomain: cluster.local
+      # Where `linkerd install` (infra/local/setup.sh) puts the control plane. The
+      # injected proxies' egress NetworkPolicy rules target exactly this namespace
+      # and the identity/destination pods in it; the chart does not install Linkerd.
+      controlPlane:
+        namespace: linkerd
   # External Secrets Operator. When enabled, each service chart renders an
   # ExternalSecret that populates the Secret named by its `secretRef` from the
   # store below, replacing the out-of-band `kubectl create secret` step.
@@ -276,7 +281,6 @@ attendance-service:
     APP_ENV: production
     HTTP_PORT: "3007"
     LOG_LEVEL: info
-    TICKET_SERVICE_URL: "ticket-service:50051"
   secretRef: attendance-service-secrets
   resources:
     requests:

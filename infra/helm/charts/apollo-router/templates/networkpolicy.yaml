@@ -1,7 +1,7 @@
 {{- if .Values.networkPolicy.enabled }}
 # NetworkPolicy for apollo-router
 # Ingress: only from Kong proxy pods (labelled app.kubernetes.io/name=kong)
-# Egress:  subgraph services (3000-3004, 8082), DNS (53)
+# Egress:  subgraph services (3000-3004, 3007 same-release attendance, 8082), DNS (53)
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
@@ -72,6 +72,15 @@ spec:
       ports:
         - protocol: TCP
           port: 3004
+    # attendance-service (same release only)
+    - to:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: attendance-service
+              app.kubernetes.io/instance: {{ .Release.Name }}
+      ports:
+        - protocol: TCP
+          port: 3007
     # order-service
     - to:
         - podSelector:

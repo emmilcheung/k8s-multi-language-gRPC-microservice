@@ -12,14 +12,17 @@ env:
   APP_ENV: production
   HTTP_PORT: "3007"
   LOG_LEVEL: info
-  TICKET_SERVICE_URL: "ticket-service:50051"
+  # TICKET_SERVICE_URL (<release>-ticket-service:50051) and AUTH_SERVICE_URL
+  # (http://<release>-auth-service:3000) are derived from the release name; set
+  # them here only to point at an external or differently named endpoint.
   # pgx pool ceiling per pod. The database sees this times the pod
   # count, so read it with autoscaling.maxReplicas below; the fleet-wide
   # budget is in docs/05-data-conventions.md.
   DB_POOL_MAX: "10"
   # Organizer permission checks against user-service. "log" records would-deny
   # and never blocks; move to "on" per environment once the comparison is clean.
-  ACCOUNTS_GRPC_ADDR: "user-service:50053"
+  # ACCOUNTS_GRPC_ADDR is derived from the release name (<release>-user-service:50053);
+  # set it here only to point at an external or differently named accounts endpoint.
   AUTHZ_ENFORCED: "log"
 
 secretRef: attendance-service-secrets  # contains DATABASE_URL, KAFKA_BROKERS, QR_SIGNING_KEY, TICKET_SERVICE_URL, X_USER_ID_SIGNING_KEY

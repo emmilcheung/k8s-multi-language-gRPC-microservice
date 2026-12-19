@@ -82,6 +82,10 @@ spec:
             - name: tmp
               mountPath: /tmp
           env:
+            {{- if not (hasKey .Values.env "ACCOUNTS_GRPC_ADDR") }}
+            - name: ACCOUNTS_GRPC_ADDR
+              value: {{ include "ticket-service.accountsGrpcAddr" . | quote }}
+            {{- end }}
             {{- range $key, $value := .Values.env }}
             - name: {{ $key }}
               value: {{ $value | quote }}

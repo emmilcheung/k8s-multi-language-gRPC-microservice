@@ -26,8 +26,8 @@ spec:
   client:
     meshTLS:
       identities:
-        - {{ printf "ticket-service.%s.serviceaccount.identity.linkerd.%s" .Release.Namespace .Values.global.serviceMesh.linkerd.identityDomain | quote }}
-        - {{ printf "venue-service.%s.serviceaccount.identity.linkerd.%s" .Release.Namespace .Values.global.serviceMesh.linkerd.identityDomain | quote }}
-        - {{ printf "attendance-service.%s.serviceaccount.identity.linkerd.%s" .Release.Namespace .Values.global.serviceMesh.linkerd.identityDomain | quote }}
-        - {{ printf "order-service.%s.serviceaccount.identity.linkerd.%s" .Release.Namespace .Values.global.serviceMesh.linkerd.identityDomain | quote }}
+        - {{ printf "%s-ticket-service.%s.serviceaccount.identity.linkerd.%s" .Release.Name .Release.Namespace .Values.global.serviceMesh.linkerd.identityDomain | quote }}
+        - {{ printf "%s-venue-service.%s.serviceaccount.identity.linkerd.%s" .Release.Name .Release.Namespace .Values.global.serviceMesh.linkerd.identityDomain | quote }}
+        - {{ printf "%s-attendance-service.%s.serviceaccount.identity.linkerd.%s" .Release.Name .Release.Namespace .Values.global.serviceMesh.linkerd.identityDomain | quote }}
+        - {{ printf "%s-order-service.%s.serviceaccount.identity.linkerd.%s" .Release.Name .Release.Namespace .Values.global.serviceMesh.linkerd.identityDomain | quote }}
 {{- end }}

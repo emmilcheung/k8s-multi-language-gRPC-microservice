@@ -19,6 +19,12 @@ spec:
       {{- include "attendance-service.selectorLabels" . | nindent 6 }}
   template:
     metadata:
+      {{- $mesh := (.Values.global | default dict).serviceMesh | default dict }}
+      {{- if and $mesh.enabled (eq ($mesh.provider | default "") "linkerd") }}
+      annotations:
+        linkerd.io/inject: enabled
+        config.linkerd.io/skip-outbound-ports: {{ (($mesh.linkerd | default dict).skipOutboundPorts | default "9092") | quote }}
+      {{- end }}
       labels:
         {{- include "attendance-service.selectorLabels" . | nindent 8 }}
     spec:
@@ -72,6 +78,18 @@ spec:
             - name: tmp
               mountPath: /tmp
           env:
+            {{- if not (hasKey .Values.env "ACCOUNTS_GRPC_ADDR") }}
+            - name: ACCOUNTS_GRPC_ADDR
+              value: {{ include "attendance-service.accountsGrpcAddr" . | quote }}
+            {{- end }}
+            {{- if not (hasKey .Values.env "TICKET_SERVICE_URL") }}
+            - name: TICKET_SERVICE_URL
+              value: {{ include "attendance-service.ticketGrpcAddr" . | quote }}
+            {{- end }}
+            {{- if not (hasKey .Values.env "AUTH_SERVICE_URL") }}
+            - name: AUTH_SERVICE_URL
+              value: {{ include "attendance-service.authBaseUrl" . | quote }}
+            {{- end }}
             {{- range $key, $value := .Values.env }}
             - name: {{ $key }}
               value: {{ $value | quote }}

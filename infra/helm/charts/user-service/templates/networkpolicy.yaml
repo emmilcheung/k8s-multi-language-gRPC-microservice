@@ -1,4 +1,6 @@
 {{- if .Values.networkPolicy.enabled }}
+{{- $meshOn := and (dig "global" "serviceMesh" "enabled" false .Values.AsMap) (eq (dig "global" "serviceMesh" "provider" "" .Values.AsMap) "linkerd") }}
+{{- $cpNs := dig "global" "serviceMesh" "linkerd" "controlPlane" "namespace" "linkerd" .Values.AsMap }}
 # NetworkPolicy for user-service
 # Ingress: Kong (HTTP:3004) + ticket/venue/attendance/order-service (gRPC:50053)
 # Egress:  PostgreSQL (5432), DNS (53)
@@ -25,20 +27,43 @@ spec:
       ports:
         - protocol: TCP
           port: {{ .Values.service.port }}
-    # Allow gRPC permission checks from the services that guard organizer and staff operations
+    # Allow federated GraphQL from this release's Apollo Router pods only
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: apollo-router
+              app.kubernetes.io/instance: {{ .Release.Name }}
+      ports:
+        - protocol: TCP
+          port: {{ .Values.service.port }}
+    # gRPC permission checks from this release's ticket, venue and attendance
+    # services (and the order-service the Server also authorizes)
     - from:
         - podSelector:
             matchLabels:
               app.kubernetes.io/name: ticket-service
+              app.kubernetes.io/instance: {{ .Release.Name }}
         - podSelector:
             matchLabels:
               app.kubernetes.io/name: venue-service
+              app.kubernetes.io/instance: {{ .Release.Name }}
         - podSelector:
             matchLabels:
               app.kubernetes.io/name: attendance-service
+              app.kubernetes.io/instance: {{ .Release.Name }}
+      ports:
+        - protocol: TCP
+          port: {{ .Values.service.grpcPort }}
+{{- if $meshOn }}
+        # meshed peers connect to each other's inbound proxy, not the app port
+        - protocol: TCP
+          port: 4143
+{{- end }}
+    - from:
         - podSelector:
             matchLabels:
               app.kubernetes.io/name: order-service
+              app.kubernetes.io/instance: {{ .Release.Name }}
       ports:
         - protocol: TCP
           port: {{ .Values.service.grpcPort }}
@@ -53,4 +78,30 @@ spec:
     - ports:
         - protocol: TCP
           port: 5432
+{{- if $meshOn }}
+    # Linkerd proxy -> control plane, exact namespace AND pod, per-target ports:
+    # identity (8080), destination (8086) and policy controller (8090).
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ $cpNs | quote }}
+          podSelector:
+            matchLabels:
+              linkerd.io/control-plane-component: identity
+      ports:
+        - protocol: TCP
+          port: 8080
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ $cpNs | quote }}
+          podSelector:
+            matchLabels:
+              linkerd.io/control-plane-component: destination
+      ports:
+        - protocol: TCP
+          port: 8086
+        - protocol: TCP
+          port: 8090
+{{- end }}
 {{- end }}

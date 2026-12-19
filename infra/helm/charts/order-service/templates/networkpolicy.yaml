@@ -1,4 +1,6 @@
 {{- if .Values.networkPolicy.enabled }}
+{{- $meshOn := and (dig "global" "serviceMesh" "enabled" false .Values.AsMap) (eq (dig "global" "serviceMesh" "provider" "" .Values.AsMap) "linkerd") }}
+{{- $cpNs := dig "global" "serviceMesh" "linkerd" "controlPlane" "namespace" "linkerd" .Values.AsMap }}
 # NetworkPolicy for order-service
 # Ingress: Kong (HTTP:8082), payment-service (HTTP:8082)
 # Egress:  ticket-service (gRPC:50051), Kafka (9092), PostgreSQL (5432), DNS (53)
@@ -25,6 +27,15 @@ spec:
       ports:
         - protocol: TCP
           port: {{ .Values.service.port }}
+    # Allow federated GraphQL from this release's Apollo Router pods only
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: apollo-router
+              app.kubernetes.io/instance: {{ .Release.Name }}
+      ports:
+        - protocol: TCP
+          port: {{ .Values.service.port }}
     # Allow HTTP from payment-service pods
     - from:
         - podSelector:
@@ -45,9 +56,15 @@ spec:
         - podSelector:
             matchLabels:
               app.kubernetes.io/name: ticket-service
+              app.kubernetes.io/instance: {{ .Release.Name }}
       ports:
         - protocol: TCP
           port: 50051
+{{- if $meshOn }}
+        # meshed peers connect to each other's inbound proxy, not the app port
+        - protocol: TCP
+          port: 4143
+{{- end }}
     # Kafka
     - ports:
         - protocol: TCP
@@ -56,4 +73,30 @@ spec:
     - ports:
         - protocol: TCP
           port: 5432
+{{- if $meshOn }}
+    # Linkerd proxy -> control plane, exact namespace AND pod, per-target ports:
+    # identity (8080), destination (8086) and policy controller (8090).
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ $cpNs | quote }}
+          podSelector:
+            matchLabels:
+              linkerd.io/control-plane-component: identity
+      ports:
+        - protocol: TCP
+          port: 8080
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ $cpNs | quote }}
+          podSelector:
+            matchLabels:
+              linkerd.io/control-plane-component: destination
+      ports:
+        - protocol: TCP
+          port: 8086
+        - protocol: TCP
+          port: 8090
+{{- end }}
 {{- end }}

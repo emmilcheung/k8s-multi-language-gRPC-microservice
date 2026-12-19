@@ -160,6 +160,7 @@ Scope: an MCP host (an AI agent) acting for a signed-in user through `https://<o
 - All traffic inside the cluster: mTLS via a service mesh (Istio or Linkerd) — services do not implement mTLS themselves.
 - Local Kubernetes should mirror this rule: install Linkerd during bootstrap, inject only the workloads that participate in internal gRPC, and apply Linkerd policy on the gRPC port rather than whole-pod deny rules so HTTP traffic from Kong is unaffected.
 - For Kafka with Linkerd, explicitly skip the raw broker ports used by the binary protocol; do not rely on the proxy to interpret Kafka traffic.
+- Linkerd and NetworkPolicy: with the mesh on, a meshed pod's proxy dials the peer's inbound proxy port (4143) and the control plane (identity 8080, destination 8086, policy 8090 in `global.serviceMesh.linkerd.controlPlane.namespace`, default `linkerd`). The meshed charts open exactly those, mesh-gated, with namespace AND pod selectors and per-target ports, paired with same-release peers only; nothing mesh-related renders with the mesh off. The Linkerd version is not pinned in this repo: confirm the control-plane pod labels and ports on the cluster (`kubectl -n linkerd get pods,svc --show-labels`) when upgrading.
 - Never disable certificate verification (`InsecureSkipVerify`, `rejectUnauthorized: false`) except in local dev, and even then prefer self-signed certs over disabling verification.
 
 ## Supply Chain

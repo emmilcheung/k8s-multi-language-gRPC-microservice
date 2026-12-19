@@ -44,3 +44,27 @@ Prepends global.serviceImageRegistry when set (non-empty), otherwise uses reposi
 {{- printf "%s:%s" $repo $tag }}
 {{- end }}
 {{- end }}
+
+{{/*
+Default accounts gRPC address: the same-release user-service Service
+(<release>-user-service, as user-service.fullname) on its gRPC port.
+*/}}
+{{- define "attendance-service.accountsGrpcAddr" -}}
+{{- printf "%s:50053" (printf "%s-user-service" .Release.Name | trunc 63 | trimSuffix "-") }}
+{{- end }}
+
+{{/*
+Default ticket-service gRPC address: the same-release ticket-service Service
+(<release>-ticket-service, as ticket-service.fullname) on its gRPC port.
+*/}}
+{{- define "attendance-service.ticketGrpcAddr" -}}
+{{- printf "%s:50051" (printf "%s-ticket-service" .Release.Name | trunc 63 | trimSuffix "-") }}
+{{- end }}
+
+{{/*
+Default auth-service base URL: the same-release auth-service Service
+(<release>-auth-service, as auth-service.fullname) on its HTTP port.
+*/}}
+{{- define "attendance-service.authBaseUrl" -}}
+{{- printf "http://%s:3000" (printf "%s-auth-service" .Release.Name | trunc 63 | trimSuffix "-") }}
+{{- end }}
