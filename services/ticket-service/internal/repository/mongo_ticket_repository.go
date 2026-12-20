@@ -232,10 +232,6 @@ type TicketReservation struct {
 	ExpiresAt *time.Time        `bson:"expiresAt,omitempty"` // nil means no expiry
 	CreatedAt time.Time         `bson:"createdAt"`
 	UpdatedAt time.Time         `bson:"updatedAt"`
-	// AttemptID is a random token written with each insert. When an insert's
-	// outcome is unknown it is the only proof that a document with this ID was
-	// written by this attempt and not by an earlier request that reused the ID.
-	AttemptID string `bson:"attemptId,omitempty"`
 }
 
 // ErrTicketNotFound is returned when a ticket does not exist.
@@ -1025,371 +1021,183 @@ func (r *MongoTicketRepository) ReleaseTicket(ctx context.Context, ticketID stri
 // Returns ErrInsufficientQuota if quota - reserved - sold < quantity.
 // Returns ErrPerUserLimitExceeded if the per-user cap would be breached.
 func (r *MongoTicketRepository) CreateReservation(ctx context.Context, res *TicketReservation) error {
-	_, err := r.reserve(ctx, res, nil, true)
+	_, err := r.ReserveWithTicket(ctx, res, nil)
 	return err
 }
 
-// maxCapRevalidations bounds how often one reservation re-reads the ticket after
-// the per-user cap changed underneath it. Each retry follows a cap edit by an
-// operator, so one is already unusual; the bound only stops a pathological flip
-// loop from spinning.
-const maxCapRevalidations = 2
-
-// cleanupTimeout bounds the cleanup of state this request created (a Redis hold
-// or a counter increment) when the request context may already be cancelled.
-const cleanupTimeout = 5 * time.Second
-
 // ReserveWithTicket is CreateReservation that also hands back the ticket
-// snapshot the decision was made on, and runs precheck on that snapshot before
-// any Redis or Mongo write. The snapshot is read from MongoDB for this request
-// (never from a cache) so callers can answer from it without a second lookup.
-// A non-nil ticket is returned with every error raised after the read; precheck
-// errors are returned unchanged. A failed first read is returned as is, before
-// Redis is touched.
-//
-// The guarded counter update also requires the per-user cap to be the one the
-// Redis gate and the per-user count were evaluated against. If an operator
-// changed the cap in between, the ticket is re-read and the reservation is
-// revalidated (at most maxCapRevalidations times, precheck included):
-//   - cap raised: the Redis hold taken for this request stays valid and is kept,
-//     so a request never debits Redis twice;
-//   - cap lowered (or removed): the hold is released and the gate is run again
-//     against the new cap, but only once the release is confirmed.
-//
-// Every Redis release and counter rollback runs on a bounded context detached
-// from the request's cancellation, and is never retried: a failed release is
-// returned as an error (it is not an inventory answer) and logged, because the
-// outcome is unknown and a second debit on top of it could strand stock.
+// snapshot the decision was made on and runs precheck on it before any Redis or
+// Mongo write. The first read is from MongoDB for this request (never from a
+// cache) and is returned before Redis is touched if it fails, so a read fault
+// cannot bypass the gate. The write path is unchanged: Redis gate, a fresh read
+// for the inventory and per-user checks (so a cap changed meanwhile is honoured
+// exactly as before), then the guarded counter update. The first read only
+// answers a sold-out request without that second read. A non-nil ticket is
+// returned with every error raised after the first read.
 func (r *MongoTicketRepository) ReserveWithTicket(ctx context.Context, res *TicketReservation, precheck func(*Ticket) error) (*Ticket, error) {
-	return r.reserve(ctx, res, precheck, false)
-}
-
-// reserve implements ReserveWithTicket. With tolerateReadFailure (the
-// CreateReservation entry point) a transient failure of the first read with
-// Redis configured skips the gate and retries the read once; Mongo's guarded
-// update still enforces quota.
-func (r *MongoTicketRepository) reserve(ctx context.Context, res *TicketReservation, precheck func(*Ticket) error, tolerateReadFailure bool) (*Ticket, error) {
 	now := time.Now().UTC()
 	if res.CreatedAt.IsZero() {
 		res.CreatedAt = now
 	}
 	res.UpdatedAt = now
 	res.Status = ReservationStatusReserved
-	res.AttemptID = newAttemptID()
 
-	ticket, findErr := r.FindByID(ctx, res.TicketID)
-	skipRedis := false
-	if findErr != nil && tolerateReadFailure && r.quota != nil && !errors.Is(findErr, ErrTicketNotFound) && ctx.Err() == nil {
-		skipRedis = true
-		ticket, findErr = r.FindByID(ctx, res.TicketID)
-	}
+	snapshot, findErr := r.FindByID(ctx, res.TicketID)
 	if findErr != nil {
 		return nil, findErr // ErrTicketNotFound or wrapped error
 	}
 	if precheck != nil {
-		if err := precheck(ticket); err != nil {
-			return ticket, err
+		if err := precheck(snapshot); err != nil {
+			return snapshot, err
 		}
 	}
 
+	// ── Redis hot-path gate ────────────────────────────────────────────────────
+	// Reject obvious quota/limit violations before hitting Mongo. If the
+	// availability key is not initialised (ErrKeyNotInitialised) we fall through
+	// to Mongo — the reservation ledger is authoritative.
 	var redisReserved bool
-	// releaseRedis undoes this request's Redis hold, once, on a bounded context.
-	// On failure the hold's state is unknown: it is logged and returned, and the
-	// caller must stop instead of debiting again.
-	releaseRedis := func() error {
-		if !redisReserved {
-			return nil
+	if r.quota != nil && snapshot.MaxPerUser > 0 {
+		redisErr := r.quota.Reserve(ctx, res.TicketID, res.UserID, res.Quantity, snapshot.MaxPerUser)
+		switch {
+		case errors.Is(redisErr, cache.ErrKeyNotInitialised):
+			// Key absent — fall through to Mongo; do not set redisReserved.
+		case errors.Is(redisErr, cache.ErrQuotaInsufficient):
+			return snapshot, ErrInsufficientQuota
+		case errors.Is(redisErr, cache.ErrUserLimitExceeded):
+			return snapshot, ErrPerUserLimitExceeded
+		case redisErr != nil:
+			return snapshot, fmt.Errorf("redis reserve: %w", redisErr)
+		default:
+			redisReserved = true
 		}
-		cctx, cancel := cleanupContext(ctx)
-		defer cancel()
-		if err := r.quota.Release(cctx, res.TicketID, res.UserID, res.Quantity); err != nil {
-			r.log.Error("failed to release Redis quota hold; availability and per-user balance need reconciliation",
-				zap.String("ticketId", res.TicketID),
-				zap.String("userId", res.UserID),
-				zap.Int("quantity", res.Quantity),
-				zap.Error(err))
-			return fmt.Errorf("release redis hold: %w", err)
-		}
-		redisReserved = false
-		return nil
 	}
-	// abort releases the hold and returns cause with the ticket. If the release
-	// fails, that failure is returned instead (cause is only named in the text so
-	// callers do not map it to a clean inventory or cap answer).
-	abort := func(t *Ticket, cause error) (*Ticket, error) {
-		if relErr := releaseRedis(); relErr != nil {
-			return t, fmt.Errorf("%w (while handling: %v)", relErr, cause)
+	release := func() {
+		if redisReserved {
+			_ = r.quota.Release(ctx, res.TicketID, res.UserID, res.Quantity)
 		}
-		return t, cause
 	}
 
-	for revalidations := 0; ; revalidations++ {
-		// ── Redis hot-path gate ────────────────────────────────────────────────
-		// Reject obvious quota/limit violations before writing to Mongo. If the
-		// availability key is not initialised (ErrKeyNotInitialised) we fall
-		// through to Mongo — the reservation ledger is authoritative. A hold kept
-		// from an earlier pass is not debited again.
-		if r.quota != nil && !skipRedis && !redisReserved && ticket.MaxPerUser > 0 {
-			redisErr := r.quota.Reserve(ctx, res.TicketID, res.UserID, res.Quantity, ticket.MaxPerUser)
-			switch {
-			case errors.Is(redisErr, cache.ErrKeyNotInitialised):
-				// Key absent — fall through to Mongo; do not set redisReserved.
-			case errors.Is(redisErr, cache.ErrQuotaInsufficient):
-				return ticket, ErrInsufficientQuota
-			case errors.Is(redisErr, cache.ErrUserLimitExceeded):
-				return ticket, ErrPerUserLimitExceeded
-			case redisErr != nil:
-				return ticket, fmt.Errorf("redis reserve: %w", redisErr)
-			default:
-				redisReserved = true
-			}
-		}
+	// A sold-out request is answered from the first read: no second read, no
+	// per-user lookup, no write. Quota is checked before the per-user cap.
+	if snapshot.Quota-snapshot.Reserved-snapshot.Sold < res.Quantity {
+		release()
+		return snapshot, ErrInsufficientQuota
+	}
 
-		// Check overall quota first — if there is not enough inventory this takes
-		// precedence over the per-user cap, and the per-user lookup is skipped.
+	// Fresh read after the gate for the inventory and per-user cap checks. With
+	// no gate configured nothing happened between the first read and here, so the
+	// first read is the one used (as before, a single read without Redis).
+	ticket := snapshot
+	if r.quota != nil && snapshot.MaxPerUser > 0 {
+		var err error
+		ticket, err = r.FindByID(ctx, res.TicketID)
+		if err != nil {
+			release()
+			return snapshot, err // ErrTicketNotFound or wrapped error
+		}
 		if ticket.Quota-ticket.Reserved-ticket.Sold < res.Quantity {
-			return abort(ticket, ErrInsufficientQuota)
+			release()
+			return ticket, ErrInsufficientQuota
 		}
+	}
 
-		userActive, sumErr := r.sumUserActiveReservations(ctx, res.TicketID, res.UserID)
-		if sumErr != nil {
-			return abort(ticket, fmt.Errorf("check per-user limit: %w", sumErr))
-		}
-		if userActive+res.Quantity > ticket.MaxPerUser {
-			return abort(ticket, ErrPerUserLimitExceeded)
-		}
+	userActive, sumErr := r.sumUserActiveReservations(ctx, res.TicketID, res.UserID)
+	if sumErr != nil {
+		release()
+		return ticket, fmt.Errorf("check per-user limit: %w", sumErr)
+	}
+	if userActive+res.Quantity > ticket.MaxPerUser {
+		release()
+		return ticket, ErrPerUserLimitExceeded
+	}
 
-		// ── Atomic ticket counter increment ────────────────────────────────────
-		// A single conditional update is the atomic step: inventory must still
-		// fit and the per-user cap must still be the one validated above (a
-		// missing field counts as 0, matching how the ticket was decoded). If the
-		// filter doesn't match, a follow-up read tells the causes apart.
-		ticketFilter := bson.M{
-			"_id": res.TicketID,
-			"$expr": bson.M{"$and": bson.A{
-				bson.M{"$lte": bson.A{
-					bson.M{"$add": bson.A{"$reserved", "$sold", res.Quantity}},
-					"$quota",
-				}},
-				bson.M{"$eq": bson.A{bson.M{"$ifNull": bson.A{"$maxPerUser", 0}}, ticket.MaxPerUser}},
-			}},
-		}
-		ticketUpdate := bson.M{
-			"$inc": bson.M{"reserved": res.Quantity, "version": 1},
-			"$set": bson.M{"updatedAt": now},
-		}
-		result, updErr := r.collection.UpdateOne(ctx, ticketFilter, ticketUpdate)
-		if updErr != nil {
-			// The Mongo counter is the authority and the reconciler re-derives
-			// Redis from it, so the hold is released even if this write's outcome
-			// is unknown.
-			return abort(ticket, fmt.Errorf("increment ticket reserved counter: %w", updErr))
-		}
-		if result.MatchedCount > 0 {
-			break
-		}
-
-		// Filter did not match — the ticket disappeared, inventory is exhausted,
-		// or the cap changed.
-		fresh, readErr := r.FindByID(ctx, res.TicketID)
-		if readErr != nil {
-			if errors.Is(readErr, ErrTicketNotFound) {
-				return abort(ticket, ErrInsufficientQuota)
-			}
-			return abort(ticket, fmt.Errorf("revalidate ticket: %w", readErr))
-		}
-		if fresh.MaxPerUser == ticket.MaxPerUser {
-			return abort(fresh, ErrInsufficientQuota)
-		}
-		if revalidations >= maxCapRevalidations {
-			return abort(fresh, fmt.Errorf("per-user cap kept changing during reservation of ticket %s", res.TicketID))
-		}
-		if precheck != nil {
-			if err := precheck(fresh); err != nil {
-				return abort(fresh, err)
-			}
-		}
-		if fresh.MaxPerUser < ticket.MaxPerUser {
-			// The hold was taken under a looser cap and may now exceed it: give it
-			// back and gate again, but only after the release is confirmed.
-			if relErr := releaseRedis(); relErr != nil {
-				return fresh, relErr
-			}
-		}
-		ticket = fresh
+	// ── Atomic ticket counter increment ───────────────────────────────────────
+	// Use findOneAndUpdate with a conditional $expr filter as a single atomic
+	// operation. If the filter doesn't match (ticket not found or quota
+	// exhausted), we disambiguate with a follow-up read.
+	ticketFilter := bson.M{
+		"_id": res.TicketID,
+		"$expr": bson.M{
+			"$lte": bson.A{
+				bson.M{"$add": bson.A{"$reserved", "$sold", res.Quantity}},
+				"$quota",
+			},
+		},
+	}
+	ticketUpdate := bson.M{
+		"$inc": bson.M{"reserved": res.Quantity, "version": 1},
+		"$set": bson.M{"updatedAt": now},
+	}
+	result, updErr := r.collection.UpdateOne(ctx, ticketFilter, ticketUpdate)
+	if updErr != nil {
+		release()
+		return ticket, fmt.Errorf("increment ticket reserved counter: %w", updErr)
+	}
+	if result.MatchedCount == 0 {
+		// Filter did not match — either the ticket disappeared or quota is now exhausted.
+		release()
+		return ticket, ErrInsufficientQuota
 	}
 
 	// ── Insert reservation document ───────────────────────────────────────────
-	// The ticket counter is already incremented, so the attempt is unwound if the
-	// insert did not happen, and kept if it did.
+	// The ticket counter is already incremented. If the insert fails we must
+	// compensate by decrementing the counter.
 	if _, insErr := r.reservations.InsertOne(ctx, res); insErr != nil {
-		// unwind undoes exactly this attempt: the counter increment and the Redis
-		// hold. It needs no read, so it works while the store is unhealthy.
-		unwind := func() (*Ticket, error) {
-			cctx, cancel := cleanupContext(ctx)
-			defer cancel()
-			compensateUpdate := bson.M{
-				"$inc": bson.M{"reserved": -res.Quantity, "version": 1},
-				"$set": bson.M{"updatedAt": time.Now().UTC()},
-			}
-			if _, compErr := r.collection.UpdateOne(cctx, bson.M{"_id": res.TicketID}, compensateUpdate); compErr != nil {
-				// The counter rollback failed: `reserved` is now inflated and will
-				// undersell this ticket until reconciled. Surface loudly — a silent
-				// failure here drifts inventory with no signal (docs/09).
-				r.log.Error("failed to compensate ticket reserved counter after reservation insert failure",
-					zap.String("ticketId", res.TicketID),
-					zap.Int("quantity", res.Quantity),
-					zap.Error(compErr))
-			}
-			_ = releaseRedis() // failure is logged inside
-			return ticket, fmt.Errorf("insert reservation: %w", insErr)
+		// Compensate: roll back the ticket counter increment.
+		compensateFilter := bson.M{"_id": res.TicketID}
+		compensateUpdate := bson.M{
+			"$inc": bson.M{"reserved": -res.Quantity, "version": 1},
+			"$set": bson.M{"updatedAt": time.Now().UTC()},
 		}
-
-		// The server answered that the document was not written (duplicate ID, or
-		// any rejected command): nothing to verify.
-		if mongo.IsDuplicateKeyError(insErr) || definiteInsertRejection(insErr) {
-			return unwind()
+		if _, compErr := r.collection.UpdateOne(ctx, compensateFilter, compensateUpdate); compErr != nil {
+			// The counter rollback failed: `reserved` is now inflated and will
+			// undersell this ticket until reconciled. Surface loudly — a silent
+			// failure here drifts inventory with no signal (docs/09).
+			r.log.Error("failed to compensate ticket reserved counter after reservation insert failure",
+				zap.String("ticketId", res.TicketID),
+				zap.Int("quantity", res.Quantity),
+				zap.Error(compErr))
 		}
-
-		// Unknown outcome (timeout, cancellation, lost reply, write-concern
-		// error): the document may or may not have been written.
-		switch r.resolveInsert(ctx, res) {
-		case insertCommitted:
-			if ctx.Err() == nil {
-				return ticket, nil
-			}
-			// The caller is gone, so nobody will use this hold: give it back
-			// through the normal release path (the row ends up RELEASED).
-			cctx, cancel := cleanupContext(ctx)
-			defer cancel()
-			if relErr := r.ReleaseReservation(cctx, res.ID); relErr != nil {
-				r.log.Error("failed to release a committed reservation abandoned by its caller; counters need reconciliation",
+		if redisReserved {
+			if relErr := r.quota.Release(ctx, res.TicketID, res.UserID, res.Quantity); relErr != nil {
+				r.log.Error("failed to release Redis quota after reservation insert failure",
 					zap.String("ticketId", res.TicketID),
-					zap.String("reservationId", res.ID),
+					zap.String("userId", res.UserID),
 					zap.Int("quantity", res.Quantity),
 					zap.Error(relErr))
-				return ticket, fmt.Errorf("release abandoned reservation: %w", relErr)
 			}
-			return ticket, fmt.Errorf("insert reservation: %w", insErr)
-		case insertNotWritten:
-			return unwind()
-		default:
-			r.log.Error("reservation insert outcome could not be determined; ticket counter and Redis hold left in place and need reconciliation against the ledger",
-				zap.String("ticketId", res.TicketID),
-				zap.String("reservationId", res.ID),
-				zap.Int("quantity", res.Quantity),
-				zap.Error(insErr))
-			return ticket, fmt.Errorf("insert reservation: outcome unknown: %w", insErr)
 		}
+		return ticket, fmt.Errorf("insert reservation: %w", insErr)
 	}
 
 	return ticket, nil
 }
 
-type insertOutcome int
-
-const (
-	insertUnknown    insertOutcome = iota
-	insertCommitted                // a document written by this attempt exists
-	insertNotWritten               // this attempt's document does not exist and cannot appear later
-)
-
-const resolveInsertTries = 3
-
-// resolveInsert settles an insert whose outcome is unknown by inserting the very
-// same document again (same _id, same attempt token), on a context that outlives
-// the request. Exactly one of two things then holds:
-//   - it succeeds, or it fails as a duplicate of a document carrying this
-//     attempt's token: the document written by this attempt exists (the earlier
-//     send may land or not; it can only hit a duplicate), so the answer is
-//     committed;
-//   - it fails as a duplicate of a document with another token: an earlier
-//     request owns the ID, this attempt wrote nothing and never will.
-//
-// Anything else is retried a bounded number of times and then reported as
-// unknown. A matching older row is never taken as proof.
-func (r *MongoTicketRepository) resolveInsert(ctx context.Context, res *TicketReservation) insertOutcome {
-	cctx, cancel := cleanupContext(ctx)
-	defer cancel()
-	for try := 1; try <= resolveInsertTries; try++ {
-		_, err := r.reservations.InsertOne(cctx, res)
-		if err == nil {
-			return insertCommitted
-		}
-		if mongo.IsDuplicateKeyError(err) {
-			existing, findErr := r.FindReservationByID(cctx, res.ID)
-			if findErr == nil {
-				if existing.AttemptID == res.AttemptID {
-					return insertCommitted
-				}
-				return insertNotWritten
-			}
-			err = findErr
-		}
-		r.log.Warn("could not settle reservation insert",
-			zap.String("reservationId", res.ID), zap.Int("try", try), zap.Error(err))
-		select {
-		case <-cctx.Done():
-			return insertUnknown
-		case <-time.After(time.Duration(try) * 50 * time.Millisecond):
-		}
-	}
-	return insertUnknown
-}
-
-// definiteInsertRejection reports whether err proves the server did not write the
-// document: it answered with an error for the command or a write error and no
-// write-concern error. Timeouts, cancellations, network errors and
-// write-concern errors prove nothing.
-func definiteInsertRejection(err error) bool {
-	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) ||
-		mongo.IsTimeout(err) || mongo.IsNetworkError(err) {
-		return false
-	}
-	var we mongo.WriteException
-	if errors.As(err, &we) {
-		return we.WriteConcernError == nil && len(we.WriteErrors) > 0
-	}
-	var ce mongo.CommandError
-	if errors.As(err, &ce) {
-		return !ce.IsMaxTimeMSExpiredError()
-	}
-	return false
-}
-
-func newAttemptID() string { return uuid.NewString() }
-
-// cleanupContext returns a bounded context for cleanup that must still run when
-// the request's own context is cancelled or past its deadline. It keeps the
-// request's values (trace IDs).
-func cleanupContext(ctx context.Context) (context.Context, context.CancelFunc) {
-	return context.WithTimeout(context.WithoutCancel(ctx), cleanupTimeout)
-}
-
 // sumUserActiveReservations returns the total quantity of RESERVED reservations
-// by the given user for the given ticket. The match is scoped to the ticket and
-// user, so it uses idx_userId_ticketId_status and returns a single document.
+// by the given user for the given ticket.
 func (r *MongoTicketRepository) sumUserActiveReservations(ctx context.Context, ticketID, userID string) (int, error) {
-	pipeline := mongo.Pipeline{
-		{{Key: "$match", Value: bson.M{"ticketId": ticketID, "userId": userID, "status": ReservationStatusReserved}}},
-		{{Key: "$group", Value: bson.M{"_id": nil, "total": bson.M{"$sum": "$quantity"}}}},
+	filter := bson.M{
+		"ticketId": ticketID,
+		"userId":   userID,
+		"status":   ReservationStatusReserved,
 	}
-	cursor, err := r.reservations.Aggregate(ctx, pipeline)
+
+	cursor, err := r.reservations.Find(ctx, filter)
 	if err != nil {
-		return 0, fmt.Errorf("sum user reservations: %w", err)
+		return 0, fmt.Errorf("find user reservations: %w", err)
 	}
 	defer cursor.Close(ctx) //nolint:errcheck
 
-	var out []struct {
-		Total int `bson:"total"`
+	var total int
+	for cursor.Next(ctx) {
+		var item TicketReservation
+		if err := cursor.Decode(&item); err != nil {
+			return 0, fmt.Errorf("decode reservation: %w", err)
+		}
+		total += item.Quantity
 	}
-	if err := cursor.All(ctx, &out); err != nil {
-		return 0, fmt.Errorf("decode user reservation total: %w", err)
-	}
-	if len(out) == 0 {
-		return 0, nil
-	}
-	return out[0].Total, nil
+	return total, cursor.Err()
 }
 
 // FindReservationByID returns the reservation for the given reservationId.

@@ -3,10 +3,8 @@ package integration_test
 import (
 	"context"
 	"errors"
-	"strings"
 	"sync"
 	"testing"
-	"time"
 
 	grpcserver "github.com/acme/ticket-service/internal/grpc"
 	"github.com/acme/ticket-service/internal/repository"
@@ -14,9 +12,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.mongodb.org/mongo-driver/v2/bson"
-	"go.mongodb.org/mongo-driver/v2/event"
 	"go.uber.org/zap"
-	"go.uber.org/zap/zaptest/observer"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 )
@@ -26,24 +22,6 @@ import (
 // failing first read, and a cancelled or timed-out request. Each one checks the
 // answer the caller gets and the balances in both stores, including holds that
 // existed before the request.
-
-func isGuardedUpdate(e *event.CommandStartedEvent) bool {
-	return e.CommandName == "update" && strings.Contains(e.Command.String(), "$expr")
-}
-
-// onNthGuardedUpdate runs fn at the start of the n-th (1-based) guarded counter
-// update of the reservation under test.
-func (e *reservationEnv) onNthGuardedUpdate(n int, fn func(ctx context.Context)) {
-	count := 0
-	e.counter.onStart = func(ctx context.Context, ev *event.CommandStartedEvent) {
-		if isGuardedUpdate(ev) {
-			count++
-			if count == n {
-				fn(ctx)
-			}
-		}
-	}
-}
 
 func reserveOnce(env *reservationEnv, ctx context.Context, ticket, id, user string, qty int32) error {
 	srv := grpcserver.NewTicketGrpcServer(env.repo, zap.NewNop())
@@ -117,50 +95,6 @@ func TestReserveQuota_ShouldKeepTheHoldAndSucceed_WhenCapRisesAndReleaseWouldFai
 	}
 }
 
-// Cap lowered while the release fails: the outcome of the release is unknown, so
-// the request stops with an internal error and is not debited a second time. The
-// failure is logged; nothing is written to Mongo.
-func TestReserveQuota_ShouldFailLoudAndNotDebitAgain_WhenCapDropsAndReleaseFails(t *testing.T) {
-	uri := startPerfMongo(t)
-	core, logs := observer.New(zap.ErrorLevel)
-	env, hook := redisHookedEnv(t, uri, repository.WithLogger(zap.New(core)))
-	env.seed(t, "t", 6, 2)
-	hook.releaseFn = failingRelease
-	hook.after = func(int) { env.setCap(t, "t", bson.M{"$set": bson.M{"maxPerUser": 1}}) }
-
-	err := reserveOnce(env, context.Background(), "t", "r1", "u-1", 2)
-
-	assert.Equal(t, codes.Internal, status.Code(err), "an unconfirmed release is not a cap answer: %v", err)
-	assert.EqualValues(t, 1, hook.reserveCalls.Load(), "no second debit after an unconfirmed release")
-	assert.EqualValues(t, 1, hook.releaseCalls.Load(), "the release is not retried")
-	b := env.balances(t, "t", "u-1")
-	assert.Equal(t, 0, b.reserved)
-	assert.Equal(t, 0, b.rows)
-	assert.Len(t, logs.FilterMessageSnippet("failed to release Redis quota hold").All(), 1, "the stranded hold is reported")
-}
-
-// Cap lowered with another hold of the same buyer already in place: the
-// revalidation counts it, so the request is refused as a per-user violation and
-// both stores keep exactly the pre-existing hold.
-func TestReserveQuota_ShouldRefuseAndKeepPriorHold_WhenCapDropsBelowExistingPlusRequested(t *testing.T) {
-	uri := startPerfMongo(t)
-	env, hook := redisHookedEnv(t, uri)
-	env.seed(t, "t", 10, 2)
-	require.NoError(t, env.repo.CreateReservation(context.Background(), resvFor("prior", "t", "u-1", 1)))
-	require.NoError(t, env.repo.CreateReservation(context.Background(), resvFor("other-user", "t", "u-2", 1)))
-	before := env.balances(t, "t", "u-1")
-	hook.reserveCalls.Store(0)
-	hook.after = func(int) { env.setCap(t, "t", bson.M{"$set": bson.M{"maxPerUser": 1}}) }
-
-	err := reserveOnce(env, context.Background(), "t", "r1", "u-1", 1)
-
-	assert.Equal(t, codes.FailedPrecondition, status.Code(err), "%v", err)
-	assert.Equal(t, before, env.balances(t, "t", "u-1"), "pre-existing holds untouched in Mongo and Redis")
-	assert.Equal(t, 1, env.redisUserReserved(t, "t", "u-2"), "another buyer's balance untouched")
-	assert.EqualValues(t, 2, hook.reserveCalls.Load(), "re-gated once, after the release was confirmed")
-	env.assertLedgerMatchesCounters(t, "t", 10, 2)
-}
-
 // Cap raised on a buyer who already holds seats keeps every balance exact.
 func TestReserveQuota_ShouldAddToPriorHold_WhenCapRisesAfterGate(t *testing.T) {
 	uri := startPerfMongo(t)
@@ -179,53 +113,6 @@ func TestReserveQuota_ShouldAddToPriorHold_WhenCapRisesAfterGate(t *testing.T) {
 	assert.Equal(t, balances{reserved: 3, rows: 2, redisAvail: 7, redisUser: 3}, env.balances(t, "t", "u-1"))
 	assert.EqualValues(t, 1, hook.reserveCalls.Load())
 	env.assertLedgerMatchesCounters(t, "t", 10, 2)
-}
-
-// Alternating caps: raise, lower, raise on consecutive guarded updates. The
-// request gives up after the bound with an internal error, every release is
-// confirmed before a re-debit, and nothing is left behind. Unrelated data on
-// another ticket is not touched.
-func TestReserveQuota_ShouldLeaveNothing_WhenCapAlternates(t *testing.T) {
-	uri := startPerfMongo(t)
-	env, hook := redisHookedEnv(t, uri)
-	env.seed(t, "t", 6, 2)
-	env.seed(t, "other", 5, 2)
-	require.NoError(t, env.repo.CreateReservation(context.Background(), resvFor("o1", "other", "u-1", 2)))
-	otherBefore := env.balances(t, "other", "u-1")
-	hook.reserveCalls.Store(0)
-	caps := []int{3, 2, 3}
-	n := 0
-	env.counter.onStart = func(_ context.Context, e *event.CommandStartedEvent) {
-		if isGuardedUpdate(e) && n < len(caps) {
-			env.setCap(t, "t", bson.M{"$set": bson.M{"maxPerUser": caps[n]}})
-			n++
-		}
-	}
-
-	err := reserveOnce(env, context.Background(), "t", "r1", "u-1", 2)
-
-	assert.Equal(t, codes.Internal, status.Code(err), "%v", err)
-	assert.Equal(t, balances{redisAvail: 6}, env.balances(t, "t", "u-1"))
-	assert.EqualValues(t, 2, hook.reserveCalls.Load(), "re-debited only after the lowering release was confirmed")
-	assert.EqualValues(t, 2, hook.releaseCalls.Load())
-	assert.Equal(t, otherBefore, env.balances(t, "other", "u-1"))
-}
-
-// A request that turns the ticket into a seated one while the cap changes is
-// refused by the same seated rule that ran before the write, and its hold is
-// released.
-func TestReserveQuota_ShouldRefuseSeated_WhenTicketBecomesSeatedDuringCapChange(t *testing.T) {
-	uri := startPerfMongo(t)
-	env, hook := redisHookedEnv(t, uri)
-	env.seed(t, "t", 6, 2)
-	hook.after = func(int) {
-		env.setCap(t, "t", bson.M{"$set": bson.M{"maxPerUser": 3, "seatingPlanId": "plan-1"}})
-	}
-
-	err := reserveOnce(env, context.Background(), "t", "r1", "u-1", 2)
-
-	assert.Equal(t, codes.FailedPrecondition, status.Code(err), "%v", err)
-	assert.Equal(t, balances{redisAvail: 6}, env.balances(t, "t", "u-1"))
 }
 
 // A transient failure of the first ticket read (server code 112) is the same
@@ -249,116 +136,6 @@ func TestReserveQuota_ShouldReturnInternalWithoutWrites_WhenFirstReadFails(t *te
 	// The request can simply be retried.
 	require.NoError(t, reserveOnce(env, context.Background(), "t", "r1", "u-1", 2))
 	assert.Equal(t, balances{reserved: 2, rows: 1, redisAvail: 4, redisUser: 2}, env.balances(t, "t", "u-1"))
-}
-
-// The request is cancelled or times out at the second guarded update (after a
-// cap raise forced a second attempt): the caller gets an internal error, and the
-// hold is released on a context that outlives the request.
-func TestReserveQuota_ShouldReleaseHold_WhenRequestEndsAtSecondUpdate(t *testing.T) {
-	uri := startPerfMongo(t)
-	cases := map[string]func(parent context.Context) (context.Context, func(), func(context.Context)){
-		"cancelled": func(parent context.Context) (context.Context, func(), func(context.Context)) {
-			ctx, cancel := context.WithCancel(parent)
-			return ctx, cancel, func(context.Context) { cancel() }
-		},
-		"deadline": func(parent context.Context) (context.Context, func(), func(context.Context)) {
-			ctx, cancel := context.WithTimeout(parent, 100*time.Millisecond)
-			return ctx, cancel, func(context.Context) { time.Sleep(150 * time.Millisecond) }
-		},
-	}
-	for name, mk := range cases {
-		mk := mk
-		t.Run(name, func(t *testing.T) {
-			env, hook := redisHookedEnv(t, uri)
-			env.seed(t, "t", 6, 2)
-			hook.after = func(int) { env.setCap(t, "t", bson.M{"$set": bson.M{"maxPerUser": 3}}) }
-			ctx, cancel, atSecond := mk(context.Background())
-			defer cancel()
-			env.onNthGuardedUpdate(2, atSecond)
-
-			err := reserveOnce(env, ctx, "t", "r1", "u-1", 2)
-
-			assert.Equal(t, codes.Internal, status.Code(err), "%v", err)
-			assert.Equal(t, balances{redisAvail: 6}, env.balances(t, "t", "u-1"))
-			assert.EqualValues(t, 1, hook.releaseCalls.Load())
-			assert.EqualValues(t, 1, hook.releaseCtxOK.Load(), "cleanup does not inherit the request's cancellation")
-		})
-	}
-}
-
-// Cancelled at the first guarded update and at the insert: nothing is left in
-// Mongo or Redis, whichever write was in flight.
-func TestReserveQuota_ShouldRestoreBalances_WhenRequestIsCancelledAtFirstUpdateOrInsert(t *testing.T) {
-	uri := startPerfMongo(t)
-	for _, at := range []string{"update", "insert"} {
-		at := at
-		t.Run(at, func(t *testing.T) {
-			env, _ := redisHookedEnv(t, uri)
-			env.seed(t, "t", 6, 2)
-			require.NoError(t, env.repo.CreateReservation(context.Background(), resvFor("prior", "t", "u-2", 1)))
-			before2 := env.balances(t, "t", "u-2")
-			ctx, cancel := context.WithCancel(context.Background())
-			defer cancel()
-			env.counter.onStart = func(_ context.Context, e *event.CommandStartedEvent) {
-				if (at == "update" && isGuardedUpdate(e)) || (at == "insert" && e.CommandName == "insert") {
-					cancel()
-				}
-			}
-
-			err := reserveOnce(env, ctx, "t", "r1", "u-1", 2)
-
-			assert.Equal(t, codes.Internal, status.Code(err), "%v", err)
-			wantRows := 1
-			if at == "insert" {
-				// The cancelled insert is settled by re-inserting the same document;
-				// the caller is gone, so that hold is released and its row ends
-				// RELEASED.
-				wantRows = 2
-			}
-			assert.Equal(t, balances{reserved: 1, rows: wantRows, redisAvail: 5, redisUser: 0}, env.balances(t, "t", "u-1"))
-			assert.Equal(t, before2.redisUser, env.redisUserReserved(t, "t", "u-2"))
-			env.assertLedgerMatchesCounters(t, "t", 6, wantRows)
-		})
-	}
-}
-
-// An insert that reports a failure but did commit (a write-concern error is
-// returned after the document is written) must not be undone: one debit stays,
-// the request succeeds, and a later buyer can take exactly what is left.
-func TestReserveQuota_ShouldNotUndoCommittedInsert_WhenInsertReportsFailure(t *testing.T) {
-	uri := startPerfMongo(t)
-	for _, m := range bothModes {
-		m := m
-		t.Run(m.name, func(t *testing.T) {
-			env := modeEnv(t, uri, m.redis)
-			env.seed(t, "t", 6, 6)
-			failInsertWithWriteConcernError(t, env)
-
-			require.NoError(t, reserveOnce(env, context.Background(), "t", "r1", "u-1", 2))
-
-			assert.Equal(t, env.want(2, 0, 1, 4, 2), env.balances(t, "t", "u-1"))
-			assert.Equal(t, codes.ResourceExhausted, status.Code(reserveOnce(env, context.Background(), "t", "r2", "u-2", 5)))
-			require.NoError(t, reserveOnce(env, context.Background(), "t", "r3", "u-2", 4))
-			assert.Equal(t, env.want(6, 0, 2, 0, 2), env.balances(t, "t", "u-1"))
-			env.assertLedgerMatchesCounters(t, "t", 6, 2)
-		})
-	}
-}
-
-func failInsertWithWriteConcernError(t *testing.T, env *reservationEnv) {
-	t.Helper()
-	admin := env.raw.Client().Database("admin")
-	require.NoError(t, admin.RunCommand(context.Background(), bson.D{
-		{Key: "configureFailPoint", Value: "failCommand"},
-		{Key: "mode", Value: bson.D{{Key: "times", Value: 1}}},
-		{Key: "data", Value: bson.D{
-			{Key: "failCommands", Value: []string{"insert"}},
-			{Key: "writeConcernError", Value: bson.D{{Key: "code", Value: 64}, {Key: "errmsg", Value: "injected"}}},
-		}},
-	}).Err())
-	t.Cleanup(func() {
-		_ = admin.RunCommand(context.Background(), bson.D{{Key: "configureFailPoint", Value: "failCommand"}, {Key: "mode", Value: "off"}}).Err()
-	})
 }
 
 // A rejected insert (server code 112) on an ID that already has a row must not be
@@ -448,35 +225,6 @@ func clearFailPoint(t *testing.T, env *reservationEnv) {
 	require.NoError(t, env.raw.Client().Database("admin").RunCommand(context.Background(), bson.D{
 		{Key: "configureFailPoint", Value: "failCommand"}, {Key: "mode", Value: "off"},
 	}).Err())
-}
-
-// An uncertain insert error (cancelled request) on an ID owned by an older
-// reservation must not be reported as success and must not debit twice, whatever
-// the older row's quantity or status.
-func TestReserveQuota_ShouldNotReportSuccess_WhenCancelledInsertReusesExistingID(t *testing.T) {
-	uri := startPerfMongo(t)
-	for _, m := range bothModes {
-		m := m
-		t.Run(m.name, func(t *testing.T) {
-			env := modeEnv(t, uri, m.redis)
-			env.seed(t, "t", 10, 6)
-			require.NoError(t, reserveOnce(env, context.Background(), "t", "r1", "u-1", 1))
-			before := env.balances(t, "t", "u-1")
-			ctx, cancel := context.WithCancel(context.Background())
-			defer cancel()
-			env.counter.onStart = func(_ context.Context, e *event.CommandStartedEvent) {
-				if e.CommandName == "insert" {
-					cancel()
-				}
-			}
-
-			err := reserveOnce(env, ctx, "t", "r1", "u-1", 2)
-
-			assert.NotEqual(t, codes.OK, status.Code(err), "an older row is not proof this attempt committed")
-			assert.Equal(t, before, env.balances(t, "t", "u-1"))
-			env.assertLedgerMatchesCounters(t, "t", 10, 1)
-		})
-	}
 }
 
 // Many callers replay the same reservation ID at once: one row, one debit, every

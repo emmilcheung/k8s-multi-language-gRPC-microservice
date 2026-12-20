@@ -76,26 +76,23 @@ func (e *reservationEnv) commandCount(name string) int {
 	return counts[name]
 }
 
-// With Redis configured, a transient failure of the first ticket read skips the
-// Redis gate and the read is retried once; Mongo's guarded update still decides
-// the reservation. This is how the path behaved before the read was shared, so
-// it must keep working.
-func TestCreateReservation_ShouldRecover_WhenTransientTicketReadFailsWithRedisConfigured(t *testing.T) {
+// A failed first ticket read never bypasses the Redis gate: it is returned before
+// Redis or Mongo is written, so a transient read fault cannot admit a request the
+// gate would have refused.
+func TestCreateReservation_ShouldReturnErrorBeforeRedis_WhenTransientTicketReadFailsWithRedisConfigured(t *testing.T) {
 	uri := startPerfMongo(t)
 	env := newReservationEnv(t, uri, dbName(t.Name()), true)
 	env.seed(t, "tr", 5, 5)
-	ctx := context.Background()
 
 	failCommands(t, env, []string{"find"}, 0, 1)
 	env.counter.reset()
-	require.NoError(t, env.repo.CreateReservation(ctx, resvFor("r1", "tr", "u-1", 2)))
+	err := env.repo.CreateReservation(context.Background(), resvFor("r1", "tr", "u-1", 2))
 
-	assert.Equal(t, 2, env.commandCount("find"), "failed read is retried exactly once")
-	assert.Equal(t, 1, env.commandCount("update"), "the guarded update is not retried")
-	assert.Equal(t, 1, env.commandCount("insert"), "the insert is not retried")
-	env.assertLedgerMatchesCounters(t, "tr", 5, 1)
-	// The gate was skipped, so Redis was not charged for this reservation; the
-	// reconciler later corrects availability from Mongo (quota - reserved - sold).
+	require.Error(t, err)
+	assert.NotErrorIs(t, err, repository.ErrTicketNotFound)
+	assert.Equal(t, 1, env.commandCount("find"))
+	assert.Zero(t, env.commandCount("update")+env.commandCount("insert"), "no write after a failed read")
+	env.assertLedgerMatchesCounters(t, "tr", 5, 0)
 	assert.Equal(t, 5, env.redisAvailable(t, "tr"))
 	assert.Equal(t, 0, env.redisUserReserved(t, "tr", "u-1"))
 }
