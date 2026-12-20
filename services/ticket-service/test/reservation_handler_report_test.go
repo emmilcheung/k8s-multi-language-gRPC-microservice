@@ -26,13 +26,33 @@ import (
 // hookedQuota runs after() once a Redis reservation succeeded and before the
 // repository continues, which is the window in which an operator can change the
 // per-user cap. It makes that interleaving deterministic.
+//
+// reserveCalls and releaseCalls count every Redis debit and release the
+// repository attempts. releaseFn, when set, replaces Release (the inner manager
+// is not called), to simulate a release whose outcome is unknown.
 type hookedQuota struct {
 	cache.QuotaManager
-	after func(attempt int)
-	calls int
+	after        func(attempt int)
+	calls        int
+	releaseFn    func(ctx context.Context) error
+	reserveCalls atomic.Int32
+	releaseCalls atomic.Int32
+	releaseCtxOK atomic.Int32 // releases that ran with a live (not cancelled) context
+}
+
+func (h *hookedQuota) Release(ctx context.Context, ticketID, userID string, qty int) error {
+	h.releaseCalls.Add(1)
+	if ctx.Err() == nil {
+		h.releaseCtxOK.Add(1)
+	}
+	if h.releaseFn != nil {
+		return h.releaseFn(ctx)
+	}
+	return h.QuotaManager.Release(ctx, ticketID, userID, qty)
 }
 
 func (h *hookedQuota) Reserve(ctx context.Context, ticketID, userID string, qty, maxPerUser int) error {
+	h.reserveCalls.Add(1)
 	err := h.QuotaManager.Reserve(ctx, ticketID, userID, qty, maxPerUser)
 	if err == nil && h.after != nil {
 		h.calls++
@@ -50,12 +70,12 @@ func (e *reservationEnv) setCap(t *testing.T, ticketID string, update bson.M) {
 }
 
 // redisHookedEnv returns an env whose repository goes through a hookedQuota.
-func redisHookedEnv(t *testing.T, uri string) (*reservationEnv, *hookedQuota) {
+func redisHookedEnv(t *testing.T, uri string, extra ...repository.Option) (*reservationEnv, *hookedQuota) {
 	t.Helper()
 	env := newReservationEnv(t, uri, dbName(t.Name()), true)
 	hook := &hookedQuota{QuotaManager: env.quota}
 	repo, err := repository.NewMongoTicketRepositoryWithClient(context.Background(), env.raw.Client(), env.raw.Name(),
-		repository.WithQuotaManager(hook))
+		append([]repository.Option{repository.WithQuotaManager(hook)}, extra...)...)
 	require.NoError(t, err)
 	env.repo = repo
 	return env, hook

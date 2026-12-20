@@ -46,6 +46,10 @@ type commandCounter struct {
 	mu     sync.Mutex
 	counts map[string]int
 	sample map[string]bson.Raw // first command document seen per name, for explain
+	// onStart, when set, runs for every counted command just before it is sent,
+	// on the calling goroutine and outside the lock, so a test can change state
+	// or cancel the request at an exact point of the reservation.
+	onStart func(ctx context.Context, e *event.CommandStartedEvent)
 }
 
 var ignoredCommands = map[string]bool{
@@ -55,7 +59,7 @@ var ignoredCommands = map[string]bool{
 }
 
 func (c *commandCounter) monitor() *event.CommandMonitor {
-	return &event.CommandMonitor{Started: func(_ context.Context, e *event.CommandStartedEvent) {
+	return &event.CommandMonitor{Started: func(ctx context.Context, e *event.CommandStartedEvent) {
 		if e.DatabaseName != c.db || ignoredCommands[e.CommandName] {
 			return
 		}
@@ -64,7 +68,11 @@ func (c *commandCounter) monitor() *event.CommandMonitor {
 		if _, ok := c.sample[e.CommandName]; !ok {
 			c.sample[e.CommandName] = append(bson.Raw(nil), e.Command...)
 		}
+		hook := c.onStart
 		c.mu.Unlock()
+		if hook != nil {
+			hook(ctx, e)
+		}
 	}}
 }
 

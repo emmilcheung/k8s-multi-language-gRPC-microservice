@@ -26,6 +26,12 @@ import (
 // not combine skip and times). The fail point is switched off when the test ends.
 func failCommands(t *testing.T, env *reservationEnv, names []string, skip, times int) {
 	t.Helper()
+	failCommandsWithCode(t, env, names, skip, times, 2)
+}
+
+// failCommandsWithCode is failCommands with a chosen server error code.
+func failCommandsWithCode(t *testing.T, env *reservationEnv, names []string, skip, times, code int) {
+	t.Helper()
 	admin := env.raw.Client().Database("admin")
 	mode := bson.D{{Key: "times", Value: times}}
 	if skip > 0 {
@@ -36,7 +42,7 @@ func failCommands(t *testing.T, env *reservationEnv, names []string, skip, times
 		{Key: "mode", Value: mode},
 		{Key: "data", Value: bson.D{
 			{Key: "failCommands", Value: names},
-			{Key: "errorCode", Value: 2},
+			{Key: "errorCode", Value: code},
 		}},
 	}).Err())
 	t.Cleanup(func() {

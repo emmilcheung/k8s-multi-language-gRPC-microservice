@@ -12,6 +12,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.mongodb.org/mongo-driver/v2/bson"
+	"go.mongodb.org/mongo-driver/v2/event"
 	"go.uber.org/zap"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -42,7 +43,8 @@ func TestCreateReservation_ShouldRefuseAndRollBack_WhenCapDropsAfterRedisGate(t 
 	assert.Equal(t, 0, env.redisUserReserved(t, "cap", "u-1"), "Redis per-user count restored exactly")
 }
 
-// A raised cap is revalidated and then succeeds exactly once.
+// A raised cap is revalidated and then succeeds exactly once, keeping the Redis
+// hold taken for this request instead of releasing and debiting again.
 func TestCreateReservation_ShouldSucceedOnce_WhenCapRisesAfterRedisGate(t *testing.T) {
 	uri := startPerfMongo(t)
 	env, hook := redisHookedEnv(t, uri)
@@ -58,16 +60,22 @@ func TestCreateReservation_ShouldSucceedOnce_WhenCapRisesAfterRedisGate(t *testi
 	env.assertLedgerMatchesCounters(t, "cap", 4, 1)
 	assert.Equal(t, 2, env.redisAvailable(t, "cap"), "only the revalidated hold remains")
 	assert.Equal(t, 2, env.redisUserReserved(t, "cap", "u-1"))
+	assert.EqualValues(t, 1, hook.reserveCalls.Load(), "one Redis debit per request")
+	assert.Zero(t, hook.releaseCalls.Load(), "the valid hold is kept, not released and re-taken")
 }
 
 // A cap that keeps changing is not chased forever: the request fails after a
-// bounded number of revalidations and every Redis hold is rolled back.
+// bounded number of revalidations and the Redis hold is rolled back once.
 func TestCreateReservation_ShouldGiveUp_WhenCapKeepsChanging(t *testing.T) {
 	uri := startPerfMongo(t)
 	env, hook := redisHookedEnv(t, uri)
 	env.seed(t, "cap", 10, 2)
-	hook.after = func(attempt int) {
-		env.setCap(t, "cap", bson.M{"$set": bson.M{"maxPerUser": 2 + attempt}})
+	guarded := 0
+	env.counter.onStart = func(_ context.Context, e *event.CommandStartedEvent) {
+		if isGuardedUpdate(e) {
+			guarded++
+			env.setCap(t, "cap", bson.M{"$set": bson.M{"maxPerUser": 2 + guarded}})
+		}
 	}
 
 	env.counter.reset()
@@ -76,10 +84,12 @@ func TestCreateReservation_ShouldGiveUp_WhenCapKeepsChanging(t *testing.T) {
 	require.Error(t, err)
 	assert.NotErrorIs(t, err, repository.ErrInsufficientQuota)
 	assert.NotErrorIs(t, err, repository.ErrPerUserLimitExceeded)
-	assert.Equal(t, 3+3, env.commandCount("update"), "one guarded update per bounded attempt plus the three cap edits")
+	assert.Equal(t, 3, guarded, "one guarded update per bounded attempt")
 	env.assertLedgerMatchesCounters(t, "cap", 10, 0)
 	assert.Equal(t, 10, env.redisAvailable(t, "cap"))
 	assert.Equal(t, 0, env.redisUserReserved(t, "cap", "u-1"))
+	assert.EqualValues(t, 1, hook.reserveCalls.Load())
+	assert.EqualValues(t, 1, hook.releaseCalls.Load())
 }
 
 // Without Redis the same guard applies, and an absent maxPerUser field counts as
