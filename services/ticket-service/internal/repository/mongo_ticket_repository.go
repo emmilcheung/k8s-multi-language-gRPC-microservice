@@ -334,6 +334,15 @@ type TicketRepository interface {
 	Close(ctx context.Context) error
 }
 
+// SnapshotReserver is implemented by repositories whose reservation path reads
+// the authoritative ticket itself. ReserveWithTicket behaves like
+// CreateReservation but also returns that request-local snapshot and runs
+// precheck on it before any write, so callers need no separate (possibly cached)
+// lookup to validate or describe the ticket.
+type SnapshotReserver interface {
+	ReserveWithTicket(ctx context.Context, res *TicketReservation, precheck func(*Ticket) error) (*Ticket, error)
+}
+
 // MongoTicketRepository implements TicketRepository against MongoDB.
 type MongoTicketRepository struct {
 	client       *mongo.Client
@@ -1012,6 +1021,30 @@ func (r *MongoTicketRepository) ReleaseTicket(ctx context.Context, ticketID stri
 // Returns ErrInsufficientQuota if quota - reserved - sold < quantity.
 // Returns ErrPerUserLimitExceeded if the per-user cap would be breached.
 func (r *MongoTicketRepository) CreateReservation(ctx context.Context, res *TicketReservation) error {
+	_, err := r.ReserveWithTicket(ctx, res, nil)
+	return err
+}
+
+// maxCapRevalidations bounds how often one reservation re-reads the ticket after
+// the per-user cap changed underneath it. Each retry follows a cap edit by an
+// operator, so one is already unusual; the bound only stops a pathological flip
+// loop from spinning.
+const maxCapRevalidations = 2
+
+// ReserveWithTicket is CreateReservation that also hands back the ticket
+// snapshot the decision was made on, and runs precheck on that snapshot before
+// any Redis or Mongo write. The snapshot is read from MongoDB for this request
+// (never from a cache) so callers can answer from it without a second lookup.
+// A non-nil ticket is returned with every error raised after the read; precheck
+// errors are returned unchanged.
+//
+// The guarded counter update also requires the per-user cap to be the one the
+// Redis gate and the per-user count were evaluated against. If an operator
+// lowered or raised the cap in between, the attempt's Redis hold is released
+// and the reservation is revalidated against the new cap (at most
+// maxCapRevalidations times) instead of committing under a cap that no longer
+// holds.
+func (r *MongoTicketRepository) ReserveWithTicket(ctx context.Context, res *TicketReservation, precheck func(*Ticket) error) (*Ticket, error) {
 	now := time.Now().UTC()
 	if res.CreatedAt.IsZero() {
 		res.CreatedAt = now
@@ -1019,17 +1052,10 @@ func (r *MongoTicketRepository) CreateReservation(ctx context.Context, res *Tick
 	res.UpdatedAt = now
 	res.Status = ReservationStatusReserved
 
-	// ── Redis hot-path gate ────────────────────────────────────────────────────
-	// When Redis is available, reject obvious quota/limit violations before
-	// hitting Mongo. This reduces write amplification on sold-out tickets and
-	// provides low-latency feedback to callers.
-	//
-	// If the availability key is not initialised (ErrKeyNotInitialised) we fall
-	// through to Mongo — the reservation ledger is authoritative.
-	// One ticket read serves both the Redis gate and the Mongo pre-checks. With
-	// Redis configured, a transient read failure skips the gate (Mongo's guarded
-	// update below still enforces quota) and the read is retried once; a missing
-	// ticket or a cancelled context is returned as is.
+	// One ticket read serves the precheck, the Redis gate and the Mongo
+	// pre-checks. With Redis configured, a transient read failure skips the gate
+	// (Mongo's guarded update below still enforces quota) and the read is retried
+	// once; a missing ticket or a cancelled context is returned as is.
 	ticket, findErr := r.FindByID(ctx, res.TicketID)
 	skipRedis := false
 	if findErr != nil && r.quota != nil && !errors.Is(findErr, ErrTicketNotFound) && ctx.Err() == nil {
@@ -1037,79 +1063,106 @@ func (r *MongoTicketRepository) CreateReservation(ctx context.Context, res *Tick
 		ticket, findErr = r.FindByID(ctx, res.TicketID)
 	}
 	if findErr != nil {
-		return findErr // ErrTicketNotFound or wrapped error
+		return nil, findErr // ErrTicketNotFound or wrapped error
+	}
+	if precheck != nil {
+		if err := precheck(ticket); err != nil {
+			return ticket, err
+		}
 	}
 
 	var redisReserved bool
-	if r.quota != nil && !skipRedis && ticket.MaxPerUser > 0 {
-		redisErr := r.quota.Reserve(ctx, res.TicketID, res.UserID, res.Quantity, ticket.MaxPerUser)
-		switch {
-		case errors.Is(redisErr, cache.ErrKeyNotInitialised):
-			// Key absent — fall through to Mongo; do not set redisReserved.
-		case errors.Is(redisErr, cache.ErrQuotaInsufficient):
-			return ErrInsufficientQuota
-		case errors.Is(redisErr, cache.ErrUserLimitExceeded):
-			return ErrPerUserLimitExceeded
-		case redisErr != nil:
-			return fmt.Errorf("redis reserve: %w", redisErr)
-		default:
-			redisReserved = true
+	releaseRedis := func() {
+		if redisReserved {
+			_ = r.quota.Release(ctx, res.TicketID, res.UserID, res.Quantity)
+			redisReserved = false
 		}
 	}
 
-	// Check overall quota first — if there is not enough inventory this takes
-	// precedence over the per-user cap, and the per-user lookup is skipped.
-	if ticket.Quota-ticket.Reserved-ticket.Sold < res.Quantity {
-		if redisReserved {
-			_ = r.quota.Release(ctx, res.TicketID, res.UserID, res.Quantity)
+	for revalidations := 0; ; revalidations++ {
+		// ── Redis hot-path gate ────────────────────────────────────────────────
+		// Reject obvious quota/limit violations before writing to Mongo. If the
+		// availability key is not initialised (ErrKeyNotInitialised) we fall
+		// through to Mongo — the reservation ledger is authoritative.
+		if r.quota != nil && !skipRedis && ticket.MaxPerUser > 0 {
+			redisErr := r.quota.Reserve(ctx, res.TicketID, res.UserID, res.Quantity, ticket.MaxPerUser)
+			switch {
+			case errors.Is(redisErr, cache.ErrKeyNotInitialised):
+				// Key absent — fall through to Mongo; do not set redisReserved.
+			case errors.Is(redisErr, cache.ErrQuotaInsufficient):
+				return ticket, ErrInsufficientQuota
+			case errors.Is(redisErr, cache.ErrUserLimitExceeded):
+				return ticket, ErrPerUserLimitExceeded
+			case redisErr != nil:
+				return ticket, fmt.Errorf("redis reserve: %w", redisErr)
+			default:
+				redisReserved = true
+			}
 		}
-		return ErrInsufficientQuota
-	}
 
-	userActive, sumErr := r.sumUserActiveReservations(ctx, res.TicketID, res.UserID)
-	if sumErr != nil {
-		if redisReserved {
-			_ = r.quota.Release(ctx, res.TicketID, res.UserID, res.Quantity)
+		// Check overall quota first — if there is not enough inventory this takes
+		// precedence over the per-user cap, and the per-user lookup is skipped.
+		if ticket.Quota-ticket.Reserved-ticket.Sold < res.Quantity {
+			releaseRedis()
+			return ticket, ErrInsufficientQuota
 		}
-		return fmt.Errorf("check per-user limit: %w", sumErr)
-	}
-	if userActive+res.Quantity > ticket.MaxPerUser {
-		if redisReserved {
-			_ = r.quota.Release(ctx, res.TicketID, res.UserID, res.Quantity)
-		}
-		return ErrPerUserLimitExceeded
-	}
 
-	// ── Atomic ticket counter increment ───────────────────────────────────────
-	// Use findOneAndUpdate with a conditional $expr filter as a single atomic
-	// operation. If the filter doesn't match (ticket not found or quota
-	// exhausted), we disambiguate with a follow-up read.
-	ticketFilter := bson.M{
-		"_id": res.TicketID,
-		"$expr": bson.M{
-			"$lte": bson.A{
-				bson.M{"$add": bson.A{"$reserved", "$sold", res.Quantity}},
-				"$quota",
-			},
-		},
-	}
-	ticketUpdate := bson.M{
-		"$inc": bson.M{"reserved": res.Quantity, "version": 1},
-		"$set": bson.M{"updatedAt": now},
-	}
-	result, updErr := r.collection.UpdateOne(ctx, ticketFilter, ticketUpdate)
-	if updErr != nil {
-		if redisReserved {
-			_ = r.quota.Release(ctx, res.TicketID, res.UserID, res.Quantity)
+		userActive, sumErr := r.sumUserActiveReservations(ctx, res.TicketID, res.UserID)
+		if sumErr != nil {
+			releaseRedis()
+			return ticket, fmt.Errorf("check per-user limit: %w", sumErr)
 		}
-		return fmt.Errorf("increment ticket reserved counter: %w", updErr)
-	}
-	if result.MatchedCount == 0 {
-		// Filter did not match — either the ticket disappeared or quota is now exhausted.
-		if redisReserved {
-			_ = r.quota.Release(ctx, res.TicketID, res.UserID, res.Quantity)
+		if userActive+res.Quantity > ticket.MaxPerUser {
+			releaseRedis()
+			return ticket, ErrPerUserLimitExceeded
 		}
-		return ErrInsufficientQuota
+
+		// ── Atomic ticket counter increment ────────────────────────────────────
+		// A single conditional update is the atomic step: inventory must still
+		// fit and the per-user cap must still be the one validated above (a
+		// missing field counts as 0, matching how the ticket was decoded). If the
+		// filter doesn't match, a follow-up read tells the causes apart.
+		ticketFilter := bson.M{
+			"_id": res.TicketID,
+			"$expr": bson.M{"$and": bson.A{
+				bson.M{"$lte": bson.A{
+					bson.M{"$add": bson.A{"$reserved", "$sold", res.Quantity}},
+					"$quota",
+				}},
+				bson.M{"$eq": bson.A{bson.M{"$ifNull": bson.A{"$maxPerUser", 0}}, ticket.MaxPerUser}},
+			}},
+		}
+		ticketUpdate := bson.M{
+			"$inc": bson.M{"reserved": res.Quantity, "version": 1},
+			"$set": bson.M{"updatedAt": now},
+		}
+		result, updErr := r.collection.UpdateOne(ctx, ticketFilter, ticketUpdate)
+		if updErr != nil {
+			releaseRedis()
+			return ticket, fmt.Errorf("increment ticket reserved counter: %w", updErr)
+		}
+		if result.MatchedCount > 0 {
+			break
+		}
+
+		// Filter did not match — the ticket disappeared, inventory is exhausted,
+		// or the cap changed. Roll back this attempt's Redis hold exactly, then
+		// look again.
+		releaseRedis()
+		fresh, readErr := r.FindByID(ctx, res.TicketID)
+		if readErr != nil {
+			if errors.Is(readErr, ErrTicketNotFound) {
+				return ticket, ErrInsufficientQuota
+			}
+			return ticket, fmt.Errorf("revalidate ticket: %w", readErr)
+		}
+		if fresh.MaxPerUser == ticket.MaxPerUser {
+			return fresh, ErrInsufficientQuota
+		}
+		ticket = fresh
+		if revalidations >= maxCapRevalidations {
+			return ticket, fmt.Errorf("per-user cap kept changing during reservation of ticket %s", res.TicketID)
+		}
 	}
 
 	// ── Insert reservation document ───────────────────────────────────────────
@@ -1140,10 +1193,10 @@ func (r *MongoTicketRepository) CreateReservation(ctx context.Context, res *Tick
 					zap.Error(relErr))
 			}
 		}
-		return fmt.Errorf("insert reservation: %w", insErr)
+		return ticket, fmt.Errorf("insert reservation: %w", insErr)
 	}
 
-	return nil
+	return ticket, nil
 }
 
 // sumUserActiveReservations returns the total quantity of RESERVED reservations

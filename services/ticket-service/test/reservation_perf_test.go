@@ -89,7 +89,7 @@ func (c *commandCounter) snapshot() (map[string]int, int) {
 
 type reservationEnv struct {
 	repo    *repository.MongoTicketRepository
-	raw     *mongo.Database // unmonitored view of the same database, for assertions
+	raw     *mongo.Database // same monitored client as repo, for assertions: its commands are counted too, so take count snapshots before reading state
 	counter *commandCounter
 	quota   cache.QuotaManager // nil when running Mongo-only
 	rdb     *redis.Client      // nil when running Mongo-only

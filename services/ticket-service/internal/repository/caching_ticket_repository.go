@@ -243,6 +243,26 @@ func (r *CachingTicketRepository) CreateReservation(ctx context.Context, res *Ti
 	return r.inner.CreateReservation(ctx, res)
 }
 
+// ReserveWithTicket passes through to the inner repository, never touching the
+// ticket cache: the snapshot it returns is read for this request. An inner
+// repository without the capability falls back to a direct read plus
+// CreateReservation.
+func (r *CachingTicketRepository) ReserveWithTicket(ctx context.Context, res *TicketReservation, precheck func(*Ticket) error) (*Ticket, error) {
+	if sr, ok := r.inner.(SnapshotReserver); ok {
+		return sr.ReserveWithTicket(ctx, res, precheck)
+	}
+	ticket, err := r.inner.FindByID(ctx, res.TicketID)
+	if err != nil {
+		return nil, err
+	}
+	if precheck != nil {
+		if err := precheck(ticket); err != nil {
+			return ticket, err
+		}
+	}
+	return ticket, r.inner.CreateReservation(ctx, res)
+}
+
 func (r *CachingTicketRepository) FindReservationByID(ctx context.Context, reservationID string) (*TicketReservation, error) {
 	return r.inner.FindReservationByID(ctx, reservationID)
 }

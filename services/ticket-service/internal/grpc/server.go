@@ -144,27 +144,6 @@ func (s *TicketGrpcServer) ReserveQuota(ctx context.Context, req *v1.ReserveQuot
 		expiresAt = &t
 	}
 
-	// Look up the ticket first so we can return ticket metadata in the response.
-	ticket, err := s.repo.FindByID(ctx, req.TicketId)
-	if err != nil {
-		if errors.Is(err, repository.ErrTicketNotFound) {
-			return nil, status.Errorf(codes.NotFound, "ticket not found: %s", req.TicketId)
-		}
-		s.log.Error("grpc ReserveQuota: FindByID failed", zap.Error(err), zap.String("ticketId", req.TicketId))
-		return nil, status.Error(codes.Internal, "internal error")
-	}
-
-	// seated tickets must not be reserved via the GA quota path.
-	// Callers must use the venue-service seated reservation endpoint instead.
-	if ticket.SeatingPlanID != "" {
-		s.log.Info("grpc ReserveQuota: rejected for seated ticket",
-			zap.String("ticketId", req.TicketId),
-			zap.String("seatingPlanId", ticket.SeatingPlanID),
-		)
-		return nil, status.Errorf(codes.FailedPrecondition,
-			"ticket %s is a seated ticket — use the venue-service reservation path", req.TicketId)
-	}
-
 	resv := &repository.TicketReservation{
 		ID:        req.ReservationId,
 		TicketID:  req.TicketId,
@@ -173,7 +152,48 @@ func (s *TicketGrpcServer) ReserveQuota(ctx context.Context, req *v1.ReserveQuot
 		ExpiresAt: expiresAt,
 	}
 
-	if err := s.repo.CreateReservation(ctx, resv); err != nil {
+	// seated tickets must not be reserved via the GA quota path.
+	// Callers must use the venue-service seated reservation endpoint instead.
+	// Checked on the same authoritative ticket read the reservation is decided on,
+	// before anything is written.
+	rejectSeated := func(ticket *repository.Ticket) error {
+		if ticket.SeatingPlanID == "" {
+			return nil
+		}
+		s.log.Info("grpc ReserveQuota: rejected for seated ticket",
+			zap.String("ticketId", req.TicketId),
+			zap.String("seatingPlanId", ticket.SeatingPlanID),
+		)
+		return status.Errorf(codes.FailedPrecondition,
+			"ticket %s is a seated ticket — use the venue-service reservation path", req.TicketId)
+	}
+
+	// The repository reads the ticket for this request (never the ticket cache) as
+	// part of deciding the reservation and hands that snapshot back, so no separate
+	// lookup is needed for the response metadata. Repositories without that
+	// capability get the equivalent explicit read.
+	var ticket *repository.Ticket
+	var err error
+	if sr, ok := s.repo.(repository.SnapshotReserver); ok {
+		ticket, err = sr.ReserveWithTicket(ctx, resv, rejectSeated)
+	} else {
+		ticket, err = s.repo.FindByID(ctx, req.TicketId)
+		if err == nil {
+			if err = rejectSeated(ticket); err == nil {
+				err = s.repo.CreateReservation(ctx, resv)
+			}
+		}
+	}
+
+	if err != nil {
+		if _, isStatus := status.FromError(err); isStatus {
+			return nil, err // already a gRPC status (seated rejection)
+		}
+		if ticket == nil && !errors.Is(err, repository.ErrTicketNotFound) {
+			// The ticket read itself failed, so nothing was decided or written.
+			s.log.Error("grpc ReserveQuota: FindByID failed", zap.Error(err), zap.String("ticketId", req.TicketId))
+			return nil, status.Error(codes.Internal, "internal error")
+		}
 		switch {
 		case errors.Is(err, repository.ErrTicketNotFound):
 			return nil, status.Errorf(codes.NotFound, "ticket not found: %s", req.TicketId)
