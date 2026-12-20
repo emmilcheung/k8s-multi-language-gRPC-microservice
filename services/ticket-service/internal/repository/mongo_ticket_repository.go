@@ -232,6 +232,10 @@ type TicketReservation struct {
 	ExpiresAt *time.Time        `bson:"expiresAt,omitempty"` // nil means no expiry
 	CreatedAt time.Time         `bson:"createdAt"`
 	UpdatedAt time.Time         `bson:"updatedAt"`
+	// AttemptID is a random token written with each insert. When an insert's
+	// outcome is unknown it is the only proof that a document with this ID was
+	// written by this attempt and not by an earlier request that reused the ID.
+	AttemptID string `bson:"attemptId,omitempty"`
 }
 
 // ErrTicketNotFound is returned when a ticket does not exist.
@@ -1071,6 +1075,7 @@ func (r *MongoTicketRepository) reserve(ctx context.Context, res *TicketReservat
 	}
 	res.UpdatedAt = now
 	res.Status = ReservationStatusReserved
+	res.AttemptID = newAttemptID()
 
 	ticket, findErr := r.FindByID(ctx, res.TicketID)
 	skipRedis := false
@@ -1215,50 +1220,144 @@ func (r *MongoTicketRepository) reserve(ctx context.Context, res *TicketReservat
 	}
 
 	// ── Insert reservation document ───────────────────────────────────────────
-	// The ticket counter is already incremented. If the insert fails we must
-	// compensate by decrementing the counter, unless the document was in fact
-	// written.
+	// The ticket counter is already incremented, so the attempt is unwound if the
+	// insert did not happen, and kept if it did.
 	if _, insErr := r.reservations.InsertOne(ctx, res); insErr != nil {
-		cctx, cancel := cleanupContext(ctx)
-		defer cancel()
-		if !mongo.IsDuplicateKeyError(insErr) {
-			// The failure may be a cancellation or timeout after the server
-			// committed the document. Never undo a committed write: look first.
-			existing, findErr := r.FindReservationByID(cctx, res.ID)
-			switch {
-			case findErr == nil && existing.TicketID == res.TicketID && existing.UserID == res.UserID:
+		// unwind undoes exactly this attempt: the counter increment and the Redis
+		// hold. It needs no read, so it works while the store is unhealthy.
+		unwind := func() (*Ticket, error) {
+			cctx, cancel := cleanupContext(ctx)
+			defer cancel()
+			compensateUpdate := bson.M{
+				"$inc": bson.M{"reserved": -res.Quantity, "version": 1},
+				"$set": bson.M{"updatedAt": time.Now().UTC()},
+			}
+			if _, compErr := r.collection.UpdateOne(cctx, bson.M{"_id": res.TicketID}, compensateUpdate); compErr != nil {
+				// The counter rollback failed: `reserved` is now inflated and will
+				// undersell this ticket until reconciled. Surface loudly — a silent
+				// failure here drifts inventory with no signal (docs/09).
+				r.log.Error("failed to compensate ticket reserved counter after reservation insert failure",
+					zap.String("ticketId", res.TicketID),
+					zap.Int("quantity", res.Quantity),
+					zap.Error(compErr))
+			}
+			_ = releaseRedis() // failure is logged inside
+			return ticket, fmt.Errorf("insert reservation: %w", insErr)
+		}
+
+		// The server answered that the document was not written (duplicate ID, or
+		// any rejected command): nothing to verify.
+		if mongo.IsDuplicateKeyError(insErr) || definiteInsertRejection(insErr) {
+			return unwind()
+		}
+
+		// Unknown outcome (timeout, cancellation, lost reply, write-concern
+		// error): the document may or may not have been written.
+		switch r.resolveInsert(ctx, res) {
+		case insertCommitted:
+			if ctx.Err() == nil {
 				return ticket, nil
-			case findErr != nil && !errors.Is(findErr, ErrReservationNotFound):
-				r.log.Error("reservation insert failed and its outcome could not be checked; counters left as they are and need reconciliation",
+			}
+			// The caller is gone, so nobody will use this hold: give it back
+			// through the normal release path (the row ends up RELEASED).
+			cctx, cancel := cleanupContext(ctx)
+			defer cancel()
+			if relErr := r.ReleaseReservation(cctx, res.ID); relErr != nil {
+				r.log.Error("failed to release a committed reservation abandoned by its caller; counters need reconciliation",
 					zap.String("ticketId", res.TicketID),
 					zap.String("reservationId", res.ID),
 					zap.Int("quantity", res.Quantity),
-					zap.NamedError("insertError", insErr),
-					zap.Error(findErr))
-				return ticket, fmt.Errorf("insert reservation: outcome unknown: %w", insErr)
+					zap.Error(relErr))
+				return ticket, fmt.Errorf("release abandoned reservation: %w", relErr)
 			}
-		}
-		// Compensate: roll back the ticket counter increment.
-		compensateFilter := bson.M{"_id": res.TicketID}
-		compensateUpdate := bson.M{
-			"$inc": bson.M{"reserved": -res.Quantity, "version": 1},
-			"$set": bson.M{"updatedAt": time.Now().UTC()},
-		}
-		if _, compErr := r.collection.UpdateOne(cctx, compensateFilter, compensateUpdate); compErr != nil {
-			// The counter rollback failed: `reserved` is now inflated and will
-			// undersell this ticket until reconciled. Surface loudly — a silent
-			// failure here drifts inventory with no signal (docs/09).
-			r.log.Error("failed to compensate ticket reserved counter after reservation insert failure",
+			return ticket, fmt.Errorf("insert reservation: %w", insErr)
+		case insertNotWritten:
+			return unwind()
+		default:
+			r.log.Error("reservation insert outcome could not be determined; ticket counter and Redis hold left in place and need reconciliation against the ledger",
 				zap.String("ticketId", res.TicketID),
+				zap.String("reservationId", res.ID),
 				zap.Int("quantity", res.Quantity),
-				zap.Error(compErr))
+				zap.Error(insErr))
+			return ticket, fmt.Errorf("insert reservation: outcome unknown: %w", insErr)
 		}
-		_ = releaseRedis() // failure is logged inside
-		return ticket, fmt.Errorf("insert reservation: %w", insErr)
 	}
 
 	return ticket, nil
 }
+
+type insertOutcome int
+
+const (
+	insertUnknown    insertOutcome = iota
+	insertCommitted                // a document written by this attempt exists
+	insertNotWritten               // this attempt's document does not exist and cannot appear later
+)
+
+const resolveInsertTries = 3
+
+// resolveInsert settles an insert whose outcome is unknown by inserting the very
+// same document again (same _id, same attempt token), on a context that outlives
+// the request. Exactly one of two things then holds:
+//   - it succeeds, or it fails as a duplicate of a document carrying this
+//     attempt's token: the document written by this attempt exists (the earlier
+//     send may land or not; it can only hit a duplicate), so the answer is
+//     committed;
+//   - it fails as a duplicate of a document with another token: an earlier
+//     request owns the ID, this attempt wrote nothing and never will.
+//
+// Anything else is retried a bounded number of times and then reported as
+// unknown. A matching older row is never taken as proof.
+func (r *MongoTicketRepository) resolveInsert(ctx context.Context, res *TicketReservation) insertOutcome {
+	cctx, cancel := cleanupContext(ctx)
+	defer cancel()
+	for try := 1; try <= resolveInsertTries; try++ {
+		_, err := r.reservations.InsertOne(cctx, res)
+		if err == nil {
+			return insertCommitted
+		}
+		if mongo.IsDuplicateKeyError(err) {
+			existing, findErr := r.FindReservationByID(cctx, res.ID)
+			if findErr == nil {
+				if existing.AttemptID == res.AttemptID {
+					return insertCommitted
+				}
+				return insertNotWritten
+			}
+			err = findErr
+		}
+		r.log.Warn("could not settle reservation insert",
+			zap.String("reservationId", res.ID), zap.Int("try", try), zap.Error(err))
+		select {
+		case <-cctx.Done():
+			return insertUnknown
+		case <-time.After(time.Duration(try) * 50 * time.Millisecond):
+		}
+	}
+	return insertUnknown
+}
+
+// definiteInsertRejection reports whether err proves the server did not write the
+// document: it answered with an error for the command or a write error and no
+// write-concern error. Timeouts, cancellations, network errors and
+// write-concern errors prove nothing.
+func definiteInsertRejection(err error) bool {
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) ||
+		mongo.IsTimeout(err) || mongo.IsNetworkError(err) {
+		return false
+	}
+	var we mongo.WriteException
+	if errors.As(err, &we) {
+		return we.WriteConcernError == nil && len(we.WriteErrors) > 0
+	}
+	var ce mongo.CommandError
+	if errors.As(err, &ce) {
+		return !ce.IsMaxTimeMSExpiredError()
+	}
+	return false
+}
+
+func newAttemptID() string { return uuid.NewString() }
 
 // cleanupContext returns a bounded context for cleanup that must still run when
 // the request's own context is cancelled or past its deadline. It keeps the

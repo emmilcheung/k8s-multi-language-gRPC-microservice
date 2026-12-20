@@ -61,8 +61,35 @@ func (e *reservationEnv) balances(t *testing.T, ticket, user string) balances {
 	require.NoError(t, e.raw.Collection("tickets").FindOne(ctx, bson.M{"_id": ticket}).Decode(&tk))
 	n, err := e.raw.Collection("ticket_reservations").CountDocuments(ctx, bson.M{"ticketId": ticket})
 	require.NoError(t, err)
-	return balances{tk.Reserved, tk.Sold, int(n), e.redisAvailable(t, ticket), e.redisUserReserved(t, ticket, user)}
+	b := balances{reserved: tk.Reserved, sold: tk.Sold, rows: int(n)}
+	if e.quota != nil {
+		b.redisAvail, b.redisUser = e.redisAvailable(t, ticket), e.redisUserReserved(t, ticket, user)
+	}
+	return b
 }
+
+// modeEnv returns an environment with a quota hook (Redis mode) or without Redis.
+func modeEnv(t *testing.T, uri string, withRedis bool) *reservationEnv {
+	t.Helper()
+	if withRedis {
+		env, _ := redisHookedEnv(t, uri)
+		return env
+	}
+	return newReservationEnv(t, uri, dbName(t.Name()), false)
+}
+
+// want builds the expected balances, dropping the Redis figures in Mongo-only mode.
+func (e *reservationEnv) want(reserved, sold, rows, avail, user int) balances {
+	if e.quota == nil {
+		avail, user = 0, 0
+	}
+	return balances{reserved, sold, rows, avail, user}
+}
+
+var bothModes = []struct {
+	name  string
+	redis bool
+}{{"mongo-only", false}, {"redis", true}}
 
 func failingRelease(context.Context) error { return errors.New("NOPERM scripting denied") }
 
@@ -281,20 +308,45 @@ func TestReserveQuota_ShouldRestoreBalances_WhenRequestIsCancelledAtFirstUpdateO
 			err := reserveOnce(env, ctx, "t", "r1", "u-1", 2)
 
 			assert.Equal(t, codes.Internal, status.Code(err), "%v", err)
-			assert.Equal(t, balances{reserved: 1, rows: 1, redisAvail: 5, redisUser: 0}, env.balances(t, "t", "u-1"))
+			wantRows := 1
+			if at == "insert" {
+				// The cancelled insert is settled by re-inserting the same document;
+				// the caller is gone, so that hold is released and its row ends
+				// RELEASED.
+				wantRows = 2
+			}
+			assert.Equal(t, balances{reserved: 1, rows: wantRows, redisAvail: 5, redisUser: 0}, env.balances(t, "t", "u-1"))
 			assert.Equal(t, before2.redisUser, env.redisUserReserved(t, "t", "u-2"))
-			env.assertLedgerMatchesCounters(t, "t", 6, 1)
+			env.assertLedgerMatchesCounters(t, "t", 6, wantRows)
 		})
 	}
 }
 
 // An insert that reports a failure but did commit (a write-concern error is
-// returned after the document is written) must not be undone: the counter stays,
-// the request succeeds, and the ledger and Redis agree.
+// returned after the document is written) must not be undone: one debit stays,
+// the request succeeds, and a later buyer can take exactly what is left.
 func TestReserveQuota_ShouldNotUndoCommittedInsert_WhenInsertReportsFailure(t *testing.T) {
 	uri := startPerfMongo(t)
-	env, _ := redisHookedEnv(t, uri)
-	env.seed(t, "t", 6, 2)
+	for _, m := range bothModes {
+		m := m
+		t.Run(m.name, func(t *testing.T) {
+			env := modeEnv(t, uri, m.redis)
+			env.seed(t, "t", 6, 6)
+			failInsertWithWriteConcernError(t, env)
+
+			require.NoError(t, reserveOnce(env, context.Background(), "t", "r1", "u-1", 2))
+
+			assert.Equal(t, env.want(2, 0, 1, 4, 2), env.balances(t, "t", "u-1"))
+			assert.Equal(t, codes.ResourceExhausted, status.Code(reserveOnce(env, context.Background(), "t", "r2", "u-2", 5)))
+			require.NoError(t, reserveOnce(env, context.Background(), "t", "r3", "u-2", 4))
+			assert.Equal(t, env.want(6, 0, 2, 0, 2), env.balances(t, "t", "u-1"))
+			env.assertLedgerMatchesCounters(t, "t", 6, 2)
+		})
+	}
+}
+
+func failInsertWithWriteConcernError(t *testing.T, env *reservationEnv) {
+	t.Helper()
 	admin := env.raw.Client().Database("admin")
 	require.NoError(t, admin.RunCommand(context.Background(), bson.D{
 		{Key: "configureFailPoint", Value: "failCommand"},
@@ -307,11 +359,154 @@ func TestReserveQuota_ShouldNotUndoCommittedInsert_WhenInsertReportsFailure(t *t
 	t.Cleanup(func() {
 		_ = admin.RunCommand(context.Background(), bson.D{{Key: "configureFailPoint", Value: "failCommand"}, {Key: "mode", Value: "off"}}).Err()
 	})
+}
 
-	require.NoError(t, reserveOnce(env, context.Background(), "t", "r1", "u-1", 2))
+// A rejected insert (server code 112) on an ID that already has a row must not be
+// taken as success by the older row, and must not leave a second debit behind.
+// The handler's normal idempotency rules then decide: an identical live
+// reservation is an idempotent OK, anything else keeps its usual error.
+func TestReserveQuota_ShouldKeepIdempotencyAndBalances_WhenRejectedInsertReusesExistingID(t *testing.T) {
+	uri := startPerfMongo(t)
+	type tc struct {
+		name     string
+		prepare  func(t *testing.T, env *reservationEnv)
+		qty      int32
+		wantCode codes.Code
+		want     func(env *reservationEnv) balances
+		nextBuy  int32 // what a different buyer can then take
+	}
+	cases := []tc{
+		{"reserved-same-quantity", func(t *testing.T, env *reservationEnv) {}, 2, codes.OK,
+			func(e *reservationEnv) balances { return e.want(3, 0, 2, 7, 3) }, 6},
+		{"reserved-different-quantity", func(t *testing.T, env *reservationEnv) {}, 1, codes.Internal,
+			func(e *reservationEnv) balances { return e.want(3, 0, 2, 7, 3) }, 6},
+		{"released", func(t *testing.T, env *reservationEnv) {
+			require.NoError(t, env.repo.ReleaseReservation(context.Background(), "r1"))
+		}, 2, codes.FailedPrecondition,
+			func(e *reservationEnv) balances { return e.want(1, 0, 2, 9, 1) }, 6},
+		{"sold", func(t *testing.T, env *reservationEnv) {
+			require.NoError(t, env.repo.FinalizeReservation(context.Background(), "r1", "order-1"))
+		}, 2, codes.FailedPrecondition,
+			func(e *reservationEnv) balances { return e.want(1, 2, 2, 7, 1) }, 6},
+	}
+	for _, m := range bothModes {
+		for _, c := range cases {
+			m, c := m, c
+			t.Run(m.name+"/"+c.name, func(t *testing.T) {
+				env := modeEnv(t, uri, m.redis)
+				env.seed(t, "t", 10, 6)
+				// Prior balance: u-1 already holds 1 unit under another ID (r0).
+				require.NoError(t, reserveOnce(env, context.Background(), "t", "r0", "u-1", 1))
+				require.NoError(t, reserveOnce(env, context.Background(), "t", "r1", "u-1", 2))
+				c.prepare(t, env)
+				failCommandsWithCode(t, env, []string{"insert"}, 0, 1, 112)
 
-	assert.Equal(t, balances{reserved: 2, rows: 1, redisAvail: 4, redisUser: 2}, env.balances(t, "t", "u-1"))
-	env.assertLedgerMatchesCounters(t, "t", 6, 1)
+				err := reserveOnce(env, context.Background(), "t", "r1", "u-1", c.qty)
+
+				assert.Equal(t, c.wantCode, status.Code(err), "%v", err)
+				assert.Equal(t, c.want(env), env.balances(t, "t", "u-1"))
+				env.assertLedgerMatchesCounters(t, "t", 10, 2)
+				// A legitimate next buyer is not starved by a phantom debit.
+				require.NoError(t, reserveOnce(env, context.Background(), "t", "next", "u-9", c.nextBuy))
+			})
+		}
+	}
+}
+
+// The insert is rejected and every later find fails too: nothing can be
+// verified, but the rejection is definite, so exactly this attempt is unwound.
+func TestReserveQuota_ShouldUnwindOnlyThisAttempt_WhenInsertRejectedAndReadsFail(t *testing.T) {
+	uri := startPerfMongo(t)
+	for _, m := range bothModes {
+		for _, prior := range []bool{false, true} {
+			m, prior := m, prior
+			t.Run(m.name+map[bool]string{false: "/empty", true: "/prior-balances"}[prior], func(t *testing.T) {
+				env := modeEnv(t, uri, m.redis)
+				env.seed(t, "t", 10, 6)
+				before := env.want(0, 0, 0, 10, 0)
+				if prior {
+					require.NoError(t, reserveOnce(env, context.Background(), "t", "r0", "u-1", 1))
+					before = env.want(1, 0, 1, 9, 1)
+				}
+				// Let the ticket read through, then fail the insert and every read.
+				failCommandsWithCode(t, env, []string{"find", "insert"}, 1, 0, 112)
+
+				err := reserveOnce(env, context.Background(), "t", "r1", "u-1", 2)
+
+				assert.Equal(t, codes.Internal, status.Code(err), "%v", err)
+				clearFailPoint(t, env)
+				assert.Equal(t, before, env.balances(t, "t", "u-1"))
+				env.assertLedgerMatchesCounters(t, "t", 10, map[bool]int{false: 0, true: 1}[prior])
+				require.NoError(t, reserveOnce(env, context.Background(), "t", "next", "u-9", 6))
+			})
+		}
+	}
+}
+
+func clearFailPoint(t *testing.T, env *reservationEnv) {
+	t.Helper()
+	require.NoError(t, env.raw.Client().Database("admin").RunCommand(context.Background(), bson.D{
+		{Key: "configureFailPoint", Value: "failCommand"}, {Key: "mode", Value: "off"},
+	}).Err())
+}
+
+// An uncertain insert error (cancelled request) on an ID owned by an older
+// reservation must not be reported as success and must not debit twice, whatever
+// the older row's quantity or status.
+func TestReserveQuota_ShouldNotReportSuccess_WhenCancelledInsertReusesExistingID(t *testing.T) {
+	uri := startPerfMongo(t)
+	for _, m := range bothModes {
+		m := m
+		t.Run(m.name, func(t *testing.T) {
+			env := modeEnv(t, uri, m.redis)
+			env.seed(t, "t", 10, 6)
+			require.NoError(t, reserveOnce(env, context.Background(), "t", "r1", "u-1", 1))
+			before := env.balances(t, "t", "u-1")
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			env.counter.onStart = func(_ context.Context, e *event.CommandStartedEvent) {
+				if e.CommandName == "insert" {
+					cancel()
+				}
+			}
+
+			err := reserveOnce(env, ctx, "t", "r1", "u-1", 2)
+
+			assert.NotEqual(t, codes.OK, status.Code(err), "an older row is not proof this attempt committed")
+			assert.Equal(t, before, env.balances(t, "t", "u-1"))
+			env.assertLedgerMatchesCounters(t, "t", 10, 1)
+		})
+	}
+}
+
+// Many callers replay the same reservation ID at once: one row, one debit, every
+// caller sees the idempotent OK.
+func TestReserveQuota_ShouldDebitOnce_WhenSameIDIsReplayedConcurrently(t *testing.T) {
+	uri := startPerfMongo(t)
+	for _, m := range bothModes {
+		m := m
+		t.Run(m.name, func(t *testing.T) {
+			env := modeEnv(t, uri, m.redis)
+			env.seed(t, "t", 40, 40)
+			const n = 8
+			var wg sync.WaitGroup
+			results := make(chan codes.Code, n)
+			for i := 0; i < n; i++ {
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					results <- status.Code(reserveOnce(env, context.Background(), "t", "same", "u-1", 2))
+				}()
+			}
+			wg.Wait()
+			close(results)
+			for c := range results {
+				assert.Equal(t, codes.OK, c)
+			}
+			assert.Equal(t, env.want(2, 0, 1, 38, 2), env.balances(t, "t", "u-1"))
+			env.assertLedgerMatchesCounters(t, "t", 40, 1)
+		})
+	}
 }
 
 // The last seat under contention through the handler with Redis: one winner,
