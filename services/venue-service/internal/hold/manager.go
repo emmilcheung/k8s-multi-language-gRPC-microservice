@@ -84,7 +84,7 @@ type AvailabilitySnapshot struct {
 // by the hold Manager (listing sections and sweeping expired holds).
 type ExtendedSectionRepo interface {
 	repository.SectionRepository
-	ListSectionsByPlan(ctx context.Context, planID string) ([]*repository.Section, error)
+	FindSeatsByPlan(ctx context.Context, planID string) ([]*repository.Seat, error)
 	SweepExpiredHolds(ctx context.Context) (int64, error)
 }
 
@@ -257,11 +257,6 @@ func (m *Manager) GetAvailability(ctx context.Context, planID string) (*Availabi
 		return nil, err
 	}
 
-	sections, err := m.sectionRepo.ListSectionsByPlan(ctx, planID)
-	if err != nil {
-		return nil, err
-	}
-
 	// Read the cursor before the seats, never after. A version taken afterwards
 	// could include a change that landed mid-walk and is therefore already
 	// missing from the map the client is about to trust; taken first, the worst
@@ -274,33 +269,88 @@ func (m *Manager) GetAvailability(ctx context.Context, planID string) (*Availabi
 		CachedAt: time.Now().UTC(),
 	}
 
-	for _, sec := range sections {
-		seats, sErr := m.sectionRepo.FindSeatsBySection(ctx, sec.ID)
-		if sErr != nil {
-			return nil, sErr
+	seats, err := m.sectionRepo.FindSeatsByPlan(ctx, planID)
+	if err != nil {
+		return nil, err
+	}
+
+	// A seat PostgreSQL still shows HELD may have outlived its hold in Redis;
+	// the sweeper only catches up later. Look those up together, not one by one.
+	expired, err := m.expiredHolds(ctx, planID, seats)
+	if err != nil {
+		return nil, err
+	}
+
+	for _, seat := range seats {
+		status := strings.ToLower(string(seat.Status))
+		// Hold key gone but PostgreSQL still HELD: report AVAILABLE (lazy cleanup).
+		// A seat whose lookup failed is not in the set and keeps the PostgreSQL status.
+		if expired[seat.ID] {
+			status = strings.ToLower(string(repository.SeatStatusAvailable))
 		}
-
-		for _, seat := range seats {
-			status := strings.ToLower(string(seat.Status))
-
-			// If Redis is available and the seat appears HELD in PostgreSQL,
-			// check whether the hold TTL has already expired in Redis.
-			// If the Redis hold key is gone but PostgreSQL still shows HELD,
-			// report the seat as AVAILABLE (lazy cleanup).
-			if m.redis != nil && seat.Status == repository.SeatStatusHeld {
-				metaKey := holdMetaKey(planID, seat.ID)
-				exists, rErr := m.redis.Exists(ctx, metaKey).Result()
-				if rErr == nil && exists == 0 {
-					status = strings.ToLower(string(repository.SeatStatusAvailable))
-				}
-			}
-
-			snap.SeatMap[seat.ID] = SeatEntry{Status: status, SectionID: sec.ID}
-			snap.Counts[status]++
-		}
+		snap.SeatMap[seat.ID] = SeatEntry{Status: status, SectionID: seat.SectionID}
+		snap.Counts[status]++
 	}
 
 	return snap, nil
+}
+
+// holdCheckBatch bounds how many EXISTS commands share one pipeline, so a plan
+// with many held seats neither costs a round trip per seat nor builds one
+// unbounded request.
+const holdCheckBatch = 1000
+
+// expiredHolds returns the ids of seats PostgreSQL shows HELD whose hold key is
+// confirmed gone from Redis. A seat is reported only on a successful reply of
+// 0; without Redis, or when the reply is missing or failed, the PostgreSQL
+// status stands, because freeing a seat someone may still hold is the unsafe
+// direction. All keys share the plan's hash tag, so each pipeline stays on one
+// cluster slot. An error is returned only when the caller's own context ended.
+func (m *Manager) expiredHolds(ctx context.Context, planID string, seats []*repository.Seat) (map[string]bool, error) {
+	if m.redis == nil {
+		return nil, nil
+	}
+	var held []string
+	for _, seat := range seats {
+		if seat.Status == repository.SeatStatusHeld {
+			held = append(held, seat.ID)
+		}
+	}
+	expired := make(map[string]bool)
+	for start := 0; start < len(held); start += holdCheckBatch {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		batch := held[start:min(start+holdCheckBatch, len(held))]
+		pipe := m.redis.Pipeline()
+		cmds := make([]*redis.IntCmd, len(batch))
+		for i, id := range batch {
+			cmds[i] = pipe.Exists(ctx, holdMetaKey(planID, id))
+		}
+		_, execErr := pipe.Exec(ctx)
+		// The caller giving up is not a Redis outage: surface it rather than
+		// answering with a snapshot built from replies that never arrived.
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		if execErr != nil {
+			// Exec reports the first failed command. A server reply error (for
+			// example NOPERM on one key) leaves the other replies valid, so those
+			// stay usable. Any other error is a transport failure, and go-redis
+			// may then leave unread commands looking successful with a zero
+			// result, which would read as "key gone"; trust none of them.
+			var replyErr redis.Error
+			if !errors.As(execErr, &replyErr) {
+				continue
+			}
+		}
+		for i, cmd := range cmds {
+			if cmd.Err() == nil && cmd.Val() == 0 {
+				expired[batch[i]] = true
+			}
+		}
+	}
+	return expired, nil
 }
 
 // SweepExpiredHolds releases PostgreSQL held seats whose held_until has passed.
