@@ -3,6 +3,7 @@ package test
 import (
 	"context"
 	"fmt"
+	"math"
 	"os"
 	"sort"
 	"strings"
@@ -14,13 +15,14 @@ import (
 	"github.com/acme/venue-service/internal/migrations"
 	"github.com/acme/venue-service/internal/repository"
 	pgrepo "github.com/acme/venue-service/internal/repository/postgres"
-	"github.com/alicebob/miniredis/v2"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/redis/go-redis/v9"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"github.com/testcontainers/testcontainers-go"
 	tcpostgres "github.com/testcontainers/testcontainers-go/modules/postgres"
+	"github.com/testcontainers/testcontainers-go/wait"
 	"go.uber.org/zap"
 )
 
@@ -28,9 +30,9 @@ import (
 // sections or held seats: a page that renders a seat map is hit by every buyer
 // in an onsale, so its cost must not scale with how the venue is carved up.
 //
-// VENUE_PERF_PG_URL / VENUE_PERF_REDIS_ADDR point the tests at a disposable
-// PostgreSQL and Redis (otherwise a Testcontainers PostgreSQL and miniredis are
-// used). VENUE_PERF=1 additionally runs the latency report.
+// Every run provisions its own disposable PostgreSQL and Redis containers; the
+// tests never connect to a user-supplied host, so they cannot migrate or write
+// to a shared database. VENUE_PERF=1 additionally runs the latency report.
 
 type availabilitySpec struct {
 	name        string
@@ -67,6 +69,28 @@ func (r *roundTripCounter) ProcessPipelineHook(next redis.ProcessPipelineHook) r
 	return func(ctx context.Context, cmds []redis.Cmder) error { r.n.Add(1); return next(ctx, cmds) }
 }
 
+// startRedisContainer runs a throwaway Redis and returns its host:port. Extra
+// args are passed to redis-server (for example --user ACL rules).
+func startRedisContainer(t *testing.T, ctx context.Context, args ...string) string {
+	t.Helper()
+	c, err := testcontainers.GenericContainer(ctx, testcontainers.GenericContainerRequest{
+		ContainerRequest: testcontainers.ContainerRequest{
+			Image:        "redis:7-alpine",
+			ExposedPorts: []string{"6379/tcp"},
+			Cmd:          append([]string{"redis-server"}, args...),
+			WaitingFor:   wait.ForLog("Ready to accept connections"),
+		},
+		Started: true,
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = c.Terminate(ctx) })
+	host, err := c.Host(ctx)
+	require.NoError(t, err)
+	port, err := c.MappedPort(ctx, "6379/tcp")
+	require.NoError(t, err)
+	return fmt.Sprintf("%s:%s", host, port.Port())
+}
+
 type availabilityEnv struct {
 	pool   *pgxpool.Pool
 	rdb    *redis.Client
@@ -81,19 +105,16 @@ type availabilityEnv struct {
 func newAvailabilityEnv(t *testing.T, ctx context.Context) *availabilityEnv {
 	t.Helper()
 
-	connStr := os.Getenv("VENUE_PERF_PG_URL")
-	if connStr == "" {
-		c, err := tcpostgres.Run(ctx, "postgres:16-alpine",
-			tcpostgres.WithDatabase("venue_test"),
-			tcpostgres.WithUsername("venue_user"),
-			tcpostgres.WithPassword("venue_pass"),
-			tcpostgres.BasicWaitStrategies(),
-		)
-		require.NoError(t, err)
-		t.Cleanup(func() { _ = c.Terminate(ctx) })
-		connStr, err = c.ConnectionString(ctx, "sslmode=disable")
-		require.NoError(t, err)
-	}
+	c, err := tcpostgres.Run(ctx, "postgres:16-alpine",
+		tcpostgres.WithDatabase("venue_test"),
+		tcpostgres.WithUsername("venue_user"),
+		tcpostgres.WithPassword("venue_pass"),
+		tcpostgres.BasicWaitStrategies(),
+	)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = c.Terminate(ctx) })
+	connStr, err := c.ConnectionString(ctx, "sslmode=disable")
+	require.NoError(t, err)
 	require.NoError(t, migrations.Run(connStr, zap.NewNop()))
 
 	tracer := &countingTracer{}
@@ -104,10 +125,7 @@ func newAvailabilityEnv(t *testing.T, ctx context.Context) *availabilityEnv {
 	require.NoError(t, err)
 	t.Cleanup(pool.Close)
 
-	addr := os.Getenv("VENUE_PERF_REDIS_ADDR")
-	if addr == "" {
-		addr = miniredis.RunT(t).Addr()
-	}
+	addr := startRedisContainer(t, ctx)
 	rdb := redis.NewClient(&redis.Options{Addr: addr})
 	t.Cleanup(func() { _ = rdb.Close() })
 	trips := &roundTripCounter{}
@@ -221,7 +239,8 @@ func (e *availabilityEnv) measure(t *testing.T, ctx context.Context, planID stri
 		require.NoError(t, err)
 	}
 	sort.Slice(d, func(a, b int) bool { return d[a] < d[b] })
-	run.p50, run.p95 = d[samples/2], d[samples*95/100]
+	// Nearest-rank percentile: the smallest sample with at least 95% of samples at or below it.
+	run.p50, run.p95 = d[samples/2], d[int(math.Ceil(0.95*float64(samples)))-1]
 	return run
 }
 
@@ -260,7 +279,7 @@ func TestAvailability_CancelledContextFails(t *testing.T) {
 }
 
 // TestAvailability_PerfReport prints the numbers used to compare before/after.
-// Run: VENUE_PERF=1 VENUE_PERF_PG_URL=... VENUE_PERF_REDIS_ADDR=... go test ./test -run PerfReport -v
+// Run: VENUE_PERF=1 go test ./test -run PerfReport -v -count=1 (self-provisions its containers)
 func TestAvailability_PerfReport(t *testing.T) {
 	if os.Getenv("VENUE_PERF") != "1" {
 		t.Skip("set VENUE_PERF=1 to run the latency report")
