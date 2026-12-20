@@ -260,6 +260,21 @@ func (r *SectionRepo) FindSeatsBySection(ctx context.Context, sectionID string) 
 	return r.scanSeats(ctx, q, sectionID)
 }
 
+// FindSeatsByPlan returns every seat in the plan's sections in one statement,
+// so reading a plan costs one query however many sections it has. Seats are
+// matched through their section, as FindSeatsBySection per section did, so only
+// seats in this plan's sections are returned. Order is not guaranteed.
+func (r *SectionRepo) FindSeatsByPlan(ctx context.Context, planID string) ([]*repository.Seat, error) {
+	const q = `
+		SELECT s.id, s.section_id, s.plan_id, s.price_tier_id, s.seat_label, s.row_label,
+		       s.column_number, s.status, COALESCE(s.held_by::text,''), s.held_until,
+		       s.attributes::text, s.version, s.created_at, s.updated_at
+		FROM seats s
+		JOIN sections sec ON sec.id = s.section_id
+		WHERE sec.plan_id = $1`
+	return r.scanSeats(ctx, q, planID)
+}
+
 // FindSeatsByIDs returns seats matching the given IDs. Order is not guaranteed.
 func (r *SectionRepo) FindSeatsByIDs(ctx context.Context, seatIDs []string) ([]*repository.Seat, error) {
 	if len(seatIDs) == 0 {
