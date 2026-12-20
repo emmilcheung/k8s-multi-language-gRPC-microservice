@@ -2,11 +2,13 @@ package integration_test
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"math"
 	"net/url"
 	"os"
 	"sort"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -18,6 +20,7 @@ import (
 	"github.com/redis/go-redis/v9"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"github.com/testcontainers/testcontainers-go"
 	tcmongo "github.com/testcontainers/testcontainers-go/modules/mongodb"
 	"go.mongodb.org/mongo-driver/v2/bson"
 	"go.mongodb.org/mongo-driver/v2/event"
@@ -25,25 +28,30 @@ import (
 	"go.mongodb.org/mongo-driver/v2/mongo/options"
 )
 
-// These tests guard the CreateReservation path: the number of MongoDB commands
-// a reservation costs, and that the inventory counters on the ticket always
-// agree with the reservation ledger — including when the reservation insert
-// fails after the counter was already incremented and must be compensated.
+// These tests guard the CreateReservation path: what a reservation costs the
+// MongoDB server (commands, index keys and documents examined), and that the
+// inventory counters on the ticket always agree with the reservation ledger,
+// including when the reservation insert fails after the counter was already
+// incremented and must be compensated.
 //
 // Every run starts its own disposable single-node MongoDB replica set and never
 // connects to a user-supplied host. TICKET_PERF=1 additionally prints the
-// command-count / latency report used to compare a base and a candidate build.
+// command-count / latency report used to compare builds; adding
+// TICKET_PERF_PROFILE=1 records server work from the MongoDB profiler instead
+// of latency (the profiler itself slows commands down).
 
 // commandCounter counts commands sent to MongoDB, by name, for one database.
 type commandCounter struct {
 	db     string
 	mu     sync.Mutex
 	counts map[string]int
+	sample map[string]bson.Raw // first command document seen per name, for explain
 }
 
 var ignoredCommands = map[string]bool{
 	"hello": true, "isMaster": true, "ismaster": true, "endSessions": true,
 	"ping": true, "saslStart": true, "saslContinue": true, "buildInfo": true,
+	"profile": true, "configureFailPoint": true, "drop": true, "explain": true,
 }
 
 func (c *commandCounter) monitor() *event.CommandMonitor {
@@ -53,6 +61,9 @@ func (c *commandCounter) monitor() *event.CommandMonitor {
 		}
 		c.mu.Lock()
 		c.counts[e.CommandName]++
+		if _, ok := c.sample[e.CommandName]; !ok {
+			c.sample[e.CommandName] = append(bson.Raw(nil), e.Command...)
+		}
 		c.mu.Unlock()
 	}}
 }
@@ -60,6 +71,7 @@ func (c *commandCounter) monitor() *event.CommandMonitor {
 func (c *commandCounter) reset() {
 	c.mu.Lock()
 	c.counts = map[string]int{}
+	c.sample = map[string]bson.Raw{}
 	c.mu.Unlock()
 }
 
@@ -80,15 +92,18 @@ type reservationEnv struct {
 	raw     *mongo.Database // unmonitored view of the same database, for assertions
 	counter *commandCounter
 	quota   cache.QuotaManager // nil when running Mongo-only
+	rdb     *redis.Client      // nil when running Mongo-only
 }
 
-// perfMongoURI starts a disposable replica-set container once per test binary
-// run and returns a direct-connection URI (see newRepoForReservationTests for
-// why directConnection is required).
+// startPerfMongo starts a disposable replica-set container and returns a
+// direct-connection URI (see newRepoForReservationTests for why
+// directConnection is required). Test commands are enabled so tests can inject
+// faults with failCommand fail points.
 func startPerfMongo(t *testing.T) string {
 	t.Helper()
 	ctx := context.Background()
-	c, err := tcmongo.Run(ctx, "mongo:7", tcmongo.WithReplicaSet("rs0"))
+	c, err := tcmongo.Run(ctx, "mongo:7", tcmongo.WithReplicaSet("rs0"),
+		testcontainers.WithCmdArgs("--setParameter", "enableTestCommands=1"))
 	require.NoError(t, err, "start MongoDB container")
 	t.Cleanup(func() { _ = c.Terminate(ctx) })
 	uri, err := c.ConnectionString(ctx)
@@ -102,22 +117,22 @@ func startPerfMongo(t *testing.T) string {
 	return u.String()
 }
 
-func newReservationEnv(t *testing.T, uri, db string, withRedis bool) *reservationEnv {
+func newReservationEnv(t *testing.T, uri, db string, withRedis bool, extra ...repository.Option) *reservationEnv {
 	t.Helper()
 	ctx := context.Background()
-	counter := &commandCounter{db: db, counts: map[string]int{}}
+	counter := &commandCounter{db: db, counts: map[string]int{}, sample: map[string]bson.Raw{}}
 
 	client, err := mongo.Connect(options.Client().ApplyURI(uri).SetMonitor(counter.monitor()))
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = client.Disconnect(ctx) })
 
 	env := &reservationEnv{counter: counter, raw: client.Database(db)}
-	var opts []repository.Option
+	opts := extra
 	if withRedis {
 		mr := miniredis.RunT(t)
-		rdb := redis.NewClient(&redis.Options{Addr: mr.Addr()})
-		t.Cleanup(func() { _ = rdb.Close() })
-		env.quota = cache.NewRedisQuotaManager(rdb)
+		env.rdb = redis.NewClient(&redis.Options{Addr: mr.Addr()})
+		t.Cleanup(func() { _ = env.rdb.Close() })
+		env.quota = cache.NewRedisQuotaManager(env.rdb)
 		opts = append(opts, repository.WithQuotaManager(env.quota))
 	}
 	repo, err := repository.NewMongoTicketRepositoryWithClient(ctx, client, db, opts...)
@@ -145,7 +160,7 @@ func resvFor(id, ticketID, userID string, qty int) *repository.TicketReservation
 
 // assertLedgerMatchesCounters verifies the persisted ticket totals equal what
 // the reservation ledger says, and that no reservation document is duplicated
-// or orphaned. wantReservations is the number of successful reservations.
+// or orphaned. wantReservations is the number of reservation documents expected.
 func (e *reservationEnv) assertLedgerMatchesCounters(t *testing.T, ticketID string, quota, wantReservations int) {
 	t.Helper()
 	ctx := context.Background()
@@ -170,6 +185,406 @@ func (e *reservationEnv) assertLedgerMatchesCounters(t *testing.T, ticketID stri
 	assert.Len(t, docs, wantReservations, "reservation documents persisted")
 	assert.Equal(t, active, ticket.Reserved, "ticket.reserved must equal the sum of RESERVED reservations")
 	assert.LessOrEqual(t, ticket.Reserved+ticket.Sold, quota, "never oversold")
+}
+
+// ─── Realistic history fixtures ──────────────────────────────────────────────
+
+const (
+	histDocs         = 20000 // reservation documents on one ticket
+	histUsers        = 4000  // distinct other buyers in that history
+	histReserved     = 1500  // of which still RESERVED (other buyers)
+	benchUsers       = 50    // buyers used by the benchmark; each has SOLD/RELEASED history only
+	benchHistoryEach = 20
+)
+
+// seedHistoryTicket creates a ticket with a many-buyer reservation history and
+// counters consistent with that ledger. soldOut makes the ticket fully booked;
+// redisKey seeds the Redis availability key (when Redis is in use). Fixtures
+// are deterministic so every build sees identical data.
+func (e *reservationEnv) seedHistoryTicket(t *testing.T, id string, soldOut bool, redisKey bool) {
+	t.Helper()
+	ctx := context.Background()
+	const maxPerUser = 10
+
+	docs := make([]any, 0, 5000)
+	flush := func() {
+		if len(docs) == 0 {
+			return
+		}
+		_, err := e.raw.Collection("ticket_reservations").InsertMany(ctx, docs)
+		require.NoError(t, err)
+		docs = docs[:0]
+	}
+	now := time.Now().UTC()
+	reserved, sold := 0, 0
+	add := func(n int, userID string, status repository.ReservationStatus) {
+		d := bson.M{
+			"_id": fmt.Sprintf("%s-h-%d", id, n), "ticketId": id, "userId": userID,
+			"quantity": int32(1), "status": status, "createdAt": now, "updatedAt": now,
+		}
+		switch status {
+		case repository.ReservationStatusReserved:
+			d["expiresAt"] = now.Add(15 * time.Minute)
+			reserved++
+		case repository.ReservationStatusSold:
+			d["orderId"] = fmt.Sprintf("order-%d", n)
+			sold++
+		}
+		docs = append(docs, d)
+		if len(docs) == cap(docs) {
+			flush()
+		}
+	}
+	n := 0
+	for u := 0; u < benchUsers; u++ { // benchmark buyers: past purchases/releases, nothing active
+		for k := 0; k < benchHistoryEach; k++ {
+			status := repository.ReservationStatusSold
+			if k%2 == 1 {
+				status = repository.ReservationStatusReleased
+			}
+			add(n, fmt.Sprintf("u-%d", u), status)
+			n++
+		}
+	}
+	for i := 0; n < histDocs; n, i = n+1, i+1 {
+		status := repository.ReservationStatusSold
+		switch {
+		case i < histReserved:
+			status = repository.ReservationStatusReserved
+		case i%3 == 0:
+			status = repository.ReservationStatusReleased
+		}
+		add(n, fmt.Sprintf("h-%d", n%histUsers), status)
+	}
+	flush()
+
+	quota := 100000
+	if soldOut {
+		quota = reserved + sold
+	}
+	require.NoError(t, e.repo.Create(ctx, &repository.Ticket{
+		ID: id, Title: "history", Price: "10.00", UserID: "organizer-1", Quota: quota, MaxPerUser: maxPerUser,
+	}))
+	_, err := e.raw.Collection("tickets").UpdateOne(ctx, bson.M{"_id": id},
+		bson.M{"$set": bson.M{"reserved": reserved, "sold": sold}})
+	require.NoError(t, err)
+	if e.quota != nil && redisKey {
+		require.NoError(t, e.quota.Seed(ctx, id, quota-reserved-sold, true))
+	}
+}
+
+// ─── Server-work profiling ───────────────────────────────────────────────────
+
+type workRow struct {
+	Op, Cmd            string
+	Count              int
+	Keys, Docs, Millis int64
+	CollScans          int64
+}
+
+func (e *reservationEnv) profileStart(t *testing.T) {
+	t.Helper()
+	ctx := context.Background()
+	require.NoError(t, e.raw.RunCommand(ctx, bson.D{{Key: "profile", Value: 0}}).Err())
+	_ = e.raw.Collection("system.profile").Drop(ctx)
+	require.NoError(t, e.raw.RunCommand(ctx, bson.D{{Key: "profile", Value: 2}, {Key: "slowms", Value: 0}}).Err())
+}
+
+func (e *reservationEnv) profileStop(t *testing.T) map[string]*workRow {
+	t.Helper()
+	ctx := context.Background()
+	require.NoError(t, e.raw.RunCommand(ctx, bson.D{{Key: "profile", Value: 0}}).Err())
+	cur, err := e.raw.Collection("system.profile").Find(ctx, bson.M{
+		"ns": bson.M{"$in": bson.A{e.raw.Name() + ".tickets", e.raw.Name() + ".ticket_reservations"}},
+	})
+	require.NoError(t, err)
+	var entries []bson.M
+	require.NoError(t, cur.All(ctx, &entries))
+	rows := map[string]*workRow{}
+	num := func(v any) int64 {
+		switch x := v.(type) {
+		case int32:
+			return int64(x)
+		case int64:
+			return x
+		case float64:
+			return int64(x)
+		}
+		return 0
+	}
+	for _, en := range entries {
+		cmd, _ := en["command"].(bson.M)
+		name := ""
+		for _, k := range []string{"find", "aggregate", "update", "insert", "findAndModify", "count"} {
+			if _, ok := cmd[k]; ok {
+				name = k
+			}
+		}
+		if name == "" {
+			continue
+		}
+		key := fmt.Sprint(name, "@", en["ns"])
+		r := rows[key]
+		if r == nil {
+			r = &workRow{Op: fmt.Sprint(en["op"]), Cmd: key}
+			rows[key] = r
+		}
+		r.Count++
+		r.Keys += num(en["keysExamined"])
+		r.Docs += num(en["docsExamined"])
+		r.Millis += num(en["millis"])
+		if ps, _ := en["planSummary"].(string); strings.HasPrefix(ps, "COLLSCAN") {
+			r.CollScans++
+		}
+	}
+	return rows
+}
+
+// ─── Command-count / latency report ──────────────────────────────────────────
+
+func nearestRank(sorted []time.Duration, p float64) time.Duration {
+	if len(sorted) == 0 {
+		return 0
+	}
+	idx := int(math.Ceil(p*float64(len(sorted)))) - 1
+	return sorted[idx]
+}
+
+type perfLine struct {
+	Rev, Mode, Scenario string
+	N                   int
+	CmdsPerOp           float64
+	ByCmd               map[string]float64
+	P50us, P95us        int64
+	Work                map[string]map[string]float64 `json:",omitempty"` // per command: calls/keys/docs/ms per op
+	CollScans           int64                         `json:",omitempty"`
+}
+
+func report(t *testing.T, mode, scenario string, env *reservationEnv, ops int, lat []time.Duration, work map[string]*workRow) {
+	t.Helper()
+	counts, total := env.counter.snapshot()
+	sort.Slice(lat, func(i, j int) bool { return lat[i] < lat[j] })
+	line := perfLine{
+		Rev: os.Getenv("TICKET_PERF_REV"), Mode: mode, Scenario: scenario, N: ops,
+		CmdsPerOp: float64(total) / float64(ops), ByCmd: map[string]float64{},
+		P50us: nearestRank(lat, 0.50).Microseconds(), P95us: nearestRank(lat, 0.95).Microseconds(),
+	}
+	for k, v := range counts {
+		line.ByCmd[k] = float64(v) / float64(ops)
+	}
+	if work != nil {
+		line.Work = map[string]map[string]float64{}
+		for _, r := range work {
+			line.Work[r.Cmd] = map[string]float64{
+				"calls": float64(r.Count) / float64(ops), "keys": float64(r.Keys) / float64(ops),
+				"docs": float64(r.Docs) / float64(ops), "ms": float64(r.Millis) / float64(ops),
+			}
+			line.CollScans += r.CollScans
+		}
+	}
+	b, err := json.Marshal(line)
+	require.NoError(t, err)
+	t.Logf("PERFJSON %s", b)
+}
+
+// runScenario runs op n times spread over par goroutines, times each call and
+// reports command counts, nearest-rank latency and (optionally) server work.
+func runScenario(t *testing.T, env *reservationEnv, mode, name string, n, par int, profile bool, op func(i int) error, check func(i int, err error)) {
+	t.Helper()
+	env.counter.reset()
+	if profile {
+		env.profileStart(t)
+	}
+	lat := make([]time.Duration, n)
+	errs := make([]error, n)
+	var next atomic.Int64
+	var wg sync.WaitGroup
+	for w := 0; w < par; w++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for {
+				i := int(next.Add(1)) - 1
+				if i >= n {
+					return
+				}
+				s := time.Now()
+				errs[i] = op(i)
+				lat[i] = time.Since(s)
+			}
+		}()
+	}
+	wg.Wait()
+	var work map[string]*workRow
+	if profile {
+		work = env.profileStop(t)
+	}
+	for i, err := range errs {
+		check(i, err)
+	}
+	report(t, mode, name, env, n, lat, work)
+}
+
+func TestReservationPerf_ShouldReportCommandCountsAndLatency(t *testing.T) {
+	if os.Getenv("TICKET_PERF") != "1" {
+		t.Skip("set TICKET_PERF=1 to run the reservation command-count report")
+	}
+	profile := os.Getenv("TICKET_PERF_PROFILE") == "1"
+	uri := startPerfMongo(t)
+	ctx := context.Background()
+
+	for _, withRedis := range []bool{false, true} {
+		mode := map[bool]string{false: "mongo-only", true: "redis+mongo"}[withRedis]
+		env := newReservationEnv(t, uri, fmt.Sprintf("perf_%v", withRedis), withRedis)
+		env.seedHistoryTicket(t, "hist", false, true)
+		env.seedHistoryTicket(t, "soldhot", true, true)   // Redis agrees: available=0
+		env.seedHistoryTicket(t, "soldcold", true, false) // Redis key absent: only Mongo knows
+
+		// Successful reservations by buyers that have SOLD/RELEASED history.
+		runScenario(t, env, mode, "success", 300, 1, profile, func(i int) error {
+			return env.repo.CreateReservation(ctx, resvFor(fmt.Sprintf("ok-%d", i), "hist", fmt.Sprintf("u-%d", i%benchUsers), 1))
+		}, func(i int, err error) { require.NoError(t, err) })
+
+		// Duplicate retries of an already-successful reservation id.
+		runScenario(t, env, mode, "duplicate-retry", 100, 1, profile, func(i int) error {
+			return env.repo.CreateReservation(ctx, resvFor(fmt.Sprintf("ok-%d", i), "hist", fmt.Sprintf("u-%d", i%benchUsers), 1))
+		}, func(i int, err error) { require.Error(t, err) })
+
+		// Sold-out peak traffic: sequential and 8 concurrent clients.
+		for _, tc := range []string{"soldhot", "soldcold"} {
+			if !withRedis && tc == "soldhot" {
+				continue // without Redis there is no hot/cold distinction
+			}
+			for _, par := range []int{1, 8} {
+				runScenario(t, env, mode, fmt.Sprintf("%s-x%d", tc, par), 400, par, profile, func(i int) error {
+					return env.repo.CreateReservation(ctx, resvFor(fmt.Sprintf("%s-so-%d-%d", tc, par, i), tc, fmt.Sprintf("u-%d", i%benchUsers), 1))
+				}, func(i int, err error) { require.ErrorIs(t, err, repository.ErrInsufficientQuota) })
+			}
+		}
+
+		// Contention: 20 tickets with one unit left; 32 buyers race for each.
+		const rounds, par = 20, 32
+		for r := 0; r < rounds; r++ {
+			env.seed(t, fmt.Sprintf("cont-%d", r), 1, 1)
+		}
+		var wins atomic.Int32
+		runScenario(t, env, mode, "contention-32", rounds*par, rounds*par, profile, func(i int) error {
+			r, b := i/par, i%par
+			err := env.repo.CreateReservation(ctx, resvFor(fmt.Sprintf("c-%d-%d", r, b), fmt.Sprintf("cont-%d", r), fmt.Sprintf("cu-%d", b), 1))
+			if err == nil {
+				wins.Add(1)
+			}
+			return err
+		}, func(i int, err error) {})
+		require.EqualValues(t, rounds, wins.Load(), "exactly one winner per round")
+	}
+}
+
+// explainStats is what the server did for one explained command: summed over
+// every stage, including sub-queries such as $lookup.
+type explainStats struct {
+	Keys, Docs, CollScans int64
+	JSON                  []byte
+}
+
+// sumKey adds up every numeric field called key anywhere in a decoded JSON tree.
+func sumKey(v any, key string) int64 {
+	var total int64
+	switch x := v.(type) {
+	case map[string]any:
+		for k, val := range x {
+			if n, ok := val.(float64); ok && k == key {
+				total += int64(n)
+			}
+			total += sumKey(val, key)
+		}
+	case []any:
+		for _, val := range x {
+			total += sumKey(val, key)
+		}
+	}
+	return total
+}
+
+// explainReservation runs CreateReservation once and explains, with
+// executionStats, every explainable command it sent (keyed by command name).
+func explainReservation(t *testing.T, env *reservationEnv, res *repository.TicketReservation) map[string]explainStats {
+	t.Helper()
+	ctx := context.Background()
+	env.counter.reset()
+	_ = env.repo.CreateReservation(ctx, res)
+	env.counter.mu.Lock()
+	samples := map[string]bson.Raw{}
+	for k, v := range env.counter.sample {
+		samples[k] = v
+	}
+	env.counter.mu.Unlock()
+
+	out := map[string]explainStats{}
+	for name, raw := range samples {
+		if name == "insert" {
+			continue // not explainable
+		}
+		cmd := bson.D{}
+		elems, err := raw.Elements()
+		require.NoError(t, err)
+		for _, el := range elems {
+			switch el.Key() {
+			case "lsid", "$clusterTime", "$db", "txnNumber", "$readPreference", "readConcern":
+				continue
+			}
+			cmd = append(cmd, bson.E{Key: el.Key(), Value: el.Value()})
+		}
+		var doc bson.M
+		require.NoError(t, env.raw.RunCommand(ctx, bson.D{{Key: "explain", Value: cmd}, {Key: "verbosity", Value: "executionStats"}}).Decode(&doc), name)
+		ej, err := bson.MarshalExtJSON(doc, false, false)
+		require.NoError(t, err)
+		var tree any
+		require.NoError(t, json.Unmarshal(ej, &tree))
+		out[name] = explainStats{
+			Keys: sumKey(tree, "totalKeysExamined"), Docs: sumKey(tree, "totalDocsExamined"),
+			CollScans: sumKey(tree, "collectionScans") + countCollScanStages(tree), JSON: ej,
+		}
+	}
+	return out
+}
+
+func countCollScanStages(v any) int64 {
+	var n int64
+	switch x := v.(type) {
+	case map[string]any:
+		if x["stage"] == "COLLSCAN" {
+			n++
+		}
+		for _, val := range x {
+			n += countCollScanStages(val)
+		}
+	case []any:
+		for _, val := range x {
+			n += countCollScanStages(val)
+		}
+	}
+	return n
+}
+
+// TestReservationPerf_ShouldExplainReservationQueries prints explain
+// executionStats for the exact commands CreateReservation sends.
+func TestReservationPerf_ShouldExplainReservationQueries(t *testing.T) {
+	if os.Getenv("TICKET_PERF_EXPLAIN") != "1" {
+		t.Skip("set TICKET_PERF_EXPLAIN=1 to print explain executionStats")
+	}
+	uri := startPerfMongo(t)
+	for _, withRedis := range []bool{false, true} {
+		mode := map[bool]string{false: "mongo-only", true: "redis+mongo"}[withRedis]
+		env := newReservationEnv(t, uri, fmt.Sprintf("explain_%v", withRedis), withRedis)
+		env.seedHistoryTicket(t, "hist", false, true)
+		env.seedHistoryTicket(t, "soldout", true, false)
+		for _, sc := range []struct{ name, ticket string }{{"success", "hist"}, {"sold-out", "soldout"}} {
+			for name, st := range explainReservation(t, env, resvFor("explain-"+sc.name, sc.ticket, "u-1", 1)) {
+				t.Logf("EXPLAIN %s %s %s keys=%d docs=%d collscans=%d %s", os.Getenv("TICKET_PERF_REV"), mode, sc.name+"/"+name, st.Keys, st.Docs, st.CollScans, st.JSON)
+			}
+		}
+	}
 }
 
 // ─── Behaviour guards ─────────────────────────────────────────────────────────
@@ -277,116 +692,28 @@ func TestCreateReservation_ShouldCompensate_WhenInsertFailsAfterCounterIncrement
 	env.assertLedgerMatchesCounters(t, "comp", 3, 1+int(okLast.Load()))
 }
 
-// ─── Command-count / latency report ──────────────────────────────────────────
-
-func nearestRank(sorted []time.Duration, p float64) time.Duration {
-	if len(sorted) == 0 {
-		return 0
-	}
-	idx := int(math.Ceil(p*float64(len(sorted)))) - 1
-	return sorted[idx]
-}
-
-func report(t *testing.T, label string, env *reservationEnv, ops int, lat []time.Duration) {
-	t.Helper()
-	counts, total := env.counter.snapshot()
-	sort.Slice(lat, func(i, j int) bool { return lat[i] < lat[j] })
-	names := make([]string, 0, len(counts))
-	for k := range counts {
-		names = append(names, k)
-	}
-	sort.Strings(names)
-	by := ""
-	for _, k := range names {
-		by += fmt.Sprintf(" %s=%.2f", k, float64(counts[k])/float64(ops))
-	}
-	t.Logf("PERF %-28s n=%-4d cmds/op=%.2f [%s ] p95=%v (nearest-rank, n=%d)",
-		label, ops, float64(total)/float64(ops), by, nearestRank(lat, 0.95), len(lat))
-}
-
-func TestReservationPerf_ShouldReportCommandCountsAndLatency(t *testing.T) {
-	if os.Getenv("TICKET_PERF") != "1" {
-		t.Skip("set TICKET_PERF=1 to run the reservation command-count report")
-	}
+// A reservation must be decided by indexed lookups scoped to the ticket and
+// buyer, however large the ticket's reservation history is. Explained rather
+// than profiled: the profiler does not attribute work done inside $lookup.
+func TestCreateReservation_ShouldNotScanReservationHistory_WhenTicketHasManyBuyers(t *testing.T) {
 	uri := startPerfMongo(t)
-	ctx := context.Background()
-
 	for _, withRedis := range []bool{false, true} {
-		mode := map[bool]string{false: "mongo-only", true: "redis+mongo"}[withRedis]
-		env := newReservationEnv(t, uri, fmt.Sprintf("perf_%v", withRedis), withRedis)
+		t.Run(fmt.Sprintf("redis=%v", withRedis), func(t *testing.T) {
+			env := newReservationEnv(t, uri, dbName(t.Name()), withRedis)
+			env.seedHistoryTicket(t, "hist", false, true)
+			env.seedHistoryTicket(t, "soldout", true, false)
 
-		// Successful reservations: 300 distinct buyers on a large ticket, plus
-		// 3 existing reservations per buyer population so the per-user sum reads real data.
-		const nOK = 300
-		env.seed(t, "ok", 100000, 10)
-		env.counter.reset()
-		lat := make([]time.Duration, 0, nOK)
-		for i := 0; i < nOK; i++ {
-			s := time.Now()
-			require.NoError(t, env.repo.CreateReservation(ctx, resvFor(fmt.Sprintf("ok-%d", i), "ok", fmt.Sprintf("u-%d", i%50), 1)))
-			lat = append(lat, time.Since(s))
-		}
-		report(t, mode+" success", env, nOK, lat)
-
-		// Duplicate retries of an already-successful reservation id.
-		const nDup = 100
-		env.counter.reset()
-		lat = lat[:0]
-		for i := 0; i < nDup; i++ {
-			s := time.Now()
-			err := env.repo.CreateReservation(ctx, resvFor(fmt.Sprintf("ok-%d", i), "ok", fmt.Sprintf("u-%d", i%50), 1))
-			require.Error(t, err)
-			lat = append(lat, time.Since(s))
-		}
-		report(t, mode+" duplicate-retry", env, nDup, lat)
-
-		// Sold out.
-		const nSold = 200
-		env.seed(t, "sold", 1, 1)
-		require.NoError(t, env.repo.CreateReservation(ctx, resvFor("sold-0", "sold", "owner", 1)))
-		env.counter.reset()
-		lat = lat[:0]
-		for i := 0; i < nSold; i++ {
-			s := time.Now()
-			err := env.repo.CreateReservation(ctx, resvFor(fmt.Sprintf("so-%d", i), "sold", fmt.Sprintf("u-%d", i), 1))
-			require.ErrorIs(t, err, repository.ErrInsufficientQuota)
-			lat = append(lat, time.Since(s))
-		}
-		report(t, mode+" sold-out", env, nSold, lat)
-
-		// Contention: 20 rounds, each 32 buyers racing for the last ticket.
-		const rounds, par = 20, 32
-		for r := 0; r < rounds; r++ {
-			env.seed(t, fmt.Sprintf("cont-%d", r), 1, 1)
-		}
-		env.counter.reset()
-		var mu sync.Mutex
-		lat = lat[:0]
-		wins := 0
-		for r := 0; r < rounds; r++ {
-			tid := fmt.Sprintf("cont-%d", r)
-			var wg sync.WaitGroup
-			start := make(chan struct{})
-			for i := 0; i < par; i++ {
-				wg.Add(1)
-				go func(i int) {
-					defer wg.Done()
-					<-start
-					s := time.Now()
-					err := env.repo.CreateReservation(ctx, resvFor(fmt.Sprintf("c-%d-%d", r, i), tid, fmt.Sprintf("u-%d", i), 1))
-					d := time.Since(s)
-					mu.Lock()
-					lat = append(lat, d)
-					if err == nil {
-						wins++
-					}
-					mu.Unlock()
-				}(i)
+			for _, sc := range []struct{ name, ticket string }{{"success", "hist"}, {"sold-out", "soldout"}} {
+				stats := explainReservation(t, env, resvFor("guard-"+sc.name, sc.ticket, "u-1", 1))
+				require.NotEmpty(t, stats)
+				for cmd, st := range stats {
+					assert.Zero(t, st.CollScans, "%s %s: collection scan", sc.name, cmd)
+					// A buyer has at most maxPerUser active reservations; examining
+					// thousands of documents means the history is being walked.
+					assert.LessOrEqual(t, st.Docs, int64(50), "%s %s: documents examined", sc.name, cmd)
+					assert.LessOrEqual(t, st.Keys, int64(100), "%s %s: index keys examined", sc.name, cmd)
+				}
 			}
-			close(start)
-			wg.Wait()
-		}
-		require.Equal(t, rounds, wins, "exactly one winner per round")
-		report(t, mode+" contention(32 racers)", env, rounds*par, lat)
+		})
 	}
 }

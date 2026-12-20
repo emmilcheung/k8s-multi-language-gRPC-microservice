@@ -1026,16 +1026,23 @@ func (r *MongoTicketRepository) CreateReservation(ctx context.Context, res *Tick
 	//
 	// If the availability key is not initialised (ErrKeyNotInitialised) we fall
 	// through to Mongo — the reservation ledger is authoritative.
-	// One aggregate reads the ticket and the caller's active reserved total, so
-	// the Redis gate and the Mongo pre-checks share a single round trip.
-	snap, loadErr := r.loadReservationSnapshot(ctx, res.TicketID, res.UserID)
-	if loadErr != nil {
-		return loadErr // ErrTicketNotFound or wrapped error
+	// One ticket read serves both the Redis gate and the Mongo pre-checks. With
+	// Redis configured, a transient read failure skips the gate (Mongo's guarded
+	// update below still enforces quota) and the read is retried once; a missing
+	// ticket or a cancelled context is returned as is.
+	ticket, findErr := r.FindByID(ctx, res.TicketID)
+	skipRedis := false
+	if findErr != nil && r.quota != nil && !errors.Is(findErr, ErrTicketNotFound) && ctx.Err() == nil {
+		skipRedis = true
+		ticket, findErr = r.FindByID(ctx, res.TicketID)
+	}
+	if findErr != nil {
+		return findErr // ErrTicketNotFound or wrapped error
 	}
 
 	var redisReserved bool
-	if r.quota != nil && snap.MaxPerUser > 0 {
-		redisErr := r.quota.Reserve(ctx, res.TicketID, res.UserID, res.Quantity, snap.MaxPerUser)
+	if r.quota != nil && !skipRedis && ticket.MaxPerUser > 0 {
+		redisErr := r.quota.Reserve(ctx, res.TicketID, res.UserID, res.Quantity, ticket.MaxPerUser)
 		switch {
 		case errors.Is(redisErr, cache.ErrKeyNotInitialised):
 			// Key absent — fall through to Mongo; do not set redisReserved.
@@ -1050,18 +1057,23 @@ func (r *MongoTicketRepository) CreateReservation(ctx context.Context, res *Tick
 		}
 	}
 
-	// ── Quota availability + per-user limit check ─────────────────────────────
-	// Quota insufficiency is checked before the per-user cap so that the most
-	// fundamental constraint (not enough inventory) takes precedence when both
-	// would fire simultaneously. These checks are advisory fast-rejects on a
-	// snapshot; the atomic $expr-guarded update below is what enforces quota.
-	if snap.Quota-snap.Reserved-snap.Sold < res.Quantity {
+	// Check overall quota first — if there is not enough inventory this takes
+	// precedence over the per-user cap, and the per-user lookup is skipped.
+	if ticket.Quota-ticket.Reserved-ticket.Sold < res.Quantity {
 		if redisReserved {
 			_ = r.quota.Release(ctx, res.TicketID, res.UserID, res.Quantity)
 		}
 		return ErrInsufficientQuota
 	}
-	if snap.UserActive+res.Quantity > snap.MaxPerUser {
+
+	userActive, sumErr := r.sumUserActiveReservations(ctx, res.TicketID, res.UserID)
+	if sumErr != nil {
+		if redisReserved {
+			_ = r.quota.Release(ctx, res.TicketID, res.UserID, res.Quantity)
+		}
+		return fmt.Errorf("check per-user limit: %w", sumErr)
+	}
+	if userActive+res.Quantity > ticket.MaxPerUser {
 		if redisReserved {
 			_ = r.quota.Release(ctx, res.TicketID, res.UserID, res.Quantity)
 		}
@@ -1134,58 +1146,30 @@ func (r *MongoTicketRepository) CreateReservation(ctx context.Context, res *Tick
 	return nil
 }
 
-// reservationSnapshot is the ticket counters plus the caller's active reserved
-// quantity, read together for CreateReservation's pre-checks.
-type reservationSnapshot struct {
-	Quota      int `bson:"quota"`
-	Reserved   int `bson:"reserved"`
-	Sold       int `bson:"sold"`
-	MaxPerUser int `bson:"maxPerUser"`
-	UserActive int `bson:"userActive"`
-}
-
-// loadReservationSnapshot reads the ticket and sums the user's RESERVED
-// reservations for it in one aggregate; the $lookup filters on ticketId, userId
-// and status so it can use idx_userId_ticketId_status. Returns ErrTicketNotFound
-// if the ticket does not exist.
-func (r *MongoTicketRepository) loadReservationSnapshot(ctx context.Context, ticketID, userID string) (*reservationSnapshot, error) {
-	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
-	defer cancel()
-
+// sumUserActiveReservations returns the total quantity of RESERVED reservations
+// by the given user for the given ticket. The match is scoped to the ticket and
+// user, so it uses idx_userId_ticketId_status and returns a single document.
+func (r *MongoTicketRepository) sumUserActiveReservations(ctx context.Context, ticketID, userID string) (int, error) {
 	pipeline := mongo.Pipeline{
-		{{Key: "$match", Value: bson.M{"_id": ticketID}}},
-		{{Key: "$lookup", Value: bson.M{
-			"from":         r.reservations.Name(),
-			"localField":   "_id",
-			"foreignField": "ticketId",
-			"pipeline": bson.A{
-				bson.M{"$match": bson.M{"userId": userID, "status": ReservationStatusReserved}},
-				bson.M{"$group": bson.M{"_id": nil, "total": bson.M{"$sum": "$quantity"}}},
-			},
-			"as": "userTotals",
-		}}},
-		{{Key: "$project", Value: bson.M{
-			"quota": 1, "reserved": 1, "sold": 1, "maxPerUser": 1,
-			"userActive": bson.M{"$ifNull": bson.A{bson.M{"$first": "$userTotals.total"}, 0}},
-		}}},
+		{{Key: "$match", Value: bson.M{"ticketId": ticketID, "userId": userID, "status": ReservationStatusReserved}}},
+		{{Key: "$group", Value: bson.M{"_id": nil, "total": bson.M{"$sum": "$quantity"}}}},
 	}
-	cursor, err := r.collection.Aggregate(ctx, pipeline)
+	cursor, err := r.reservations.Aggregate(ctx, pipeline)
 	if err != nil {
-		return nil, fmt.Errorf("load reservation snapshot: %w", err)
+		return 0, fmt.Errorf("sum user reservations: %w", err)
 	}
 	defer cursor.Close(ctx) //nolint:errcheck
 
-	if !cursor.Next(ctx) {
-		if err := cursor.Err(); err != nil {
-			return nil, fmt.Errorf("load reservation snapshot: %w", err)
-		}
-		return nil, ErrTicketNotFound
+	var out []struct {
+		Total int `bson:"total"`
 	}
-	var snap reservationSnapshot
-	if err := cursor.Decode(&snap); err != nil {
-		return nil, fmt.Errorf("decode reservation snapshot: %w", err)
+	if err := cursor.All(ctx, &out); err != nil {
+		return 0, fmt.Errorf("decode user reservation total: %w", err)
 	}
-	return &snap, nil
+	if len(out) == 0 {
+		return 0, nil
+	}
+	return out[0].Total, nil
 }
 
 // FindReservationByID returns the reservation for the given reservationId.
