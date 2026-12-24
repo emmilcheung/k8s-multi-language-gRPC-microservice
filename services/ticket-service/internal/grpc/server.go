@@ -174,6 +174,7 @@ func (s *TicketGrpcServer) ReserveQuota(ctx context.Context, req *v1.ReserveQuot
 	}
 
 	if err := s.repo.CreateReservation(ctx, resv); err != nil {
+		var inactive *repository.ReservationInactiveError
 		switch {
 		case errors.Is(err, repository.ErrTicketNotFound):
 			return nil, status.Errorf(codes.NotFound, "ticket not found: %s", req.TicketId)
@@ -190,6 +191,9 @@ func (s *TicketGrpcServer) ReserveQuota(ctx context.Context, req *v1.ReserveQuot
 				zap.String("userId", req.UserId),
 			)
 			return nil, status.Errorf(codes.FailedPrecondition, "per-user limit exceeded for ticket %s", req.TicketId)
+		case errors.As(err, &inactive):
+			return nil, status.Errorf(codes.FailedPrecondition,
+				"%s%s is %s", ReservationInactivePrefix, inactive.ReservationID, inactive.Status)
 		default:
 			// Check if the duplicate key indicates the reservationId was already used.
 			// We treat an existing RESERVED reservation with same id as idempotent success.

@@ -255,6 +255,18 @@ var ErrInsufficientQuota = errors.New("insufficient quota")
 // ErrPerUserLimitExceeded is returned when the per-user reservation cap would be breached.
 var ErrPerUserLimitExceeded = errors.New("per-user reservation limit exceeded")
 
+// ReservationInactiveError is returned by CreateReservation when the create's
+// own ledger row did commit but the reservation has already ended (released,
+// finalized or expired) before the create could report back.
+type ReservationInactiveError struct {
+	ReservationID string
+	Status        ReservationStatus
+}
+
+func (e *ReservationInactiveError) Error() string {
+	return fmt.Sprintf("reservation %s is already %s", e.ReservationID, e.Status)
+}
+
 // ErrReservationNotFound is returned when a reservation ID does not exist.
 var ErrReservationNotFound = errors.New("reservation not found")
 
@@ -1160,28 +1172,42 @@ func (r *MongoTicketRepository) CreateReservation(ctx context.Context, res *Tick
 	// directly. When the outcome is unknown the row may still land, so the fence
 	// in resolvePendingHold decides instead of guessing.
 	var settleErr error
-	landed := false
+	outcome := holdAborted
+	var status ReservationStatus
 	if definiteInsertFailure(insErr) {
 		_, settleErr = r.settlePendingHold(postCtx, res.TicketID, hold, true)
 	} else {
-		_, settleErr = r.resolvePendingHold(postCtx, res.TicketID, hold)
-		if settleErr == nil {
-			var row TicketReservation
-			if err := r.reservations.FindOne(postCtx, bson.M{"_id": res.ID}).Decode(&row); err == nil && row.HoldToken == holdToken {
-				landed = true // the insert did commit: this create succeeded
-			}
-		}
+		var resolved holdResolution
+		resolved, settleErr = r.resolvePendingHold(postCtx, res.TicketID, hold)
+		outcome, status = resolved.Outcome, resolved.Status
 	}
 	if settleErr != nil {
-		// The pending hold stays on the ticket and the reconciler returns the
-		// units; surface it so the drift is visible meanwhile (docs/09).
+		// The pending hold stays on the ticket and the reconciler settles it;
+		// surface it so the drift is visible meanwhile (docs/09).
 		r.log.Error("failed to settle pending hold after reservation insert failure",
 			zap.String("ticketId", res.TicketID),
 			zap.Int("quantity", res.Quantity),
 			zap.Error(settleErr))
 	}
-	if landed {
-		return nil
+
+	switch outcome {
+	case holdCommitted:
+		// The insert did commit. Whatever has happened to the row since (release,
+		// finalize, expiry) already adjusted Mongo and Redis, so nothing is
+		// given back here.
+		if status == ReservationStatusReserved {
+			return nil
+		}
+		return &ReservationInactiveError{ReservationID: res.ID, Status: status}
+	case holdUnknown:
+		// The attempt may have committed or still commit: the Redis debit stays,
+		// matching the units the ticket still holds. Recovery settles Mongo and
+		// the reconciler recomputes availability.
+		r.log.Error("reservation insert outcome unknown; Redis quota left debited",
+			zap.String("ticketId", res.TicketID),
+			zap.String("reservationId", res.ID),
+			zap.Int("quantity", res.Quantity))
+		return fmt.Errorf("insert reservation: %w", insErr)
 	}
 	if redisReserved {
 		if relErr := r.quota.Release(ctx, res.TicketID, res.UserID, res.Quantity); relErr != nil {
