@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/url"
 	"strconv"
 	"strings"
 	"time"
@@ -11,39 +12,74 @@ import (
 	"github.com/redis/go-redis/v9"
 )
 
-// Key layout (hash-tag on ticketId ensures Cluster slot affinity):
+// Key layout. Every key of a ticket carries the ticket in a hash tag, so the
+// scripts below touch one Cluster slot. Ticket and user IDs are escaped with
+// url.QueryEscape before they enter a key, so no ID can contain a separator
+// and two different (ticket, user) pairs can never name the same key. Nothing
+// ever parses an ID back out of a key.
 //
-//	ticket-service:{ticketId}:available             -> STRING int (quota - reserved - sold)
-//	ticket-service:{ticketId}:user-reserved:{userId} -> STRING int (sum of active reservation quantities)
-//	ticket-service:{ticketId}:user-touch:{userId}    -> STRING marker, expires after BuyerSettleWindow
+//	ticket-service:{T}:available        STRING int  quota - reserved - sold
+//	ticket-service:{T}:holds            HASH        holdToken -> "<qty>:<len(user)>:<user><reservationId>"
+//	ticket-service:{T}:hold-index       ZSET        holdToken scored by the time it is next due for a check (ms)
+//	ticket-service:{T}:buyer-held:{U}   STRING int  sum of this buyer's entries in holds
 //
-// Keys are persistent inventory keys by design — they are not given a TTL because
-// they track live inventory state. Reconciliation workers correct drift on restart.
+// One entry in holds exists per create attempt (the holdToken), and buyer-held
+// is changed only by the scripts that add or remove an entry, in the same step.
+// Removing an entry is by token and happens at most once, so a release that
+// runs twice, late, or after recovery cannot lower anyone else's units.
+// The keys carry live inventory state and have no TTL.
+//
+// The older per-buyer integer key (ticket-service:{T}:user-reserved:{U}) is no
+// longer read or written; see docs/plan/quota-reservation-design.md.
+
+func tag(id string) string { return url.QueryEscape(id) }
 
 func availableKey(ticketID string) string {
-	return fmt.Sprintf("ticket-service:{%s}:available", ticketID)
+	return fmt.Sprintf("ticket-service:{%s}:available", tag(ticketID))
 }
 
-func userReservedKey(ticketID, userID string) string {
-	return fmt.Sprintf("ticket-service:{%s}:user-reserved:%s", ticketID, userID)
+func holdsKey(ticketID string) string {
+	return fmt.Sprintf("ticket-service:{%s}:holds", tag(ticketID))
 }
 
-// userTouchKey is a short-lived marker written by every script that changes a
-// buyer's counter. While it exists the counter may belong to a hold whose
-// MongoDB ledger row is not written yet, so the repair script leaves it alone.
-func userTouchKey(ticketID, userID string) string {
-	return fmt.Sprintf("ticket-service:{%s}:user-touch:%s", ticketID, userID)
+func holdIndexKey(ticketID string) string {
+	return fmt.Sprintf("ticket-service:{%s}:hold-index", tag(ticketID))
 }
 
-// BuyerSettleWindow is how long a buyer's counter must be untouched in Redis
-// (and their ledger rows unchanged in MongoDB) before it may be repaired. It
-// has to be longer than the slowest CreateReservation / Release / Finalize call.
-const BuyerSettleWindow = 2 * time.Minute
+func buyerHeldKey(ticketID, userID string) string {
+	return fmt.Sprintf("ticket-service:{%s}:buyer-held:%s", tag(ticketID), tag(userID))
+}
 
-const (
-	userReservedKeyPrefix = "ticket-service:{"
-	userReservedKeyInfix  = "}:user-reserved:"
-)
+// Hold identifies one create attempt's claim on a ticket: the units it debited
+// from Redis and the buyer they count against. Token is unique per attempt.
+type Hold struct {
+	Token         string
+	TicketID      string
+	UserID        string
+	ReservationID string
+	Quantity      int
+}
+
+func (h Hold) encode() string {
+	return fmt.Sprintf("%d:%d:%s%s", h.Quantity, len(h.UserID), h.UserID, h.ReservationID)
+}
+
+func decodeHold(ticketID, token, v string) (Hold, bool) {
+	a, rest, ok := strings.Cut(v, ":")
+	if !ok {
+		return Hold{}, false
+	}
+	b, rest, ok := strings.Cut(rest, ":")
+	if !ok {
+		return Hold{}, false
+	}
+	qty, err1 := strconv.Atoi(a)
+	ulen, err2 := strconv.Atoi(b)
+	if err1 != nil || err2 != nil || ulen < 0 || ulen > len(rest) {
+		return Hold{}, false
+	}
+	return Hold{Token: token, TicketID: ticketID, UserID: rest[:ulen], ReservationID: rest[ulen:], Quantity: qty}, true
+}
 
 // Sentinel errors returned by the Lua scripts.
 var (
@@ -63,20 +99,24 @@ type QuotaManager interface {
 	// already exists the value is only updated if force is true.
 	Seed(ctx context.Context, ticketID string, available int, force bool) error
 
-	// Reserve atomically decrements availability and increments the per-user
-	// counter. Returns ErrQuotaInsufficient or ErrUserLimitExceeded on rejection.
-	// Returns ErrKeyNotInitialised if the availability key is absent.
-	Reserve(ctx context.Context, ticketID, userID string, quantity, maxPerUser int) error
+	// Reserve atomically debits availability and records h as an entry of the
+	// buyer's count, due for a recovery check at due. Returns ErrQuotaInsufficient or
+	// ErrUserLimitExceeded on rejection and ErrKeyNotInitialised if the
+	// availability key is absent (nothing is recorded then). If h.Token is
+	// already recorded it succeeds without debiting again.
+	Reserve(ctx context.Context, h Hold, maxPerUser int, due time.Time) error
 
-	// Release atomically increments availability and decrements the per-user
-	// counter. Idempotent: if counters are already at expected floor values the
-	// operation is a no-op success.
-	Release(ctx context.Context, ticketID, userID string, quantity int) error
+	// Release removes h's entry from the buyer's count and, only when this call
+	// removed it, returns its units to availability. It reports whether it
+	// removed the entry. A missing entry (already released, recovered, or never
+	// recorded) is a no-op: availability then stays as it is until the
+	// reconciler recomputes it.
+	Release(ctx context.Context, h Hold) (bool, error)
 
-	// Finalize decrements the per-user counter only. Availability was already
-	// decremented at Reserve time and must not be restored on a sale.
-	// Idempotent: if the per-user counter is already 0 it is left at 0.
-	Finalize(ctx context.Context, ticketID, userID string, quantity int) error
+	// Finalize removes h's entry from the buyer's count without touching
+	// availability (the units were sold, or whoever moved them in MongoDB owns
+	// availability). It reports whether it removed the entry.
+	Finalize(ctx context.Context, h Hold) (bool, error)
 
 	// Available returns the current availability counter. Returns -1 and
 	// ErrKeyNotInitialised if the key is absent.
@@ -87,82 +127,67 @@ type QuotaManager interface {
 // Redis implementation
 // ---------------------------------------------------------------------------
 
-// reserveScript atomically:
-//  1. Fails if the availability key does not exist (returns -2).
-//  2. Fails with -1 if available < quantity.
-//  3. Fails with -3 if userReserved + quantity > maxPerUser.
-//  4. Decrements availability and increments user-reserved.
-//  5. Returns remaining availability.
+// reserveScript KEYS: available, holds, hold-index, buyer-held.
+// ARGV: token, quantity, maxPerUser, due(ms), encoded entry.
+// Returns -2 (availability key absent), -1 (not enough), -3 (buyer limit),
+// otherwise the remaining availability (0 when the token was already present).
 var reserveScript = redis.NewScript(`
+if redis.call('HEXISTS', KEYS[2], ARGV[1]) == 1 then
+  return 0
+end
 local avail = redis.call('GET', KEYS[1])
 if avail == false then
   return -2
 end
 avail = tonumber(avail)
-local qty = tonumber(ARGV[1])
-local maxPer = tonumber(ARGV[2])
+local qty = tonumber(ARGV[2])
 if avail < qty then
   return -1
 end
-local userRes = tonumber(redis.call('GET', KEYS[2]) or 0)
-if userRes == false then userRes = 0 end
-if userRes + qty > maxPer then
+local held = tonumber(redis.call('GET', KEYS[4]) or 0)
+if held + qty > tonumber(ARGV[3]) then
   return -3
 end
 redis.call('DECRBY', KEYS[1], qty)
-redis.call('INCRBY', KEYS[2], qty)
-redis.call('SET', KEYS[3], '1', 'PX', ARGV[3])
+redis.call('INCRBY', KEYS[4], qty)
+redis.call('HSET', KEYS[2], ARGV[1], ARGV[5])
+redis.call('ZADD', KEYS[3], ARGV[4], ARGV[1])
 return avail - qty
 `)
 
-// releaseScript atomically increments availability and decrements user-reserved.
-// Both counters are floored at 0 — they will never go negative.
-var releaseScript = redis.NewScript(`
-local qty = tonumber(ARGV[1])
-local avail = tonumber(redis.call('GET', KEYS[1]) or 0)
-if avail == false then avail = 0 end
-redis.call('INCRBY', KEYS[1], qty)
-local userRes = tonumber(redis.call('GET', KEYS[2]) or 0)
-if userRes == false then userRes = 0 end
-local newUser = userRes - qty
-if newUser < 0 then newUser = 0 end
-redis.call('SET', KEYS[2], newUser)
-redis.call('SET', KEYS[3], '1', 'PX', ARGV[2])
-return redis.call('GET', KEYS[1])
-`)
-
-// finalizeScript decrements user-reserved only (availability was decremented at reserve time).
-var finalizeScript = redis.NewScript(`
-local qty = tonumber(ARGV[1])
-local userRes = tonumber(redis.call('GET', KEYS[1]) or 0)
-if userRes == false then userRes = 0 end
-local newUser = userRes - qty
-if newUser < 0 then newUser = 0 end
-redis.call('SET', KEYS[1], newUser)
-redis.call('SET', KEYS[2], '1', 'PX', ARGV[2])
-return newUser
-`)
-
-// repairBuyerScript lowers a buyer's counter to the value the MongoDB ledger
-// supports. It is a compare-and-set: it acts only when the counter still holds
-// the value the caller observed AND no reserve/release/finalize touched it
-// within the settle window (the touch marker has expired). Any concurrent
-// change makes it a no-op, so it can be repeated or raced safely and it never
-// raises a counter.
-var repairBuyerScript = redis.NewScript(`
-if redis.call('EXISTS', KEYS[2]) == 1 then return 0 end
-local cur = redis.call('GET', KEYS[1])
-if cur == false then return 0 end
-local observed = tonumber(ARGV[1])
-local target = tonumber(ARGV[2])
-if tonumber(cur) ~= observed then return 0 end
-if target >= observed then return 0 end
-if target <= 0 then
-  redis.call('DEL', KEYS[1])
+// removeHoldScript KEYS: available, holds, hold-index, buyer-held.
+// ARGV: token, user id, credit ("1" returns the units to availability).
+// It removes the entry only if it exists and belongs to that user, and does the
+// count and the credit in the same step, so it takes effect at most once.
+var removeHoldScript = redis.NewScript(`
+local v = redis.call('HGET', KEYS[2], ARGV[1])
+if v == false then return 0 end
+local q, ulen, rest = string.match(v, '^(%d+):(%d+):(.*)$')
+if q == nil then return 0 end
+if string.sub(rest, 1, tonumber(ulen)) ~= ARGV[2] then return 0 end
+q = tonumber(q)
+redis.call('HDEL', KEYS[2], ARGV[1])
+redis.call('ZREM', KEYS[3], ARGV[1])
+local held = tonumber(redis.call('GET', KEYS[4]) or 0) - q
+if held > 0 then
+  redis.call('SET', KEYS[4], held)
 else
-  redis.call('SET', KEYS[1], target)
+  redis.call('DEL', KEYS[4])
+end
+if ARGV[3] == '1' and redis.call('EXISTS', KEYS[1]) == 1 then
+  redis.call('INCRBY', KEYS[1], q)
 end
 return 1
+`)
+
+// deferHoldScript KEYS: holds, hold-index. ARGV: token, due(ms).
+// Moves a still-present entry's next check; never adds one.
+var deferHoldScript = redis.NewScript(`
+if redis.call('HEXISTS', KEYS[1], ARGV[1]) == 1 then
+  redis.call('ZADD', KEYS[2], 'XX', ARGV[2], ARGV[1])
+  return 1
+end
+return 0
 `)
 
 // RedisQuotaManager is the production Redis implementation of QuotaManager.
@@ -186,10 +211,16 @@ func (m *RedisQuotaManager) Seed(ctx context.Context, ticketID string, available
 	return m.client.SetNX(ctx, key, available, 0).Err()
 }
 
+func holdKeys(h Hold) []string {
+	return []string{availableKey(h.TicketID), holdsKey(h.TicketID), holdIndexKey(h.TicketID), buyerHeldKey(h.TicketID, h.UserID)}
+}
+
 // Reserve runs the atomic reserve Lua script.
-func (m *RedisQuotaManager) Reserve(ctx context.Context, ticketID, userID string, quantity, maxPerUser int) error {
-	keys := []string{availableKey(ticketID), userReservedKey(ticketID, userID), userTouchKey(ticketID, userID)}
-	result, err := reserveScript.Run(ctx, m.client, keys, quantity, maxPerUser, BuyerSettleWindow.Milliseconds()).Int()
+func (m *RedisQuotaManager) Reserve(ctx context.Context, h Hold, maxPerUser int, due time.Time) error {
+	if h.Token == "" || h.Quantity <= 0 {
+		return errors.New("redis reserve: hold needs a token and a positive quantity")
+	}
+	result, err := reserveScript.Run(ctx, m.client, holdKeys(h), h.Token, h.Quantity, maxPerUser, due.UnixMilli(), h.encode()).Int()
 	if err != nil && !errors.Is(err, redis.Nil) {
 		return fmt.Errorf("redis reserve script: %w", err)
 	}
@@ -204,22 +235,90 @@ func (m *RedisQuotaManager) Reserve(ctx context.Context, ticketID, userID string
 	return nil
 }
 
-// Release runs the atomic release Lua script.
-func (m *RedisQuotaManager) Release(ctx context.Context, ticketID, userID string, quantity int) error {
-	keys := []string{availableKey(ticketID), userReservedKey(ticketID, userID), userTouchKey(ticketID, userID)}
-	if err := releaseScript.Run(ctx, m.client, keys, quantity, BuyerSettleWindow.Milliseconds()).Err(); err != nil && !errors.Is(err, redis.Nil) {
-		return fmt.Errorf("redis release script: %w", err)
+func (m *RedisQuotaManager) remove(ctx context.Context, h Hold, credit string) (bool, error) {
+	if h.Token == "" {
+		return false, nil // a hold made without a Redis entry has nothing to remove
+	}
+	n, err := removeHoldScript.Run(ctx, m.client, holdKeys(h), h.Token, h.UserID, credit).Int()
+	if err != nil && !errors.Is(err, redis.Nil) {
+		return false, fmt.Errorf("redis remove hold script: %w", err)
+	}
+	return n == 1, nil
+}
+
+// Release removes the entry and returns its units to availability.
+func (m *RedisQuotaManager) Release(ctx context.Context, h Hold) (bool, error) {
+	return m.remove(ctx, h, "1")
+}
+
+// Finalize removes the entry and leaves availability alone.
+func (m *RedisQuotaManager) Finalize(ctx context.Context, h Hold) (bool, error) {
+	return m.remove(ctx, h, "0")
+}
+
+// HoldRecovery is implemented by quota managers that can list and re-schedule
+// the entries recovery has to check. The no-Redis manager does not implement it.
+type HoldRecovery interface {
+	// DueHolds returns up to limit entries of the ticket whose check is due at now,
+	// oldest due first.
+	DueHolds(ctx context.Context, ticketID string, now time.Time, limit int) ([]Hold, error)
+	// DeferHold moves the next check of a still-present entry to due.
+	DeferHold(ctx context.Context, h Hold, due time.Time) error
+}
+
+// DueHolds lists due entries from the ticket's index.
+func (m *RedisQuotaManager) DueHolds(ctx context.Context, ticketID string, now time.Time, limit int) ([]Hold, error) {
+	tokens, err := m.client.ZRangeByScore(ctx, holdIndexKey(ticketID), &redis.ZRangeBy{
+		Min: "-inf", Max: strconv.FormatInt(now.UnixMilli(), 10), Count: int64(limit),
+	}).Result()
+	if err != nil {
+		return nil, fmt.Errorf("redis list due holds: %w", err)
+	}
+	if len(tokens) == 0 {
+		return nil, nil
+	}
+	vals, err := m.client.HMGet(ctx, holdsKey(ticketID), tokens...).Result()
+	if err != nil {
+		return nil, fmt.Errorf("redis read holds: %w", err)
+	}
+	out := make([]Hold, 0, len(tokens))
+	for i, raw := range vals {
+		v, ok := raw.(string)
+		if !ok {
+			// Indexed but absent from holds: nothing is held; drop the index member.
+			if err := m.client.ZRem(ctx, holdIndexKey(ticketID), tokens[i]).Err(); err != nil {
+				return nil, fmt.Errorf("redis drop orphan index member: %w", err)
+			}
+			continue
+		}
+		h, ok := decodeHold(ticketID, tokens[i], v)
+		if !ok {
+			continue
+		}
+		out = append(out, h)
+	}
+	return out, nil
+}
+
+// DeferHold re-schedules an entry's next check.
+func (m *RedisQuotaManager) DeferHold(ctx context.Context, h Hold, due time.Time) error {
+	err := deferHoldScript.Run(ctx, m.client, []string{holdsKey(h.TicketID), holdIndexKey(h.TicketID)}, h.Token, due.UnixMilli()).Err()
+	if err != nil && !errors.Is(err, redis.Nil) {
+		return fmt.Errorf("redis defer hold script: %w", err)
 	}
 	return nil
 }
 
-// Finalize runs the atomic finalize Lua script (user-reserved counter only).
-func (m *RedisQuotaManager) Finalize(ctx context.Context, ticketID, userID string, quantity int) error {
-	keys := []string{userReservedKey(ticketID, userID), userTouchKey(ticketID, userID)}
-	if err := finalizeScript.Run(ctx, m.client, keys, quantity, BuyerSettleWindow.Milliseconds()).Err(); err != nil && !errors.Is(err, redis.Nil) {
-		return fmt.Errorf("redis finalize script: %w", err)
+// BuyerHeld returns the buyer's count: the sum of their entries.
+func (m *RedisQuotaManager) BuyerHeld(ctx context.Context, ticketID, userID string) (int, error) {
+	n, err := m.client.Get(ctx, buyerHeldKey(ticketID, userID)).Int()
+	if errors.Is(err, redis.Nil) {
+		return 0, nil
 	}
-	return nil
+	if err != nil {
+		return 0, fmt.Errorf("redis get buyer held: %w", err)
+	}
+	return n, nil
 }
 
 // Available returns the current availability counter for a ticket.
@@ -233,67 +332,3 @@ func (m *RedisQuotaManager) Available(ctx context.Context, ticketID string) (int
 	}
 	return val, nil
 }
-
-// BuyerCount is one per-buyer reserved counter found in Redis.
-type BuyerCount struct {
-	TicketID string
-	UserID   string
-	Reserved int
-}
-
-// BuyerCountRepairer is implemented by quota managers whose per-buyer counters
-// can be audited and lowered. The no-Redis manager does not implement it.
-type BuyerCountRepairer interface {
-	// ForEachBuyerCount calls fn for every per-buyer counter with a positive value.
-	ForEachBuyerCount(ctx context.Context, fn func(BuyerCount) error) error
-	// RepairBuyerCount lowers the counter from observed to target when, and only
-	// when, it still equals observed and has been untouched for BuyerSettleWindow.
-	// It reports whether the counter was changed.
-	RepairBuyerCount(ctx context.Context, ticketID, userID string, observed, target int) (bool, error)
-}
-
-// ForEachBuyerCount scans the keyspace for per-buyer counters.
-func (m *RedisQuotaManager) ForEachBuyerCount(ctx context.Context, fn func(BuyerCount) error) error {
-	iter := m.client.Scan(ctx, 0, userReservedKeyPrefix+"*"+userReservedKeyInfix+"*", 200).Iterator()
-	for iter.Next(ctx) {
-		key := iter.Val()
-		rest, ok := strings.CutPrefix(key, userReservedKeyPrefix)
-		if !ok {
-			continue
-		}
-		ticketID, userID, ok := strings.Cut(rest, userReservedKeyInfix)
-		if !ok || ticketID == "" || userID == "" {
-			continue
-		}
-		val, err := m.client.Get(ctx, key).Result()
-		if errors.Is(err, redis.Nil) {
-			continue
-		}
-		if err != nil {
-			return fmt.Errorf("redis get buyer count: %w", err)
-		}
-		n, convErr := strconv.Atoi(val)
-		if convErr != nil || n <= 0 {
-			continue
-		}
-		if err := fn(BuyerCount{TicketID: ticketID, UserID: userID, Reserved: n}); err != nil {
-			return err
-		}
-	}
-	if err := iter.Err(); err != nil {
-		return fmt.Errorf("redis scan buyer counts: %w", err)
-	}
-	return nil
-}
-
-// RepairBuyerCount runs the compare-and-set repair script.
-func (m *RedisQuotaManager) RepairBuyerCount(ctx context.Context, ticketID, userID string, observed, target int) (bool, error) {
-	keys := []string{userReservedKey(ticketID, userID), userTouchKey(ticketID, userID)}
-	n, err := repairBuyerScript.Run(ctx, m.client, keys, observed, target).Int()
-	if err != nil && !errors.Is(err, redis.Nil) {
-		return false, fmt.Errorf("redis repair buyer script: %w", err)
-	}
-	return n == 1, nil
-}
-
-var _ BuyerCountRepairer = (*RedisQuotaManager)(nil)

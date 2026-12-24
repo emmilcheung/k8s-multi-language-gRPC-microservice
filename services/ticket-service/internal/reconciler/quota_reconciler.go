@@ -6,8 +6,10 @@
 //  2. Reseed lost Redis availability keys for GA tickets where the key is absent.
 //  3. Force-correct Redis availability keys whose value differs from the
 //     authoritative MongoDB value (quota - reserved - sold).
-//  4. Lower per-buyer reserved counters that exceed what the reservation
-//     ledger supports (left behind when a compensating Redis release failed).
+//
+// Before each ticket's availability is recomputed, the entries behind its
+// per-buyer Redis counts are checked against the reservation ledger (see
+// MongoTicketRepository.RecoverBuyerHolds).
 package reconciler
 
 import (
@@ -56,6 +58,22 @@ type PendingHoldRecoverer interface {
 	RecoverPendingHolds(ctx context.Context, retryAfter time.Duration) (int, error)
 }
 
+// BuyerHoldRecoverer checks a ticket's due per-buyer Redis entries against the
+// reservation ledger and removes the ones whose reservation can no longer be
+// active. MongoTicketRepository implements it.
+type BuyerHoldRecoverer interface {
+	RecoverBuyerHolds(ctx context.Context, ticketID string, limit int) (repository.BuyerHoldStats, error)
+}
+
+const (
+	// holdBatch is how many entries one ticket check call examines.
+	holdBatch = 100
+	// holdsPerTicket caps the entries examined per ticket in one pass.
+	holdsPerTicket = 500
+	// holdsPerPass caps the entries examined in one pass over all tickets.
+	holdsPerPass = 5000
+)
+
 // Reconciler is a background worker that corrects Redis quota drift.
 type Reconciler struct {
 	repo     repository.TicketRepository
@@ -64,20 +82,11 @@ type Reconciler struct {
 	redis    *redis.Client
 	interval time.Duration
 	log      *zap.Logger
-	now      func() time.Time
-}
 
-// BuyerLedger exposes the reservation ledger totals needed to repair per-buyer
-// Redis counters. MongoTicketRepository implements it.
-type BuyerLedger interface {
-	BuyerLedgerState(ctx context.Context, ticketID, userID string, settledBefore time.Time) (active int, recentChange bool, err error)
-}
-
-// WithClock overrides the clock used to decide which ledger rows have settled
-// (for tests). It returns the reconciler for chaining.
-func (r *Reconciler) WithClock(now func() time.Time) *Reconciler {
-	r.now = now
-	return r
+	// holdResume is the ticket at which the next pass resumes buyer-entry
+	// recovery after a pass ran out of budget, so tickets behind the ones with
+	// many entries are reached in later passes. Empty means start from the top.
+	holdResume string
 }
 
 // New creates a new Reconciler. interval must be > 0; if zero the
@@ -100,7 +109,6 @@ func New(
 		redis:    redisClient,
 		interval: interval,
 		log:      log,
-		now:      time.Now,
 	}
 }
 
@@ -191,6 +199,14 @@ func (r *Reconciler) Run(ctx context.Context) error {
 	}
 
 	// ── Phase 2 & 3: paginate tickets and reconcile Redis ─────────────────────
+	// Buyer entries are checked per ticket just before that ticket's
+	// availability is recomputed, so a removed entry and the recomputed
+	// availability agree within the same pass.
+	holds, _ := r.sweeper.(BuyerHoldRecoverer)
+	budget := holdsPerPass
+	resumeAt := r.holdResume
+	waiting := resumeAt != ""
+	r.holdResume = ""
 	var cursor string
 	for {
 		page, err := r.repo.FindAll(ctx, repository.PaginationParams{
@@ -207,6 +223,18 @@ func (r *Reconciler) Run(ctx context.Context) error {
 				continue
 			}
 
+			if waiting && t.ID == resumeAt {
+				waiting = false
+			}
+			if holds != nil && !waiting && budget > 0 {
+				budget -= r.recoverBuyerHolds(ctx, holds, t.ID, budget)
+				if budget <= 0 {
+					// Out of budget: the next pass resumes here, so tickets
+					// behind this one are not starved by it.
+					r.holdResume = t.ID
+				}
+			}
+
 			available := t.Quota - t.Reserved - t.Sold
 			r.reconcileTicket(ctx, t.ID, available)
 		}
@@ -219,58 +247,38 @@ func (r *Reconciler) Run(ctx context.Context) error {
 		cursor = repository.EncodeCursor(last.CreatedAt, last.ID)
 	}
 
-	r.repairBuyerCounts(ctx)
 	return nil
 }
 
-// repairBuyerCounts lowers per-buyer Redis counters that exceed the units the
-// MongoDB ledger holds for that buyer. A counter is only touched when:
-//   - it has had no Redis activity for cache.BuyerSettleWindow (so no hold is
-//     between its Redis debit and its ledger insert),
-//   - none of the buyer's ledger rows changed within the same window (so no
-//     release/finalize has a Redis step still pending), and
-//   - it still holds the observed value when the repair runs (compare-and-set).
-//
-// Whenever any condition is uncertain the counter is left as is, which can only
-// cause a temporary refusal, never an oversell. The repair only lowers, so
-// repeating it, racing another replica or crashing midway is harmless.
-func (r *Reconciler) repairBuyerCounts(ctx context.Context) {
-	repairer, ok := r.quota.(cache.BuyerCountRepairer)
-	if !ok {
-		return
+// recoverBuyerHolds examines one ticket's due entries, up to the ticket and pass
+// limits, and returns how many it examined.
+func (r *Reconciler) recoverBuyerHolds(ctx context.Context, holds BuyerHoldRecoverer, ticketID string, budget int) (used int) {
+	limit := holdsPerTicket
+	if budget < limit {
+		limit = budget
 	}
-	ledger, ok := r.repo.(BuyerLedger)
-	if !ok {
-		return
-	}
-	settledBefore := r.now().Add(-cache.BuyerSettleWindow)
-	err := repairer.ForEachBuyerCount(ctx, func(c cache.BuyerCount) error {
-		active, recent, err := ledger.BuyerLedgerState(ctx, c.TicketID, c.UserID, settledBefore)
+	removed := 0
+	for used < limit {
+		batch := holdBatch
+		if limit-used < batch {
+			batch = limit - used
+		}
+		st, err := holds.RecoverBuyerHolds(ctx, ticketID, batch)
+		used += st.Checked
+		removed += st.Removed
 		if err != nil {
-			r.log.Error("reconciler: read buyer ledger failed",
-				zap.String("ticketID", c.TicketID), zap.Error(err))
-			return nil
+			r.log.Error("reconciler: recover buyer holds failed", zap.String("ticketID", ticketID), zap.Error(err))
+			break
 		}
-		if recent || active >= c.Reserved {
-			return nil
+		if st.Checked < batch {
+			break
 		}
-		changed, err := repairer.RepairBuyerCount(ctx, c.TicketID, c.UserID, c.Reserved, active)
-		if err != nil {
-			r.log.Error("reconciler: repair buyer count failed",
-				zap.String("ticketID", c.TicketID), zap.Error(err))
-			return nil
-		}
-		if changed {
-			r.log.Info("reconciler: lowered inflated per-buyer count",
-				zap.String("ticketID", c.TicketID),
-				zap.Int("was", c.Reserved),
-				zap.Int("now", active))
-		}
-		return nil
-	})
-	if err != nil {
-		r.log.Error("reconciler: scan buyer counts failed", zap.Error(err))
 	}
+	if removed > 0 {
+		r.log.Warn("reconciler: removed stranded per-buyer holds",
+			zap.String("ticketID", ticketID), zap.Int("holds", removed))
+	}
+	return used
 }
 
 // reconcileTicket checks the Redis availability for a single ticket and
