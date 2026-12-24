@@ -10,9 +10,11 @@ import (
 	"time"
 
 	"github.com/acme/ticket-service/internal/cache"
+	grpcserver "github.com/acme/ticket-service/internal/grpc"
 	"github.com/acme/ticket-service/internal/reconciler"
 	"github.com/acme/ticket-service/internal/repository"
 	"github.com/alicebob/miniredis/v2"
+	v1 "github.com/org/ticketing/libs/grpc-stubs/go/tickets/v1"
 	"github.com/redis/go-redis/v9"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -22,6 +24,8 @@ import (
 	"go.mongodb.org/mongo-driver/v2/mongo"
 	"go.mongodb.org/mongo-driver/v2/mongo/options"
 	"go.uber.org/zap"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 // gate pauses the first MongoDB command the driver is about to send that
@@ -559,4 +563,44 @@ func TestPendingHolds_ShouldLeaveUnits_WhenWrittenByPreviousVersion(t *testing.T
 	assert.Equal(t, 3, e.reserved(t, "tk"), "unsellable, never oversold")
 	require.NoError(t, e.repo.ReleaseReservation(ctx, "old"))
 	assert.Equal(t, 2, e.reserved(t, "tk"))
+}
+
+// After an ambiguous insert failure the create fences itself, leaving a RELEASED
+// row written by this very call. ReserveQuota must still answer Internal (as it
+// does for any failed create), not "reservation no longer active", which
+// order-service maps to a non-retryable idempotency error.
+func TestReserveQuota_ShouldAnswerInternal_WhenOwnCreateFencedItself(t *testing.T) {
+	e := newRecoveryEnv(t)
+	e.seed(t, "tk", 10, 5)
+	// The create's own context ends mid-insert (as the insert's 30s bound would)
+	// while the caller's context stays alive, so the follow-up read can succeed.
+	cancelCreate := func() {}
+	srv := grpcserver.NewTicketGrpcServer(&shortCreateRepo{MongoTicketRepository: e.repo, cancel: &cancelCreate}, zap.NewNop())
+	g := e.gate.arm(cmdHas("insert", "ticket_reservations", "own-1"))
+	g.onHit = func() { cancelCreate() }
+	go func() { <-g.hit; close(g.release) }()
+
+	_, err := srv.ReserveQuota(context.Background(), &v1.ReserveQuotaRequest{TicketId: "tk", ReservationId: "own-1", UserId: "u", Quantity: 2})
+	require.Error(t, err)
+	assert.Equal(t, codes.Internal, status.Code(err), "got %v", err)
+	assert.NotContains(t, status.Convert(err).Message(), grpcserver.ReservationInactivePrefix)
+	assert.Equal(t, 0, e.reserved(t, "tk"))
+
+	// A later call reusing the id does see the dead row.
+	_, err = srv.ReserveQuota(context.Background(), &v1.ReserveQuotaRequest{TicketId: "tk", ReservationId: "own-1", UserId: "u", Quantity: 2})
+	assert.Equal(t, codes.FailedPrecondition, status.Code(err))
+	assert.Contains(t, status.Convert(err).Message(), grpcserver.ReservationInactivePrefix)
+}
+
+// shortCreateRepo runs CreateReservation on a child context the test can cancel.
+type shortCreateRepo struct {
+	*repository.MongoTicketRepository
+	cancel *func()
+}
+
+func (r *shortCreateRepo) CreateReservation(ctx context.Context, res *repository.TicketReservation) error {
+	child, cancel := context.WithCancel(ctx)
+	*r.cancel = cancel
+	defer cancel()
+	return r.MongoTicketRepository.CreateReservation(child, res)
 }

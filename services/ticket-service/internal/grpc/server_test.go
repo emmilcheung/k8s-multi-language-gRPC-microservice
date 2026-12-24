@@ -109,3 +109,24 @@ type accountRepo struct {
 func (r *accountRepo) FindByID(context.Context, string) (*repository.Ticket, error) {
 	return &repository.Ticket{ID: "t1", AccountID: r.accountID}, nil
 }
+
+// A create that fenced itself leaves a RELEASED row carrying its own hold token;
+// that must read as a failed create (Internal), not as an inactive earlier reservation.
+type ownFenceRepo struct{ dupRepo }
+
+func (r *ownFenceRepo) CreateReservation(_ context.Context, res *repository.TicketReservation) error {
+	res.HoldToken = "tok"
+	return errors.New("insert reservation: context deadline exceeded")
+}
+
+func TestReserveQuota_OwnFenceRow_IsInternal(t *testing.T) {
+	ex := existing(repository.ReservationStatusReleased)
+	ex.AbortToken = "tok"
+	s := NewTicketGrpcServer(&ownFenceRepo{dupRepo{existing: ex}}, zap.NewNop())
+	_, err := s.ReserveQuota(context.Background(), &v1.ReserveQuotaRequest{
+		TicketId: "t1", ReservationId: "r1", UserId: "u1", Quantity: 2,
+	})
+	if status.Code(err) != codes.Internal {
+		t.Fatalf("want Internal, got %v", err)
+	}
+}

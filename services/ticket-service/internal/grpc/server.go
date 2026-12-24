@@ -194,7 +194,10 @@ func (s *TicketGrpcServer) ReserveQuota(ctx context.Context, req *v1.ReserveQuot
 			// Check if the duplicate key indicates the reservationId was already used.
 			// We treat an existing RESERVED reservation with same id as idempotent success.
 			existing, findErr := s.repo.FindReservationByID(ctx, req.ReservationId)
-			if findErr == nil && existing.TicketID == req.TicketId && existing.UserID == req.UserId && existing.Quantity == int(req.Quantity) {
+			// A row aborted by this very call's own fence is not an earlier
+			// reservation reusing the id: report the failed create as Internal.
+			ownFence := findErr == nil && existing.AbortToken != "" && existing.AbortToken == resv.HoldToken
+			if findErr == nil && !ownFence && existing.TicketID == req.TicketId && existing.UserID == req.UserId && existing.Quantity == int(req.Quantity) {
 				// Only a live reservation may be reused; a released/expired/sold one no longer
 				// holds inventory, so accepting it would let the caller oversell.
 				if existing.Status != repository.ReservationStatusReserved {
