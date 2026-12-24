@@ -84,7 +84,6 @@
 ### Documentation (microservices/)
 - `CLAUDE.md` — Updated with orchestration references
 - `docs/README.md` [NEW] — Navigation guide
-- `docs/SUBAGENT_ORCHESTRATION.md` [NEW] — Reusable orchestration playbook
 - `docs/TICKETING_WORKSTREAMS.md` [NEW] — Complete feature specifications
 - `docs/TICKETING_STATUS.md` [NEW] — This file
 
