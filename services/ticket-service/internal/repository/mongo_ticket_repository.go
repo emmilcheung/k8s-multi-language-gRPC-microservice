@@ -600,6 +600,11 @@ func ensureIndexes(ctx context.Context, coll *mongo.Collection) error {
 			Keys:    bson.D{{Key: "seatingPlanId", Value: 1}},
 			Options: options.Index().SetName("idx_seatingPlanId").SetSparse(true),
 		},
+		// Lets the reconciler find tickets with unresolved pending holds.
+		{
+			Keys:    bson.D{{Key: "pendingHolds.at", Value: 1}},
+			Options: options.Index().SetName("idx_pendingHolds_at").SetSparse(true),
+		},
 		// Multikey index backing ClaimPendingOutboxEvents. Without it every claim
 		// is a COLLSCAN of the whole tickets collection, ~2×/sec per relay replica
 		// even when there is nothing to publish.
@@ -616,11 +621,6 @@ func ensureIndexes(ctx context.Context, coll *mongo.Collection) error {
 		// Drained documents still get a null key here, so index *size* tracks
 		// collection size — but $lte on a date is type-bracketed, so the scan
 		// never visits those null keys and claim *cost* tracks backlog depth.
-		{
-			// Lets the reconciler find tickets with unresolved pending holds.
-			Keys:    bson.D{{Key: "pendingHolds.at", Value: 1}},
-			Options: options.Index().SetName("idx_pendingHolds_at").SetSparse(true),
-		},
 		{
 			Keys:    bson.D{{Key: "outbox.nextAttemptAt", Value: 1}},
 			Options: options.Index().SetName("idx_outbox_pending"),
