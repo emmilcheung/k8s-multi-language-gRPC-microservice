@@ -211,13 +211,13 @@ func (s *TicketGrpcServer) ReserveQuota(ctx context.Context, req *v1.ReserveQuot
 				s.log.Info("grpc ReserveQuota: idempotent duplicate accepted",
 					zap.String("reservationId", req.ReservationId),
 				)
-				remaining := ticket.Quota - ticket.Reserved - ticket.Sold
+				remaining := s.remainingAfterReserve(ctx, ticket, int32(ticket.Quota-ticket.Reserved-ticket.Sold))
 				return &v1.ReserveQuotaResponse{
 					Success:       true,
 					ReservationId: existing.ID,
 					TicketId:      ticket.ID,
 					Quantity:      int32(existing.Quantity),
-					Remaining:     int32(remaining),
+					Remaining:     remaining,
 					Title:         ticket.Title,
 					Price:         ticket.Price,
 					MaxPerUser:    int32(ticket.MaxPerUser),
@@ -232,13 +232,7 @@ func (s *TicketGrpcServer) ReserveQuota(ctx context.Context, req *v1.ReserveQuot
 		}
 	}
 
-	// Recompute remaining after reservation.
-	// We re-read the ticket to get the updated counters. If the read fails we
-	// approximate from pre-reservation data so we always return success.
-	remaining := int32(ticket.Quota - ticket.Reserved - ticket.Sold - int(req.Quantity))
-	if updated, readErr := s.repo.FindByID(ctx, req.TicketId); readErr == nil {
-		remaining = int32(updated.Quota - updated.Reserved - updated.Sold)
-	}
+	remaining := s.remainingAfterReserve(ctx, ticket, int32(ticket.Quota-ticket.Reserved-ticket.Sold-int(req.Quantity)))
 
 	s.log.Info("grpc ReserveQuota: reservation created",
 		zap.String("ticketId", req.TicketId),
@@ -258,6 +252,17 @@ func (s *TicketGrpcServer) ReserveQuota(ctx context.Context, req *v1.ReserveQuot
 		Price:         ticket.Price,
 		MaxPerUser:    int32(ticket.MaxPerUser),
 	}, nil
+}
+
+// remainingAfterReserve returns the ticket's remaining quota after a reservation
+// that is known to be live. The ticket read before the create does not include
+// it, so the ticket is read again; if that read fails, fallback is used so the
+// call still answers success.
+func (s *TicketGrpcServer) remainingAfterReserve(ctx context.Context, ticket *repository.Ticket, fallback int32) int32 {
+	if updated, err := s.repo.FindByID(ctx, ticket.ID); err == nil {
+		return int32(updated.Quota - updated.Reserved - updated.Sold)
+	}
+	return fallback
 }
 
 // ReleaseReservation transitions a reservation from RESERVED → RELEASED and
