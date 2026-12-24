@@ -47,6 +47,13 @@ type ReservationExpirer interface {
 	SweepExpiredReservations(ctx context.Context) (int, error)
 }
 
+// PendingHoldRecoverer is optionally implemented by the sweeper. It settles
+// holds whose reserved-counter increment was never matched by a ledger row nor
+// compensated (a failed compensation), returning their units.
+type PendingHoldRecoverer interface {
+	RecoverPendingHolds(ctx context.Context, retryAfter time.Duration) (int, error)
+}
+
 // Reconciler is a background worker that corrects Redis quota drift.
 type Reconciler struct {
 	repo     repository.TicketRepository
@@ -154,6 +161,16 @@ func (r *Reconciler) Run(ctx context.Context) error {
 		// Non-fatal: continue to quota correction phases.
 	} else {
 		r.log.Info("reconciler: swept expired reservations", zap.Int("count", expired))
+	}
+
+	// Give back units leaked by a failed compensation BEFORE availability is
+	// recomputed below, so Redis follows the repaired counter in the same pass.
+	if rep, ok := r.sweeper.(PendingHoldRecoverer); ok {
+		if n, repErr := rep.RecoverPendingHolds(ctx, repository.DefaultPendingHoldRetryAfter); repErr != nil {
+			r.log.Error("reconciler: recover pending holds failed", zap.Error(repErr))
+		} else if n > 0 {
+			r.log.Warn("reconciler: settled pending holds", zap.Int("holds", n))
+		}
 	}
 
 	// ── Phase 2 & 3: paginate tickets and reconcile Redis ─────────────────────

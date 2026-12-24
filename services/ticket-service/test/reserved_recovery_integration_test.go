@@ -1,0 +1,562 @@
+package integration_test
+
+import (
+	"bytes"
+	"context"
+	"fmt"
+	"net/url"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/acme/ticket-service/internal/cache"
+	"github.com/acme/ticket-service/internal/reconciler"
+	"github.com/acme/ticket-service/internal/repository"
+	"github.com/alicebob/miniredis/v2"
+	"github.com/redis/go-redis/v9"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	tcmongo "github.com/testcontainers/testcontainers-go/modules/mongodb"
+	"go.mongodb.org/mongo-driver/v2/bson"
+	"go.mongodb.org/mongo-driver/v2/event"
+	"go.mongodb.org/mongo-driver/v2/mongo"
+	"go.mongodb.org/mongo-driver/v2/mongo/options"
+	"go.uber.org/zap"
+)
+
+// gate pauses the first MongoDB command the driver is about to send that
+// matches, so a test can hold an operation at an exact step (the command has
+// not reached the server yet) while other work runs.
+type gate struct {
+	mu      sync.Mutex
+	match   func(name string, cmd []byte) bool
+	onHit   func()
+	hit     chan struct{}
+	release chan struct{}
+}
+
+func (g *gate) arm(match func(name string, cmd []byte) bool) *gate {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.match = match
+	g.hit = make(chan struct{})
+	g.release = make(chan struct{})
+	return g
+}
+
+func (g *gate) monitor() *event.CommandMonitor {
+	return &event.CommandMonitor{Started: func(_ context.Context, e *event.CommandStartedEvent) {
+		g.mu.Lock()
+		if g.match == nil || !g.match(e.CommandName, e.Command) {
+			g.mu.Unlock()
+			return
+		}
+		g.match = nil // fire once
+		hit, rel, onHit := g.hit, g.release, g.onHit
+		g.mu.Unlock()
+		if onHit != nil {
+			onHit()
+		}
+		close(hit)
+		<-rel
+	}}
+}
+
+func cmdHas(name string, parts ...string) func(string, []byte) bool {
+	return func(n string, cmd []byte) bool {
+		if n != name {
+			return false
+		}
+		for _, p := range parts {
+			if !bytes.Contains(cmd, []byte(p)) {
+				return false
+			}
+		}
+		return true
+	}
+}
+
+type recoveryEnv struct {
+	repo    *repository.MongoTicketRepository
+	quota   *cache.RedisQuotaManager
+	tickets *mongo.Collection
+	resv    *mongo.Collection
+	rec     *reconciler.Reconciler
+	gate    *gate
+}
+
+func newRecoveryEnv(t *testing.T) *recoveryEnv {
+	t.Helper()
+	if testing.Short() {
+		t.Skip("skipping integration test in short mode")
+	}
+	ctx := context.Background()
+
+	c, err := tcmongo.Run(ctx, "mongo:7", tcmongo.WithReplicaSet("rs0"))
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = c.Terminate(ctx) })
+	uri, err := c.ConnectionString(ctx)
+	require.NoError(t, err)
+	u, err := url.Parse(uri)
+	require.NoError(t, err)
+	q := u.Query()
+	q.Del("replicaSet")
+	q.Set("directConnection", "true")
+	u.RawQuery = q.Encode()
+
+	mr, err := miniredis.Run()
+	require.NoError(t, err)
+	t.Cleanup(mr.Close)
+	rc := redis.NewClient(&redis.Options{Addr: mr.Addr()})
+	t.Cleanup(func() { _ = rc.Close() })
+	qm := cache.NewRedisQuotaManager(rc)
+
+	g := &gate{}
+	// Repository client: its commands can be paused by the gate.
+	client, err := mongo.Connect(options.Client().ApplyURI(u.String()).SetMonitor(g.monitor()))
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = client.Disconnect(ctx) })
+	db := dbName(t.Name())
+	repo, err := repository.NewMongoTicketRepositoryWithClient(ctx, client, db,
+		repository.WithQuotaManager(qm), repository.WithLogger(zap.NewNop()))
+	require.NoError(t, err)
+
+	raw, err := mongo.Connect(options.Client().ApplyURI(u.String()))
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = raw.Disconnect(ctx) })
+
+	return &recoveryEnv{
+		repo: repo, quota: qm, gate: g,
+		tickets: raw.Database(db).Collection("tickets"),
+		resv:    raw.Database(db).Collection("ticket_reservations"),
+		rec:     reconciler.New(repo, repo, qm, rc, time.Minute, zap.NewNop()),
+	}
+}
+
+func (e *recoveryEnv) seed(t *testing.T, id string, quota, maxPerUser int) {
+	t.Helper()
+	seedQuotaTicket(t, e.repo, id, "seller", "show", quota, maxPerUser)
+	require.NoError(t, e.quota.Seed(context.Background(), id, quota, true))
+}
+
+// setReservedMinimum swaps the ticket validator's minimum for `reserved`. A
+// minimum above the value a decrement would produce makes that decrement fail,
+// which is how a failing compensation or settle is injected into the real code.
+func (e *recoveryEnv) setReservedMinimum(t *testing.T, min int) {
+	t.Helper()
+	cmd := bson.D{
+		{Key: "collMod", Value: "tickets"},
+		{Key: "validator", Value: bson.M{"$jsonSchema": bson.M{
+			"bsonType":   "object",
+			"properties": bson.M{"reserved": bson.M{"bsonType": "int", "minimum": min}},
+		}}},
+		{Key: "validationLevel", Value: "strict"},
+	}
+	require.NoError(t, e.tickets.Database().RunCommand(context.Background(), cmd).Err())
+}
+
+// plantRow inserts a ledger row with the given id, so a create using that id
+// fails at the ledger insert with a duplicate key.
+func (e *recoveryEnv) plantRow(t *testing.T, id, ticketID string) {
+	t.Helper()
+	_, err := e.resv.InsertOne(context.Background(), bson.M{"_id": id, "ticketId": ticketID, "userId": "x",
+		"quantity": int32(1), "status": "RELEASED", "createdAt": time.Now(), "updatedAt": time.Now()})
+	require.NoError(t, err)
+}
+
+// leak reproduces the bug through the real CreateReservation: the ledger insert
+// fails and the compensating decrement fails too, so `reserved` stays inflated.
+func (e *recoveryEnv) leak(t *testing.T, ticketID, userID string, qty int) string {
+	t.Helper()
+	id := fmt.Sprintf("leak-%d", time.Now().UnixNano())
+	e.plantRow(t, id, ticketID)
+	before := e.reserved(t, ticketID)
+	e.setReservedMinimum(t, before+qty)
+	err := e.repo.CreateReservation(context.Background(),
+		&repository.TicketReservation{ID: id, TicketID: ticketID, UserID: userID, Quantity: qty})
+	e.setReservedMinimum(t, 0)
+	require.Error(t, err, "insert must fail")
+	require.Equal(t, before+qty, e.reserved(t, ticketID), "compensation must have failed")
+	return id
+}
+
+func (e *recoveryEnv) hold(t *testing.T, id, ticketID, userID string, qty int) {
+	t.Helper()
+	require.NoError(t, e.repo.CreateReservation(context.Background(),
+		&repository.TicketReservation{ID: id, TicketID: ticketID, UserID: userID, Quantity: qty}))
+}
+
+// ageHolds makes every pending hold on the ticket old enough for the reconciler
+// to try it. Time only decides when recovery tries; tests that skip it call
+// RecoverPendingHolds with a 1ns delay to show safety does not depend on it.
+func (e *recoveryEnv) ageHolds(t *testing.T, ticketID string) {
+	t.Helper()
+	_, err := e.tickets.UpdateOne(context.Background(), bson.M{"_id": ticketID, "pendingHolds.0": bson.M{"$exists": true}},
+		bson.M{"$set": bson.M{"pendingHolds.$[].at": time.Now().Add(-time.Hour)}})
+	require.NoError(t, err)
+}
+
+func (e *recoveryEnv) reserved(t *testing.T, id string) int {
+	t.Helper()
+	tk, err := e.repo.FindByID(context.Background(), id)
+	require.NoError(t, err)
+	return tk.Reserved
+}
+
+func (e *recoveryEnv) pending(t *testing.T, id string) int {
+	t.Helper()
+	var d struct {
+		P []bson.M `bson:"pendingHolds"`
+	}
+	require.NoError(t, e.tickets.FindOne(context.Background(), bson.M{"_id": id}).Decode(&d))
+	return len(d.P)
+}
+
+func (e *recoveryEnv) avail(t *testing.T, id string) int {
+	t.Helper()
+	v, err := e.quota.Available(context.Background(), id)
+	require.NoError(t, err)
+	return v
+}
+
+func (e *recoveryEnv) heldByLedger(t *testing.T, id string) int {
+	t.Helper()
+	cur, err := e.resv.Find(context.Background(), bson.M{"ticketId": id, "status": "RESERVED"})
+	require.NoError(t, err)
+	var rows []repository.TicketReservation
+	require.NoError(t, cur.All(context.Background(), &rows))
+	n := 0
+	for _, r := range rows {
+		n += r.Quantity
+	}
+	return n
+}
+
+// ─── reproduction and basic recovery ─────────────────────────────────────────
+
+func TestPendingHolds_ShouldReturnLeakedUnits_WhenCompensationFailed(t *testing.T) {
+	e := newRecoveryEnv(t)
+	ctx := context.Background()
+	e.seed(t, "tk", 10, 5)
+
+	e.leak(t, "tk", "buyer", 2)
+	require.Equal(t, 2, e.reserved(t, "tk"), "reproduction: counter inflated, no ledger hold")
+	require.Equal(t, 0, e.heldByLedger(t, "tk"))
+
+	// The reconciler pass before the hold is old enough only reproduces the drift
+	// into Redis (it recomputes from the inflated counter).
+	require.NoError(t, e.rec.Run(ctx))
+	assert.Equal(t, 8, e.avail(t, "tk"))
+
+	e.ageHolds(t, "tk")
+	require.NoError(t, e.rec.Run(ctx))
+	assert.Equal(t, 0, e.reserved(t, "tk"))
+	assert.Equal(t, 0, e.pending(t, "tk"))
+	assert.Equal(t, 10, e.avail(t, "tk"), "Redis follows without manual action")
+
+	// Repeated recovery has no further effect.
+	require.NoError(t, e.rec.Run(ctx))
+	n, err := e.repo.RecoverPendingHolds(ctx, time.Nanosecond)
+	require.NoError(t, err)
+	assert.Equal(t, 0, n)
+	assert.Equal(t, 0, e.reserved(t, "tk"))
+}
+
+func TestPendingHolds_ShouldKeepCommittedHolds_WhenLeakSharesTicket(t *testing.T) {
+	e := newRecoveryEnv(t)
+	ctx := context.Background()
+	e.seed(t, "tk", 10, 5)
+	e.hold(t, "r1", "tk", "alice", 2)
+	e.hold(t, "r2", "tk", "bob", 1)
+	require.NoError(t, e.repo.FinalizeReservation(ctx, "r2", "order-1"))
+	e.leak(t, "tk", "carol", 3)
+
+	n, err := e.repo.RecoverPendingHolds(ctx, time.Nanosecond)
+	require.NoError(t, err)
+	assert.Equal(t, 1, n)
+
+	tk, err := e.repo.FindByID(ctx, "tk")
+	require.NoError(t, err)
+	assert.Equal(t, 2, tk.Reserved, "alice's hold survives")
+	assert.Equal(t, 1, tk.Sold)
+	require.NoError(t, e.repo.ReleaseReservation(ctx, "r1"))
+	require.NoError(t, e.repo.ReleaseReservation(ctx, "r1"), "replayed release")
+	assert.Equal(t, 0, e.reserved(t, "tk"), "released once, never negative")
+	require.NoError(t, e.repo.FinalizeReservation(ctx, "r2", "order-1"), "replayed finalize")
+	tk, _ = e.repo.FindByID(ctx, "tk")
+	assert.Equal(t, 1, tk.Sold)
+}
+
+// A committed hold whose pending entry could not be cleared: recovery must only
+// drop the entry.
+func TestPendingHolds_ShouldOnlyDropEntry_WhenHoldCommitted(t *testing.T) {
+	e := newRecoveryEnv(t)
+	ctx := context.Background()
+	e.seed(t, "tk", 10, 5)
+	e.hold(t, "r1", "tk", "alice", 2)
+	var row repository.TicketReservation
+	require.NoError(t, e.resv.FindOne(ctx, bson.M{"_id": "r1"}).Decode(&row))
+	require.NotEmpty(t, row.HoldToken)
+	// Re-create the entry as it would be if the post-insert clean-up had failed.
+	_, err := e.tickets.UpdateOne(ctx, bson.M{"_id": "tk"}, bson.M{"$push": bson.M{"pendingHolds": bson.M{
+		"_id": row.HoldToken, "reservationId": "r1", "userId": "alice", "quantity": 2, "at": time.Now().Add(-time.Hour)}}})
+	require.NoError(t, err)
+
+	n, err := e.repo.RecoverPendingHolds(ctx, time.Nanosecond)
+	require.NoError(t, err)
+	assert.Equal(t, 1, n)
+	assert.Equal(t, 2, e.reserved(t, "tk"))
+	assert.Equal(t, 0, e.pending(t, "tk"))
+	found, err := e.repo.FindReservationByID(ctx, "r1")
+	require.NoError(t, err)
+	assert.Equal(t, repository.ReservationStatusReserved, found.Status)
+}
+
+// ─── in-flight create: real pauses ───────────────────────────────────────────
+
+// Recovery runs while a create is paused after its increment and before its
+// ledger insert, and recovery is told to act immediately (no reliance on age).
+// The create must not commit afterwards and nothing may be returned twice.
+func TestPendingHolds_ShouldFenceLateInsert_WhenRecoveryRunsMidCreate(t *testing.T) {
+	e := newRecoveryEnv(t)
+	ctx := context.Background()
+	e.seed(t, "tk", 10, 5)
+	g := e.gate.arm(cmdHas("insert", "ticket_reservations", "late-1"))
+
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- e.repo.CreateReservation(ctx, &repository.TicketReservation{ID: "late-1", TicketID: "tk", UserID: "u", Quantity: 2})
+	}()
+	<-g.hit
+	require.Equal(t, 2, e.reserved(t, "tk"), "paused between increment and insert")
+
+	n, err := e.repo.RecoverPendingHolds(ctx, time.Nanosecond)
+	require.NoError(t, err)
+	assert.Equal(t, 1, n)
+	assert.Equal(t, 0, e.reserved(t, "tk"))
+
+	close(g.release) // the late insert now arrives
+	require.Error(t, <-errCh, "a fenced create reports failure")
+	assert.Equal(t, 0, e.reserved(t, "tk"), "late compensation found nothing to undo")
+	assert.Equal(t, 0, e.heldByLedger(t, "tk"), "late insert did not commit")
+	assert.Equal(t, 0, e.pending(t, "tk"))
+}
+
+// The creator's compensation arrives after recovery already returned the units.
+func TestPendingHolds_ShouldNotDoubleReturn_WhenCompensationArrivesAfterRecovery(t *testing.T) {
+	e := newRecoveryEnv(t)
+	ctx := context.Background()
+	e.seed(t, "tk", 10, 5)
+	e.plantRow(t, "dup-1", "tk")
+	// The first update with $pull is the creator's compensation. Its filter holds
+	// the token, not the reservation id, so match on "$pull" alone.
+	g := e.gate.arm(func(n string, cmd []byte) bool {
+		return n == "update" && bytes.Contains(cmd, []byte("$pull"))
+	})
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- e.repo.CreateReservation(ctx, &repository.TicketReservation{ID: "dup-1", TicketID: "tk", UserID: "u", Quantity: 2})
+	}()
+	<-g.hit
+	require.Equal(t, 2, e.reserved(t, "tk"))
+
+	n, err := e.repo.RecoverPendingHolds(ctx, time.Nanosecond)
+	require.NoError(t, err)
+	assert.Equal(t, 1, n)
+	require.Equal(t, 0, e.reserved(t, "tk"))
+	// Another hold lands between recovery and the late compensation.
+	e.hold(t, "other", "tk", "bob", 3)
+
+	close(g.release)
+	require.Error(t, <-errCh)
+	assert.Equal(t, 3, e.reserved(t, "tk"), "late compensation must not take bob's units")
+}
+
+// A create paused BEFORE its increment (after its checks) resumes after a
+// recovery pass: it simply commits as a normal create.
+func TestPendingHolds_ShouldStayWithinQuota_WhenCreateIsPausedBeforeIncrement(t *testing.T) {
+	e := newRecoveryEnv(t)
+	ctx := context.Background()
+	// Redis is deliberately generous: the Mongo guard alone must stop the late increment.
+	seedQuotaTicket(t, e.repo, "tk", "seller", "show", 3, 3)
+	require.NoError(t, e.quota.Seed(ctx, "tk", 100, true))
+	g := e.gate.arm(cmdHas("update", "$push", "slow-1"))
+
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- e.repo.CreateReservation(ctx, &repository.TicketReservation{ID: "slow-1", TicketID: "tk", UserID: "u", Quantity: 2})
+	}()
+	<-g.hit
+	e.hold(t, "fast", "tk", "bob", 2)
+	_, err := e.repo.RecoverPendingHolds(ctx, time.Nanosecond)
+	require.NoError(t, err)
+
+	close(g.release)
+	// The increment is still guarded by quota, so it cannot oversell.
+	slowErr := <-errCh
+	assert.ErrorIs(t, slowErr, repository.ErrInsufficientQuota, "paused create re-checks quota atomically")
+	assert.Equal(t, 2, e.reserved(t, "tk"))
+	assert.Equal(t, 2, e.heldByLedger(t, "tk"))
+}
+
+// Ambiguous insert outcome (client gives up): the fence decides, no guessing.
+func TestPendingHolds_ShouldReturnUnits_WhenInsertOutcomeIsUnknown(t *testing.T) {
+	e := newRecoveryEnv(t)
+	e.seed(t, "tk", 10, 5)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	g := e.gate.arm(cmdHas("insert", "ticket_reservations", "amb-1"))
+	g.onHit = cancel
+	go func() { <-g.hit; close(g.release) }()
+
+	err := e.repo.CreateReservation(ctx, &repository.TicketReservation{ID: "amb-1", TicketID: "tk", UserID: "u", Quantity: 2})
+	require.Error(t, err)
+	assert.Equal(t, 0, e.reserved(t, "tk"))
+	assert.Equal(t, 0, e.pending(t, "tk"))
+	assert.Equal(t, 0, e.heldByLedger(t, "tk"))
+}
+
+// ─── overlapping and failing recovery ────────────────────────────────────────
+
+// Recovery A is paused after it fenced the hold and before it settles; a valid
+// hold lands and recovery B settles. A then resumes: it must not touch the counter.
+func TestPendingHolds_ShouldNotOverwrite_WhenRecoveriesOverlap(t *testing.T) {
+	e := newRecoveryEnv(t)
+	ctx := context.Background()
+	e.seed(t, "tk", 10, 5)
+	e.leak(t, "tk", "ghost", 2)
+	g := e.gate.arm(func(n string, cmd []byte) bool { return n == "update" && bytes.Contains(cmd, []byte("$pull")) })
+
+	var wg sync.WaitGroup
+	var nA int
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		n, err := e.repo.RecoverPendingHolds(ctx, time.Nanosecond)
+		assert.NoError(t, err)
+		nA = n
+	}()
+	<-g.hit
+	e.hold(t, "valid", "tk", "alice", 2)
+	nB, err := e.repo.RecoverPendingHolds(ctx, time.Nanosecond)
+	require.NoError(t, err)
+	assert.Equal(t, 1, nB)
+	close(g.release)
+	wg.Wait()
+
+	assert.Equal(t, 0, nA, "late recovery settles nothing")
+	assert.Equal(t, 2, e.reserved(t, "tk"), "alice's committed units untouched")
+	assert.Equal(t, 2, e.heldByLedger(t, "tk"))
+}
+
+func TestPendingHolds_ShouldApplyOnce_WhenReplicasRecoverConcurrently(t *testing.T) {
+	e := newRecoveryEnv(t)
+	ctx := context.Background()
+	e.seed(t, "tk", 10, 5)
+	e.leak(t, "tk", "ghost", 3)
+	e.hold(t, "r1", "tk", "alice", 1)
+
+	var wg sync.WaitGroup
+	var mu sync.Mutex
+	total := 0
+	for i := 0; i < 6; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			n, err := e.repo.RecoverPendingHolds(ctx, time.Nanosecond)
+			assert.NoError(t, err)
+			mu.Lock()
+			total += n
+			mu.Unlock()
+		}()
+	}
+	wg.Wait()
+	assert.Equal(t, 1, total)
+	assert.Equal(t, 1, e.reserved(t, "tk"))
+}
+
+func TestPendingHolds_ShouldConverge_WhenRecoveryFailsPartway(t *testing.T) {
+	e := newRecoveryEnv(t)
+	ctx := context.Background()
+	e.seed(t, "a", 10, 5)
+	e.seed(t, "b", 10, 5)
+	e.leak(t, "a", "ghost", 2)
+	e.leak(t, "b", "ghost", 2)
+	e.ageHolds(t, "a")
+	e.ageHolds(t, "b")
+
+	// With the floor at 1, settling ticket a (2 -> 0) is rejected after its fence
+	// row was written, while ticket b (2 + 1 held -> 1) goes through.
+	e.hold(t, "rb", "b", "alice", 1)
+	e.setReservedMinimum(t, 1)
+	_, err := e.repo.RecoverPendingHolds(ctx, time.Nanosecond)
+	e.setReservedMinimum(t, 0)
+	require.Error(t, err)
+	assert.Equal(t, 2, e.reserved(t, "a"), "failed settle leaves the units unsellable, not freed")
+	assert.Equal(t, 1, e.pending(t, "a"))
+	assert.Equal(t, 1, e.reserved(t, "b"), "b recovered; alice's hold kept")
+
+	// The crash-midway state (fence row written, units not returned) converges.
+	require.NoError(t, e.rec.Run(ctx))
+	assert.Equal(t, 0, e.reserved(t, "a"))
+	assert.Equal(t, 1, e.reserved(t, "b"))
+	assert.Equal(t, 10, e.avail(t, "a"))
+	assert.Equal(t, 9, e.avail(t, "b"))
+}
+
+// Constant unrelated activity on the same ticket must not delay recovery.
+func TestPendingHolds_ShouldRecover_WhileUnrelatedHoldsChurn(t *testing.T) {
+	e := newRecoveryEnv(t)
+	ctx := context.Background()
+	e.seed(t, "tk", 100, 100)
+	e.leak(t, "tk", "ghost", 2)
+
+	stop := make(chan struct{})
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for i := 0; ; i++ {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			id := fmt.Sprintf("churn-%d", i)
+			if err := e.repo.CreateReservation(ctx, &repository.TicketReservation{ID: id, TicketID: "tk", UserID: "c", Quantity: 1}); err == nil {
+				_ = e.repo.ReleaseReservation(ctx, id)
+			}
+		}
+	}()
+	time.Sleep(300 * time.Millisecond)
+	n, err := e.repo.RecoverPendingHolds(ctx, time.Nanosecond)
+	require.NoError(t, err)
+	close(stop)
+	wg.Wait()
+	assert.GreaterOrEqual(t, n, 1)
+	assert.Equal(t, 0, e.pending(t, "tk"))
+	assert.Equal(t, e.heldByLedger(t, "tk"), e.reserved(t, "tk"))
+}
+
+// Holds written by the previous version carry no pending entry and must be left alone.
+func TestPendingHolds_ShouldLeaveUnits_WhenWrittenByPreviousVersion(t *testing.T) {
+	e := newRecoveryEnv(t)
+	ctx := context.Background()
+	e.seed(t, "tk", 10, 5)
+	// Previous-version leak: counter incremented, no ledger row, no entry.
+	_, err := e.tickets.UpdateOne(ctx, bson.M{"_id": "tk"}, bson.M{"$inc": bson.M{"reserved": 2, "version": 1}})
+	require.NoError(t, err)
+	// Previous-version hold: ledger row without tokens.
+	_, err = e.tickets.UpdateOne(ctx, bson.M{"_id": "tk"}, bson.M{"$inc": bson.M{"reserved": 1, "version": 1}})
+	require.NoError(t, err)
+	_, err = e.resv.InsertOne(ctx, bson.M{"_id": "old", "ticketId": "tk", "userId": "u", "quantity": int32(1),
+		"status": "RESERVED", "createdAt": time.Now(), "updatedAt": time.Now()})
+	require.NoError(t, err)
+
+	n, err := e.repo.RecoverPendingHolds(ctx, time.Nanosecond)
+	require.NoError(t, err)
+	assert.Equal(t, 0, n)
+	assert.Equal(t, 3, e.reserved(t, "tk"), "unsellable, never oversold")
+	require.NoError(t, e.repo.ReleaseReservation(ctx, "old"))
+	assert.Equal(t, 2, e.reserved(t, "tk"))
+}
