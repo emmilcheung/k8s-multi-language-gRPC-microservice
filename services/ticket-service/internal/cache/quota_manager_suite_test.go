@@ -254,6 +254,102 @@ func runQuotaSuite(t *testing.T, newQM quotaFactory) {
 		assert.Equal(t, "b", got[1].Token)
 	})
 
+	t.Run("Losing the buyer's entries forgets those holds and lowers no other count", func(t *testing.T) {
+		qm, rc := newQM(t)
+		require.NoError(t, qm.Seed(ctx, "t", 10, false))
+		a1, a2 := hold("t", "u", "k1", 2), hold("t", "u", "k2", 1)
+		require.NoError(t, qm.Reserve(ctx, a1, 9, soon()))
+		require.NoError(t, rc.Del(ctx, "ticket-service:{t}:buyer-holds:u").Err())
+		require.NoError(t, qm.Reserve(ctx, a2, 9, soon()))
+		ok, err := qm.Release(ctx, a1)
+		require.NoError(t, err)
+		assert.False(t, ok, "the forgotten hold has nothing left to remove")
+		n, _ := qm.BuyerHeld(ctx, "t", "u")
+		assert.Equal(t, 1, n, "removing a forgotten hold must not lower the newer one")
+		a, _ := qm.Available(ctx, "t")
+		assert.Equal(t, 7, a, "no credit for an entry that was not removed")
+	})
+
+	t.Run("A lost availability key does not touch the buyer's entries", func(t *testing.T) {
+		qm, rc := newQM(t)
+		require.NoError(t, qm.Seed(ctx, "t", 10, false))
+		require.NoError(t, qm.Reserve(ctx, hold("t", "u", "k1", 2), 9, soon()))
+		require.NoError(t, rc.Del(ctx, "ticket-service:{t}:available").Err())
+		n, _ := qm.BuyerHeld(ctx, "t", "u")
+		assert.Equal(t, 2, n)
+		assert.ErrorIs(t, qm.Reserve(ctx, hold("t", "u", "k2", 1), 9, soon()), cache.ErrKeyNotInitialised)
+		n, _ = qm.BuyerHeld(ctx, "t", "u")
+		assert.Equal(t, 2, n)
+	})
+
+	t.Run("A refused attempt puts back a missing index member", func(t *testing.T) {
+		for name, tryHold := range map[string]cache.Hold{
+			"over the buyer limit": hold("t", "u", "k2", 2),
+			"not enough inventory": hold("t", "u", "k3", 50),
+		} {
+			t.Run(name, func(t *testing.T) {
+				qm, rc := newQM(t)
+				require.NoError(t, qm.Seed(ctx, "t", 10, false))
+				require.NoError(t, qm.Reserve(ctx, hold("t", "u", "k1", 2), 3, time.Now().Add(-time.Second)))
+				require.NoError(t, rc.Del(ctx, "ticket-service:{t}:hold-index").Err())
+				got, err := qm.DueHolds(ctx, "t", time.Now().Add(time.Hour), 10)
+				require.NoError(t, err)
+				require.Empty(t, got, "an entry without an index member is not found")
+
+				require.Error(t, qm.Reserve(ctx, tryHold, 3, time.Now().Add(-time.Second)))
+				got, err = qm.DueHolds(ctx, "t", time.Now(), 10)
+				require.NoError(t, err)
+				require.Len(t, got, 1, "only the buyer's existing entry, not the refused attempt")
+				assert.Equal(t, "k1", got[0].Token)
+				assert.Equal(t, "res-k1", got[0].ReservationID)
+				assert.Equal(t, 2, got[0].Quantity)
+			})
+		}
+	})
+
+	t.Run("Restoring an index member keeps the one that is still there", func(t *testing.T) {
+		qm, _ := newQM(t)
+		require.NoError(t, qm.Seed(ctx, "t", 10, false))
+		now := time.Now()
+		require.NoError(t, qm.Reserve(ctx, hold("t", "u", "k1", 1), 9, now.Add(time.Hour)))
+		require.NoError(t, qm.Reserve(ctx, hold("t", "u", "k2", 1), 9, now.Add(-time.Second)))
+		got, err := qm.DueHolds(ctx, "t", now, 10)
+		require.NoError(t, err)
+		require.Len(t, got, 1)
+		assert.Equal(t, "k2", got[0].Token, "k1 keeps its later due time")
+	})
+
+	t.Run("An index member without an entry is dropped when found", func(t *testing.T) {
+		qm, rc := newQM(t)
+		require.NoError(t, qm.Seed(ctx, "t", 10, false))
+		require.NoError(t, qm.Reserve(ctx, hold("t", "u", "k1", 1), 9, time.Now().Add(-time.Second)))
+		require.NoError(t, rc.Del(ctx, "ticket-service:{t}:buyer-holds:u").Err())
+		got, err := qm.DueHolds(ctx, "t", time.Now(), 10)
+		require.NoError(t, err)
+		assert.Empty(t, got)
+		n, err := rc.ZCard(ctx, "ticket-service:{t}:hold-index").Result()
+		require.NoError(t, err)
+		assert.Zero(t, n)
+	})
+
+	t.Run("Users whose ids look alike keep separate counts and index members", func(t *testing.T) {
+		qm, _ := newQM(t)
+		require.NoError(t, qm.Seed(ctx, "t", 10, false))
+		past := time.Now().Add(-time.Second)
+		require.NoError(t, qm.Reserve(ctx, hold("t", "a", "1:bk", 1), 5, past))
+		require.NoError(t, qm.Reserve(ctx, hold("t", "a1:b", "k", 2), 5, past))
+		got, err := qm.DueHolds(ctx, "t", time.Now(), 10)
+		require.NoError(t, err)
+		require.Len(t, got, 2)
+		byTok := map[string]cache.Hold{}
+		for _, h := range got {
+			byTok[h.Token] = h
+		}
+		assert.Equal(t, "a", byTok["1:bk"].UserID)
+		assert.Equal(t, "a1:b", byTok["k"].UserID)
+		assert.Equal(t, 2, byTok["k"].Quantity)
+	})
+
 	t.Run("Full lifecycle across buyers", func(t *testing.T) {
 		qm, _ := newQM(t)
 		require.NoError(t, qm.Seed(ctx, "t", 3, false))

@@ -30,8 +30,12 @@ func holdIndexKey(ticketID string) string {
 	return fmt.Sprintf("ticket-service:{%s}:hold-index", url.QueryEscape(ticketID))
 }
 
-func holdsKey(ticketID string) string {
-	return fmt.Sprintf("ticket-service:{%s}:holds", url.QueryEscape(ticketID))
+func buyerHoldsKey(ticketID, userID string) string {
+	return fmt.Sprintf("ticket-service:{%s}:buyer-holds:%s", url.QueryEscape(ticketID), url.QueryEscape(userID))
+}
+
+func availableKey(ticketID string) string {
+	return fmt.Sprintf("ticket-service:{%s}:available", url.QueryEscape(ticketID))
 }
 
 // makeDue makes every Redis entry of the ticket due for a check now.
@@ -47,9 +51,16 @@ func (e *recoveryEnv) makeDue(t *testing.T, ticketID string) {
 
 func (e *recoveryEnv) entries(t *testing.T, ticketID string) int {
 	t.Helper()
-	n, err := e.rc.HLen(context.Background(), holdsKey(ticketID)).Result()
+	ctx := context.Background()
+	keys, err := e.rc.Keys(ctx, fmt.Sprintf("ticket-service:{%s}:buyer-holds:*", url.QueryEscape(ticketID))).Result()
 	require.NoError(t, err)
-	return int(n)
+	total := 0
+	for _, k := range keys {
+		n, err := e.rc.HLen(ctx, k).Result()
+		require.NoError(t, err)
+		total += int(n)
+	}
+	return total
 }
 
 // pass makes the ticket's entries due and runs one full reconciler pass.

@@ -18,15 +18,20 @@ import (
 // and two different (ticket, user) pairs can never name the same key. Nothing
 // ever parses an ID back out of a key.
 //
-//	ticket-service:{T}:available        STRING int  quota - reserved - sold
-//	ticket-service:{T}:holds            HASH        holdToken -> "<qty>:<len(user)>:<user><reservationId>"
-//	ticket-service:{T}:hold-index       ZSET        holdToken scored by the time it is next due for a check (ms)
-//	ticket-service:{T}:buyer-held:{U}   STRING int  sum of this buyer's entries in holds
+//	ticket-service:{T}:available         STRING int  quota - reserved - sold
+//	ticket-service:{T}:buyer-holds:{U}   HASH        holdToken -> "<qty>:<reservationId>"  (one hash per buyer)
+//	ticket-service:{T}:hold-index        ZSET        "<len(user)>:<user><holdToken>" scored by the time it is next due for a check (ms)
 //
-// One entry in holds exists per create attempt (the holdToken), and buyer-held
-// is changed only by the scripts that add or remove an entry, in the same step.
-// Removing an entry is by token and happens at most once, so a release that
-// runs twice, late, or after recovery cannot lower anyone else's units.
+// There is no stored sum. A buyer's count is the sum of the quantities in their
+// own hash, added up by the script that checks the limit, so the count can never
+// disagree with the entries behind it: losing the hash forgets those holds, and
+// removing one hold by its token subtracts nothing from any other. One entry
+// exists per create attempt (the holdToken). Removing an entry is by token and
+// happens at most once, so a release that runs twice, late, or after recovery
+// cannot lower anyone else's units.
+// The index member names the buyer as well as the token, so recovery finds an
+// entry without any ticket-wide hash. Reserve puts back index members of the
+// buyer's entries that are missing, whether or not the attempt is accepted.
 // The keys carry live inventory state and have no TTL.
 //
 // The older per-buyer integer key (ticket-service:{T}:user-reserved:{U}) is no
@@ -38,16 +43,29 @@ func availableKey(ticketID string) string {
 	return fmt.Sprintf("ticket-service:{%s}:available", tag(ticketID))
 }
 
-func holdsKey(ticketID string) string {
-	return fmt.Sprintf("ticket-service:{%s}:holds", tag(ticketID))
-}
-
 func holdIndexKey(ticketID string) string {
 	return fmt.Sprintf("ticket-service:{%s}:hold-index", tag(ticketID))
 }
 
-func buyerHeldKey(ticketID, userID string) string {
-	return fmt.Sprintf("ticket-service:{%s}:buyer-held:%s", tag(ticketID), tag(userID))
+func buyerHoldsKey(ticketID, userID string) string {
+	return fmt.Sprintf("ticket-service:{%s}:buyer-holds:%s", tag(ticketID), tag(userID))
+}
+
+// memberPrefix is the part of an index member that names the buyer.
+func memberPrefix(userID string) string {
+	return fmt.Sprintf("%d:%s", len(userID), userID)
+}
+
+func decodeMember(m string) (userID, token string, ok bool) {
+	n, rest, found := strings.Cut(m, ":")
+	if !found {
+		return "", "", false
+	}
+	ulen, err := strconv.Atoi(n)
+	if err != nil || ulen < 0 || ulen >= len(rest) {
+		return "", "", false
+	}
+	return rest[:ulen], rest[ulen:], true
 }
 
 // Hold identifies one create attempt's claim on a ticket: the units it debited
@@ -60,25 +78,22 @@ type Hold struct {
 	Quantity      int
 }
 
+func (h Hold) member() string { return memberPrefix(h.UserID) + h.Token }
+
 func (h Hold) encode() string {
-	return fmt.Sprintf("%d:%d:%s%s", h.Quantity, len(h.UserID), h.UserID, h.ReservationID)
+	return fmt.Sprintf("%d:%s", h.Quantity, h.ReservationID)
 }
 
-func decodeHold(ticketID, token, v string) (Hold, bool) {
-	a, rest, ok := strings.Cut(v, ":")
-	if !ok {
-		return Hold{}, false
+func decodeEntry(v string) (qty int, reservationID string, ok bool) {
+	a, rest, found := strings.Cut(v, ":")
+	if !found {
+		return 0, "", false
 	}
-	b, rest, ok := strings.Cut(rest, ":")
-	if !ok {
-		return Hold{}, false
+	q, err := strconv.Atoi(a)
+	if err != nil || q < 0 {
+		return 0, "", false
 	}
-	qty, err1 := strconv.Atoi(a)
-	ulen, err2 := strconv.Atoi(b)
-	if err1 != nil || err2 != nil || ulen < 0 || ulen > len(rest) {
-		return Hold{}, false
-	}
-	return Hold{Token: token, TicketID: ticketID, UserID: rest[:ulen], ReservationID: rest[ulen:], Quantity: qty}, true
+	return q, rest, true
 }
 
 // Sentinel errors returned by the Lua scripts.
@@ -127,11 +142,20 @@ type QuotaManager interface {
 // Redis implementation
 // ---------------------------------------------------------------------------
 
-// reserveScript KEYS: available, holds, hold-index, buyer-held.
-// ARGV: token, quantity, maxPerUser, due(ms), encoded entry.
+// reserveScript KEYS: available, buyer-holds, hold-index.
+// ARGV: token, quantity, maxPerUser, due(ms), encoded entry, index member prefix.
+// It adds up the buyer's own entries and puts back any of their index members
+// that are missing, before it decides, so a refused attempt repairs the index too.
 // Returns -2 (availability key absent), -1 (not enough), -3 (buyer limit),
 // otherwise the remaining availability (0 when the token was already present).
 var reserveScript = redis.NewScript(`
+local held = 0
+local entries = redis.call('HGETALL', KEYS[2])
+for i = 1, #entries, 2 do
+  local q = string.match(entries[i + 1], '^(%d+):')
+  held = held + (tonumber(q) or 0)
+  redis.call('ZADD', KEYS[3], 'NX', ARGV[4], ARGV[6] .. entries[i])
+end
 if redis.call('HEXISTS', KEYS[2], ARGV[1]) == 1 then
   return 0
 end
@@ -144,47 +168,37 @@ local qty = tonumber(ARGV[2])
 if avail < qty then
   return -1
 end
-local held = tonumber(redis.call('GET', KEYS[4]) or 0)
 if held + qty > tonumber(ARGV[3]) then
   return -3
 end
 redis.call('DECRBY', KEYS[1], qty)
-redis.call('INCRBY', KEYS[4], qty)
 redis.call('HSET', KEYS[2], ARGV[1], ARGV[5])
-redis.call('ZADD', KEYS[3], ARGV[4], ARGV[1])
+redis.call('ZADD', KEYS[3], ARGV[4], ARGV[6] .. ARGV[1])
 return avail - qty
 `)
 
-// removeHoldScript KEYS: available, holds, hold-index, buyer-held.
-// ARGV: token, user id, credit ("1" returns the units to availability).
-// It removes the entry only if it exists and belongs to that user, and does the
-// count and the credit in the same step, so it takes effect at most once.
+// removeHoldScript KEYS: available, buyer-holds, hold-index.
+// ARGV: token, credit ("1" returns the units to availability), index member.
+// It removes the entry only if it exists in that buyer's hash, and does the
+// credit in the same step, so it takes effect at most once.
 var removeHoldScript = redis.NewScript(`
 local v = redis.call('HGET', KEYS[2], ARGV[1])
+redis.call('ZREM', KEYS[3], ARGV[3])
 if v == false then return 0 end
-local q, ulen, rest = string.match(v, '^(%d+):(%d+):(.*)$')
-if q == nil then return 0 end
-if string.sub(rest, 1, tonumber(ulen)) ~= ARGV[2] then return 0 end
-q = tonumber(q)
 redis.call('HDEL', KEYS[2], ARGV[1])
-redis.call('ZREM', KEYS[3], ARGV[1])
-local held = tonumber(redis.call('GET', KEYS[4]) or 0) - q
-if held > 0 then
-  redis.call('SET', KEYS[4], held)
-else
-  redis.call('DEL', KEYS[4])
-end
-if ARGV[3] == '1' and redis.call('EXISTS', KEYS[1]) == 1 then
-  redis.call('INCRBY', KEYS[1], q)
+local q = string.match(v, '^(%d+):')
+if q == nil then return 0 end
+if ARGV[2] == '1' and redis.call('EXISTS', KEYS[1]) == 1 then
+  redis.call('INCRBY', KEYS[1], tonumber(q))
 end
 return 1
 `)
 
-// deferHoldScript KEYS: holds, hold-index. ARGV: token, due(ms).
+// deferHoldScript KEYS: buyer-holds, hold-index. ARGV: token, due(ms), index member.
 // Moves a still-present entry's next check; never adds one.
 var deferHoldScript = redis.NewScript(`
 if redis.call('HEXISTS', KEYS[1], ARGV[1]) == 1 then
-  redis.call('ZADD', KEYS[2], 'XX', ARGV[2], ARGV[1])
+  redis.call('ZADD', KEYS[2], 'XX', ARGV[2], ARGV[3])
   return 1
 end
 return 0
@@ -212,7 +226,7 @@ func (m *RedisQuotaManager) Seed(ctx context.Context, ticketID string, available
 }
 
 func holdKeys(h Hold) []string {
-	return []string{availableKey(h.TicketID), holdsKey(h.TicketID), holdIndexKey(h.TicketID), buyerHeldKey(h.TicketID, h.UserID)}
+	return []string{availableKey(h.TicketID), buyerHoldsKey(h.TicketID, h.UserID), holdIndexKey(h.TicketID)}
 }
 
 // Reserve runs the atomic reserve Lua script.
@@ -220,7 +234,7 @@ func (m *RedisQuotaManager) Reserve(ctx context.Context, h Hold, maxPerUser int,
 	if h.Token == "" || h.Quantity <= 0 {
 		return errors.New("redis reserve: hold needs a token and a positive quantity")
 	}
-	result, err := reserveScript.Run(ctx, m.client, holdKeys(h), h.Token, h.Quantity, maxPerUser, due.UnixMilli(), h.encode()).Int()
+	result, err := reserveScript.Run(ctx, m.client, holdKeys(h), h.Token, h.Quantity, maxPerUser, due.UnixMilli(), h.encode(), memberPrefix(h.UserID)).Int()
 	if err != nil && !errors.Is(err, redis.Nil) {
 		return fmt.Errorf("redis reserve script: %w", err)
 	}
@@ -239,7 +253,7 @@ func (m *RedisQuotaManager) remove(ctx context.Context, h Hold, credit string) (
 	if h.Token == "" {
 		return false, nil // a hold made without a Redis entry has nothing to remove
 	}
-	n, err := removeHoldScript.Run(ctx, m.client, holdKeys(h), h.Token, h.UserID, credit).Int()
+	n, err := removeHoldScript.Run(ctx, m.client, holdKeys(h), h.Token, credit, h.member()).Int()
 	if err != nil && !errors.Is(err, redis.Nil) {
 		return false, fmt.Errorf("redis remove hold script: %w", err)
 	}
@@ -266,57 +280,81 @@ type HoldRecovery interface {
 	DeferHold(ctx context.Context, h Hold, due time.Time) error
 }
 
-// DueHolds lists due entries from the ticket's index.
+// DueHolds lists due entries from the ticket's index. Each member names the
+// buyer and the token; the quantity and reservation come from that buyer's hash.
 func (m *RedisQuotaManager) DueHolds(ctx context.Context, ticketID string, now time.Time, limit int) ([]Hold, error) {
-	tokens, err := m.client.ZRangeByScore(ctx, holdIndexKey(ticketID), &redis.ZRangeBy{
+	members, err := m.client.ZRangeByScore(ctx, holdIndexKey(ticketID), &redis.ZRangeBy{
 		Min: "-inf", Max: strconv.FormatInt(now.UnixMilli(), 10), Count: int64(limit),
 	}).Result()
 	if err != nil {
 		return nil, fmt.Errorf("redis list due holds: %w", err)
 	}
-	if len(tokens) == 0 {
+	if len(members) == 0 {
 		return nil, nil
 	}
-	vals, err := m.client.HMGet(ctx, holdsKey(ticketID), tokens...).Result()
-	if err != nil {
-		return nil, fmt.Errorf("redis read holds: %w", err)
+	type pending struct {
+		member, user, token string
+		cmd                 *redis.StringCmd
 	}
-	out := make([]Hold, 0, len(tokens))
-	for i, raw := range vals {
-		v, ok := raw.(string)
+	ps := make([]pending, 0, len(members))
+	var orphans []any
+	pipe := m.client.Pipeline()
+	for _, mem := range members {
+		u, tok, ok := decodeMember(mem)
 		if !ok {
-			// Indexed but absent from holds: nothing is held; drop the index member.
-			if err := m.client.ZRem(ctx, holdIndexKey(ticketID), tokens[i]).Err(); err != nil {
-				return nil, fmt.Errorf("redis drop orphan index member: %w", err)
-			}
+			orphans = append(orphans, mem)
 			continue
 		}
-		h, ok := decodeHold(ticketID, tokens[i], v)
-		if !ok {
+		ps = append(ps, pending{member: mem, user: u, token: tok, cmd: pipe.HGet(ctx, buyerHoldsKey(ticketID, u), tok)})
+	}
+	if len(ps) > 0 {
+		if _, err := pipe.Exec(ctx); err != nil && !errors.Is(err, redis.Nil) {
+			return nil, fmt.Errorf("redis read holds: %w", err)
+		}
+	}
+	out := make([]Hold, 0, len(ps))
+	for _, p := range ps {
+		v, err := p.cmd.Result()
+		if err != nil && !errors.Is(err, redis.Nil) {
+			return nil, fmt.Errorf("redis read hold: %w", err)
+		}
+		qty, resID, ok := decodeEntry(v)
+		if err != nil || !ok {
+			// Indexed but no entry (forgotten or already removed): nothing is
+			// held, so drop the index member.
+			orphans = append(orphans, p.member)
 			continue
 		}
-		out = append(out, h)
+		out = append(out, Hold{Token: p.token, TicketID: ticketID, UserID: p.user, ReservationID: resID, Quantity: qty})
+	}
+	if len(orphans) > 0 {
+		if err := m.client.ZRem(ctx, holdIndexKey(ticketID), orphans...).Err(); err != nil {
+			return nil, fmt.Errorf("redis drop orphan index members: %w", err)
+		}
 	}
 	return out, nil
 }
 
 // DeferHold re-schedules an entry's next check.
 func (m *RedisQuotaManager) DeferHold(ctx context.Context, h Hold, due time.Time) error {
-	err := deferHoldScript.Run(ctx, m.client, []string{holdsKey(h.TicketID), holdIndexKey(h.TicketID)}, h.Token, due.UnixMilli()).Err()
+	err := deferHoldScript.Run(ctx, m.client, []string{buyerHoldsKey(h.TicketID, h.UserID), holdIndexKey(h.TicketID)}, h.Token, due.UnixMilli(), h.member()).Err()
 	if err != nil && !errors.Is(err, redis.Nil) {
 		return fmt.Errorf("redis defer hold script: %w", err)
 	}
 	return nil
 }
 
-// BuyerHeld returns the buyer's count: the sum of their entries.
+// BuyerHeld returns the buyer's count: the sum of their own entries.
 func (m *RedisQuotaManager) BuyerHeld(ctx context.Context, ticketID, userID string) (int, error) {
-	n, err := m.client.Get(ctx, buyerHeldKey(ticketID, userID)).Int()
-	if errors.Is(err, redis.Nil) {
-		return 0, nil
-	}
+	vals, err := m.client.HVals(ctx, buyerHoldsKey(ticketID, userID)).Result()
 	if err != nil {
-		return 0, fmt.Errorf("redis get buyer held: %w", err)
+		return 0, fmt.Errorf("redis read buyer holds: %w", err)
+	}
+	n := 0
+	for _, v := range vals {
+		if q, _, ok := decodeEntry(v); ok {
+			n += q
+		}
 	}
 	return n, nil
 }
