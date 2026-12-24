@@ -19,7 +19,7 @@ import java.util.Map;
  *
  * Policy (AGENTS.md §3.5):
  * - On processing failure: retry with exponential back-off (max 3 attempts).
- * - After retries exhausted: route to Dead Letter Topic (<original-topic>.dlq).
+ * - After retries exhausted: route to Dead Letter Topic (<original-topic>-dlt).
  * - Never silently discard a message.
  *
  * Note: NewTopic @Beans are intentionally omitted — they trigger KafkaAdmin
@@ -63,8 +63,7 @@ public class KafkaConfig {
      *
      * Retries up to 3 times with exponential back-off starting at 1 s, multiplied by 2
      * each attempt. After exhausting retries the message is forwarded to the DLQ topic
-     * (automatically named "<original-topic>.dlq" by DeadLetterPublishingRecoverer —
-     * we declare matching topic names above).
+     * (automatically named "<original-topic>-dlt" by DeadLetterPublishingRecoverer).
      */
     @Bean
     public CommonErrorHandler kafkaErrorHandler(KafkaTemplate<String, String> kafkaTemplate) {
