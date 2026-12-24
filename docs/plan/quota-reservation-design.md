@@ -205,19 +205,24 @@ with another key, and IDs are never parsed back out of a key.
 
 ```text
 ticket-service:{ticketId}:available             -> STRING int   quota - reserved - sold
-ticket-service:{ticketId}:holds                 -> HASH         holdToken -> "<qty>:<len(user)>:<user><reservationId>"
-ticket-service:{ticketId}:hold-index            -> ZSET         holdToken scored by the time it is next due for a check (ms)
-ticket-service:{ticketId}:buyer-held:{userId}   -> STRING int   sum of that buyer's entries in `holds`
+ticket-service:{ticketId}:buyer-holds:{userId}  -> HASH         holdToken -> "<qty>:<reservationId>"   (one hash per buyer)
+ticket-service:{ticketId}:hold-index            -> ZSET         "<len(user)>:<user><holdToken>" scored by the time it is next due for a check (ms)
 ```
 
 Notes:
 
 - All keys share the `{ticketId}` hash tag and can participate in one Lua script.
 - Keys are persistent inventory keys by design. This is one of the rare intentional exceptions to the default TTL guideline.
-- There is one `holds` entry per create attempt, keyed by the attempt's `holdToken`
-  (generated before the Redis step and also stored on the ledger row).
-  `buyer-held` is changed only by the scripts that add or remove an entry, in the
-  same script, so it always equals the sum of that buyer's entries.
+- There is one entry per create attempt, keyed by the attempt's `holdToken`
+  (generated before the Redis step and also stored on the ledger row), in the
+  hash of the buyer who made it. **No sum is stored.** A buyer's count is the sum
+  of the quantities in their own hash, added up by the reserve script (a buyer has
+  few entries, since each holds at least one unit of a capped total). The count
+  therefore cannot disagree with the entries behind it, and losing any single key
+  cannot make one hold's removal lower another's count: removal is by token in
+  that buyer's hash and subtracts nothing when the token is not there.
+- The index member names the buyer as well as the token, so recovery finds an
+  entry without a ticket-wide hash.
 - The earlier per-buyer integer `ticket-service:{ticketId}:user-reserved:{userId}`
   is no longer read or written. Leftover keys are inert and may be deleted with
   `SCAN MATCH 'ticket-service:*:user-reserved:*'` + `DEL`.
@@ -226,17 +231,21 @@ Notes:
 
 Inputs:
 
-- availability, `holds`, `hold-index` and `buyer-held` keys
-- holdToken, requested quantity, maxPerUser, first check time, encoded entry
+- availability, the buyer's `buyer-holds` hash and `hold-index` keys
+- holdToken, requested quantity, maxPerUser, first check time, encoded entry, the buyer's part of the index member
 
 Behavior:
 
-1. if the token is already in `holds`, succeed without debiting again (a retry of the same attempt)
-2. fail if the availability key is absent (the caller reseeds from MongoDB and retries)
-3. fail if `available < quantity`
-4. fail if `buyer-held + quantity > maxPerUser`
-5. decrement availability, increment `buyer-held`, add the entry to `holds` and `hold-index`
-6. return remaining inventory
+1. add up the buyer's own entries, and add any of their index members that are
+   missing back to `hold-index` (due at this attempt's first check time, existing
+   members keep their time). This happens before any refusal below, so an attempt
+   that is refused repairs the index too
+2. if the token is already in the buyer's hash, succeed without debiting again (a retry of the same attempt)
+3. fail if the availability key is absent (the caller reseeds from MongoDB and retries)
+4. fail if `available < quantity`
+5. fail if `sum + quantity > maxPerUser`
+6. decrement availability, add the entry to the buyer's hash and its member to `hold-index`
+7. return remaining inventory
 
 ### 5.3 Release / Finalize Lua Scripts
 
@@ -244,13 +253,13 @@ Both take the token from the ledger row and act on that one entry:
 
 `ReleaseReservation`:
 
-- if the entry exists (and belongs to that buyer): removes it, decrements `buyer-held`
-  and returns its units to availability, all in the one script
+- if the entry exists in that buyer's hash: removes it and its index member and
+  returns its units to availability, all in the one script
 - if the entry is gone (already released, recovered, or never recorded): does nothing
 
 `FinalizeReservation`:
 
-- removes the entry and decrements `buyer-held` only
+- removes the entry and its index member only
 - does not change availability because the quantity was already removed at reserve time
 
 Because removal is by token and happens at most once, a release or finalize that
@@ -261,7 +270,7 @@ transition is validated.
 ### 5.4 Recovery of stranded entries
 
 If a release, finalize or sweep loses its Redis step, the entry stays and the
-buyer's count is too high. The reconciler checks due entries (via `hold-index`)
+buyer's count is too high. The reconciler checks due entries (via `hold-index`, reading each entry from its buyer's hash)
 against the reservation ledger, one entry at a time:
 
 | Ledger | Action |
@@ -292,14 +301,33 @@ a stranded entry is found within `ceil(live entries of the ticket / 1,000)` pass
 continues with the next ticket in the following pass; if that ticket no longer
 exists it starts again from the first one.
 
+Losing one Redis key (the keys have no TTL, but Redis can lose data on a
+failover or a flush) is handled without manual action:
+
+| Key lost | What happens |
+|---|---|
+| availability | reserve answers "reseed required" and reseeds from MongoDB; the pass recomputes it |
+| a buyer's hash | those holds are forgotten: the count drops to what is left (never above), index members without an entry are dropped when found, and a later release of a forgotten hold removes nothing and lowers nothing else; the pass recomputes availability |
+| the index | the entries stay and count, but are not checked until the buyer's next attempt (accepted or **refused**) puts the members back; they are then checked about one reconcile interval plus 2 minutes later |
+
+What a buyer can do while their entries are lost: after their hash is lost they
+can reserve up to the cap again, so for a while they may hold more than the cap
+(for example the forgotten live holds plus a new cap's worth). MongoDB's quota
+guard still bounds the inventory, and the extra holds end by release, finalize or
+expiry like any other. They are never refused for good: a count that is too high
+can only come from entries that exist, and those are removed by the recovery
+above; after an index loss the buyer's own next attempt starts that recovery.
+
 Known limits: after total Redis loss buyer counts restart at zero (MongoDB's
-quota guard still bounds inventory); an entry whose index member was lost is not
-found; during a rolling upgrade, old replicas keep using the old key family, so a
-buyer's count can be briefly under- or over-stated until they are replaced;
-MongoDB's conditional update remains the authority against overselling. If the
-reconciler recomputes availability between a release's MongoDB change and its
-Redis credit, availability is too high by those units until the next pass
-(MongoDB still blocks an oversell); the same gap exists without this change.
+quota guard still bounds inventory); a buyer whose index was lost and who never
+tries again keeps a stranded entry unchecked (it only affects that buyer, and
+their next attempt repairs it); during a rolling upgrade, old replicas keep using
+the old key family, so a buyer's count can be briefly under- or over-stated until
+they are replaced; MongoDB's conditional update remains the authority against
+overselling. If the reconciler recomputes availability between a release's MongoDB
+change and its Redis credit, availability is too high by those units until the
+next pass (MongoDB still blocks an oversell); the same gap exists without this
+change.
 
 ---
 
@@ -508,7 +536,7 @@ Run a periodic job in `ticket-service`:
 1. scan all active reservations
 2. recompute per-ticket `reserved`
 3. compare with ticket document counters
-4. compare with Redis availability, and check the per-buyer `holds` entries against the ledger (section 5.4)
+4. compare with Redis availability, and check the per-buyer entries against the ledger (section 5.4)
 5. correct Redis drift to match Mongo
 6. alert on durable drift rather than silently rewriting Mongo
 
