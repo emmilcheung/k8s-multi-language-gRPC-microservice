@@ -1138,7 +1138,16 @@ func (r *MongoTicketRepository) CreateReservation(ctx context.Context, res *Tick
 	result, updErr := r.collection.UpdateOne(ctx, ticketFilter, ticketUpdate)
 	if updErr != nil {
 		if redisReserved {
-			_ = r.quota.Release(ctx, res.TicketID, res.UserID, res.Quantity)
+			if definiteWriteFailure(updErr) {
+				// The server rejected the update: nothing was added to `reserved`.
+				_ = r.quota.Release(ctx, res.TicketID, res.UserID, res.Quantity)
+			} else {
+				// The update may have landed, and its pending entry may already be
+				// recovered with availability rebuilt from the counter. Crediting
+				// availability here could count the units twice, so only the buyer's
+				// count is cleared; the reconciler restores availability.
+				r.releaseBuyerCount(ctx, res)
+			}
 		}
 		return fmt.Errorf("increment ticket reserved counter: %w", updErr)
 	}
@@ -1173,13 +1182,14 @@ func (r *MongoTicketRepository) CreateReservation(ctx context.Context, res *Tick
 	// in resolvePendingHold decides instead of guessing.
 	var settleErr error
 	outcome := holdAborted
+	settled := false
 	var status ReservationStatus
-	if definiteInsertFailure(insErr) {
-		_, settleErr = r.settlePendingHold(postCtx, res.TicketID, hold, true)
+	if definiteWriteFailure(insErr) {
+		settled, settleErr = r.settlePendingHold(postCtx, res.TicketID, hold, true)
 	} else {
 		var resolved holdResolution
 		resolved, settleErr = r.resolvePendingHold(postCtx, res.TicketID, hold)
-		outcome, status = resolved.Outcome, resolved.Status
+		outcome, status, settled = resolved.Outcome, resolved.Status, resolved.Settled
 	}
 	if settleErr != nil {
 		// The pending hold stays on the ticket and the reconciler settles it;
@@ -1210,15 +1220,38 @@ func (r *MongoTicketRepository) CreateReservation(ctx context.Context, res *Tick
 		return fmt.Errorf("insert reservation: %w", insErr)
 	}
 	if redisReserved {
-		if relErr := r.quota.Release(ctx, res.TicketID, res.UserID, res.Quantity); relErr != nil {
-			r.log.Error("failed to release Redis quota after reservation insert failure",
-				zap.String("ticketId", res.TicketID),
-				zap.String("userId", res.UserID),
-				zap.Int("quantity", res.Quantity),
-				zap.Error(relErr))
+		if settled && settleErr == nil {
+			// This call moved the units out of `reserved` itself, so it also
+			// returns them to Redis availability.
+			if relErr := r.quota.Release(ctx, res.TicketID, res.UserID, res.Quantity); relErr != nil {
+				r.log.Error("failed to release Redis quota after reservation insert failure",
+					zap.String("ticketId", res.TicketID),
+					zap.String("userId", res.UserID),
+					zap.Int("quantity", res.Quantity),
+					zap.Error(relErr))
+			}
+		} else {
+			// Someone else already settled the entry (availability was rebuilt
+			// from the counter since) or settling failed (the counter still
+			// holds the units). Either way availability is the reconciler's:
+			// only the buyer's count is cleared here.
+			r.releaseBuyerCount(ctx, res)
 		}
 	}
 	return fmt.Errorf("insert reservation: %w", insErr)
+}
+
+// releaseBuyerCount lowers only the buyer's Redis count for a reservation that
+// was never created, leaving availability to whoever moved the units in MongoDB.
+// It uses the finalize script, which decrements exactly that count.
+func (r *MongoTicketRepository) releaseBuyerCount(ctx context.Context, res *TicketReservation) {
+	if err := r.quota.Finalize(ctx, res.TicketID, res.UserID, res.Quantity); err != nil {
+		r.log.Error("failed to clear buyer's Redis count after failed reservation",
+			zap.String("ticketId", res.TicketID),
+			zap.String("userId", res.UserID),
+			zap.Int("quantity", res.Quantity),
+			zap.Error(err))
+	}
 }
 
 // sumUserActiveReservations returns the total quantity of RESERVED reservations

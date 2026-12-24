@@ -41,10 +41,10 @@ func newPendingHold(token string, res *TicketReservation, at time.Time) pendingH
 	return pendingHold{ID: token, ReservationID: res.ID, UserID: res.UserID, Quantity: res.Quantity, At: at}
 }
 
-// definiteInsertFailure reports whether err proves the server did NOT apply the
-// ledger insert (duplicate key or another server-side rejection). Network
+// definiteWriteFailure reports whether err proves the server did NOT apply the
+// write (duplicate key or another server-side rejection). Network
 // errors, timeouts and cancellations are ambiguous: the insert may still land.
-func definiteInsertFailure(err error) bool {
+func definiteWriteFailure(err error) bool {
 	if mongo.IsNetworkError(err) || mongo.IsTimeout(err) ||
 		errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 		return false

@@ -91,6 +91,41 @@ type recoveryEnv struct {
 	gate    *gate
 	rc      *redis.Client
 	admin   *mongo.Database
+	// quotaHook can pause the repository's Redis release calls.
+	quotaHook *quotaHook
+}
+
+// quotaHook wraps the Redis quota manager so a test can hold the create's
+// Redis clean-up (Release / Finalize) at an exact point.
+type quotaHook struct {
+	*cache.RedisQuotaManager
+	mu sync.Mutex
+	fn func(op string)
+}
+
+func (h *quotaHook) set(fn func(op string)) {
+	h.mu.Lock()
+	h.fn = fn
+	h.mu.Unlock()
+}
+
+func (h *quotaHook) call(op string) {
+	h.mu.Lock()
+	fn := h.fn
+	h.mu.Unlock()
+	if fn != nil {
+		fn(op)
+	}
+}
+
+func (h *quotaHook) Release(ctx context.Context, ticketID, userID string, quantity int) error {
+	h.call("release")
+	return h.RedisQuotaManager.Release(ctx, ticketID, userID, quantity)
+}
+
+func (h *quotaHook) Finalize(ctx context.Context, ticketID, userID string, quantity int) error {
+	h.call("finalize")
+	return h.RedisQuotaManager.Finalize(ctx, ticketID, userID, quantity)
 }
 
 func newRecoveryEnv(t *testing.T) *recoveryEnv {
@@ -120,6 +155,7 @@ func newRecoveryEnv(t *testing.T) *recoveryEnv {
 	t.Cleanup(func() { _ = rc.Close() })
 	qm := cache.NewRedisQuotaManager(rc)
 
+	hook := &quotaHook{RedisQuotaManager: qm}
 	g := &gate{}
 	// Repository client: its commands can be paused by the gate.
 	client, err := mongo.Connect(options.Client().ApplyURI(u.String()).SetMonitor(g.monitor()))
@@ -127,7 +163,7 @@ func newRecoveryEnv(t *testing.T) *recoveryEnv {
 	t.Cleanup(func() { _ = client.Disconnect(ctx) })
 	db := dbName(t.Name())
 	repo, err := repository.NewMongoTicketRepositoryWithClient(ctx, client, db,
-		repository.WithQuotaManager(qm), repository.WithLogger(zap.NewNop()))
+		repository.WithQuotaManager(hook), repository.WithLogger(zap.NewNop()))
 	require.NoError(t, err)
 
 	raw, err := mongo.Connect(options.Client().ApplyURI(u.String()))
@@ -135,7 +171,7 @@ func newRecoveryEnv(t *testing.T) *recoveryEnv {
 	t.Cleanup(func() { _ = raw.Disconnect(ctx) })
 
 	return &recoveryEnv{
-		repo: repo, quota: qm, gate: g, rc: rc, admin: raw.Database("admin"),
+		repo: repo, quota: qm, gate: g, rc: rc, admin: raw.Database("admin"), quotaHook: hook,
 		tickets: raw.Database(db).Collection("tickets"),
 		resv:    raw.Database(db).Collection("ticket_reservations"),
 		rec:     reconciler.New(repo, repo, qm, rc, time.Minute, zap.NewNop()),
@@ -645,7 +681,7 @@ func (e *recoveryEnv) failNextInsertWithWriteConcernError(t *testing.T) {
 // reserveWithLandedInsertThen runs ReserveQuota for 2 of 10 (buyer limit 5)
 // whose ledger insert is applied by the server but reported as ambiguous, pauses
 // it just before the abort marker is written, runs `during`, then lets it finish.
-func (e *recoveryEnv) reserveWithLandedInsertThen(t *testing.T, id string, expiresAt time.Time, during func()) error {
+func (e *recoveryEnv) reserveWithLandedInsertThen(t *testing.T, id string, expiresAt time.Time, during func()) (*v1.ReserveQuotaResponse, error) {
 	t.Helper()
 	srv := grpcserver.NewTicketGrpcServer(e.repo, zap.NewNop())
 	e.failNextInsertWithWriteConcernError(t)
@@ -654,10 +690,14 @@ func (e *recoveryEnv) reserveWithLandedInsertThen(t *testing.T, id string, expir
 	if !expiresAt.IsZero() {
 		req.ExpiresAt = timestamppb.New(expiresAt)
 	}
-	errCh := make(chan error, 1)
+	type result struct {
+		resp *v1.ReserveQuotaResponse
+		err  error
+	}
+	errCh := make(chan result, 1)
 	go func() {
-		_, err := srv.ReserveQuota(context.Background(), req)
-		errCh <- err
+		resp, err := srv.ReserveQuota(context.Background(), req)
+		errCh <- result{resp, err}
 	}()
 	select {
 	case <-g.hit:
@@ -667,11 +707,11 @@ func (e *recoveryEnv) reserveWithLandedInsertThen(t *testing.T, id string, expir
 	during()
 	close(g.release)
 	select {
-	case err := <-errCh:
-		return err
+	case r := <-errCh:
+		return r.resp, r.err
 	case <-time.After(30 * time.Second):
 		t.Fatal("create did not finish")
-		return nil
+		return nil, nil
 	}
 }
 
@@ -688,7 +728,7 @@ func (e *recoveryEnv) requireInactiveAnswer(t *testing.T, err error) {
 func TestReserveQuota_ShouldAnswerInactive_WhenHoldReleasedDuringAmbiguousInsert(t *testing.T) {
 	e := newRecoveryEnv(t)
 	e.seed(t, "tk", 10, 5)
-	err := e.reserveWithLandedInsertThen(t, "amb-rel", time.Time{}, func() {
+	_, err := e.reserveWithLandedInsertThen(t, "amb-rel", time.Time{}, func() {
 		require.NoError(t, e.repo.ReleaseReservation(context.Background(), "amb-rel"))
 	})
 	e.requireInactiveAnswer(t, err)
@@ -701,7 +741,7 @@ func TestReserveQuota_ShouldAnswerInactive_WhenHoldReleasedDuringAmbiguousInsert
 func TestReserveQuota_ShouldAnswerInactive_WhenHoldFinalizedDuringAmbiguousInsert(t *testing.T) {
 	e := newRecoveryEnv(t)
 	e.seed(t, "tk", 10, 5)
-	err := e.reserveWithLandedInsertThen(t, "amb-fin", time.Time{}, func() {
+	_, err := e.reserveWithLandedInsertThen(t, "amb-fin", time.Time{}, func() {
 		require.NoError(t, e.repo.FinalizeReservation(context.Background(), "amb-fin", "order-1"))
 	})
 	e.requireInactiveAnswer(t, err)
@@ -717,7 +757,7 @@ func TestReserveQuota_ShouldAnswerInactive_WhenHoldFinalizedDuringAmbiguousInser
 func TestReserveQuota_ShouldAnswerInactive_WhenHoldExpiredDuringAmbiguousInsert(t *testing.T) {
 	e := newRecoveryEnv(t)
 	e.seed(t, "tk", 10, 5)
-	err := e.reserveWithLandedInsertThen(t, "amb-exp", time.Now().Add(-time.Minute), func() {
+	_, err := e.reserveWithLandedInsertThen(t, "amb-exp", time.Now().Add(-time.Minute), func() {
 		n, sweepErr := e.repo.SweepExpiredReservations(context.Background())
 		require.NoError(t, sweepErr)
 		require.Equal(t, 1, n)
@@ -733,8 +773,9 @@ func TestReserveQuota_ShouldAnswerInactive_WhenHoldExpiredDuringAmbiguousInsert(
 func TestReserveQuota_ShouldSucceed_WhenAmbiguousInsertLandedAndHoldIsLive(t *testing.T) {
 	e := newRecoveryEnv(t)
 	e.seed(t, "tk", 10, 5)
-	err := e.reserveWithLandedInsertThen(t, "amb-live", time.Time{}, func() {})
+	resp, err := e.reserveWithLandedInsertThen(t, "amb-live", time.Time{}, func() {})
 	require.NoError(t, err)
+	assert.EqualValues(t, 8, resp.Remaining)
 	assert.Equal(t, 2, e.reserved(t, "tk"))
 	assert.Equal(t, 0, e.pending(t, "tk"))
 	assert.Equal(t, 8, e.avail(t, "tk"))
@@ -747,7 +788,7 @@ func TestReserveQuota_ShouldSucceed_WhenAmbiguousInsertLandedAndHoldIsLive(t *te
 func TestReserveQuota_ShouldKeepRedisDebit_WhenOwnershipReadFails(t *testing.T) {
 	e := newRecoveryEnv(t)
 	e.seed(t, "tk", 10, 5)
-	err := e.reserveWithLandedInsertThen(t, "amb-unk", time.Time{}, func() {
+	resp, err := e.reserveWithLandedInsertThen(t, "amb-unk", time.Time{}, func() {
 		// The next find (the ownership read after the duplicate marker) fails once.
 		require.NoError(t, e.admin.RunCommand(context.Background(), bson.D{
 			{Key: "configureFailPoint", Value: "failCommand"},
@@ -756,6 +797,7 @@ func TestReserveQuota_ShouldKeepRedisDebit_WhenOwnershipReadFails(t *testing.T) 
 		}).Err())
 	})
 	require.NoError(t, err, "the row is live and matches, so the retry-safe answer is success")
+	assert.EqualValues(t, 8, resp.Remaining, "remaining reflects the units this reservation holds")
 	assert.Equal(t, 2, e.reserved(t, "tk"))
 	assert.Equal(t, 1, e.pending(t, "tk"), "the entry stays until recovery resolves it")
 	assert.Equal(t, 8, e.avail(t, "tk"), "Redis stays debited while ownership is unknown")
@@ -774,7 +816,7 @@ func TestReserveQuota_ShouldKeepRedisDebit_WhenOwnershipReadFails(t *testing.T) 
 func TestReserveQuota_ShouldKeepRedisDebit_WhenAbortMarkerCannotBeWrittenAndRowLanded(t *testing.T) {
 	e := newRecoveryEnv(t)
 	e.seed(t, "tk", 10, 5)
-	err := e.reserveWithLandedInsertThen(t, "amb-mk", time.Time{}, func() {
+	resp, err := e.reserveWithLandedInsertThen(t, "amb-mk", time.Time{}, func() {
 		// The next insert, the abort marker, is rejected by the server.
 		require.NoError(t, e.admin.RunCommand(context.Background(), bson.D{
 			{Key: "configureFailPoint", Value: "failCommand"},
@@ -783,6 +825,7 @@ func TestReserveQuota_ShouldKeepRedisDebit_WhenAbortMarkerCannotBeWrittenAndRowL
 		}).Err())
 	})
 	require.NoError(t, err, "the row is live and matches")
+	assert.EqualValues(t, 8, resp.Remaining, "remaining reflects the units this reservation holds")
 	assert.Equal(t, 2, e.reserved(t, "tk"))
 	assert.Equal(t, 1, e.pending(t, "tk"))
 	assert.Equal(t, 8, e.avail(t, "tk"))
@@ -831,9 +874,11 @@ func TestReserveQuota_ShouldKeepRedisDebit_WhenInsertNeverLandedAndAbortMarkerCa
 	assert.Equal(t, 0, e.pending(t, "tk"))
 }
 
-// A known-aborted attempt gives Redis back even when settling Mongo fails; the
-// entry stays and recovery returns the Mongo units later.
-func TestReserveQuota_ShouldReleaseRedis_WhenAbortKnownButSettleFails(t *testing.T) {
+// Even when the attempt is known never to commit, a create whose own settle
+// failed did not move the units out of `reserved`, so availability stays with
+// the reconciler (it matches what MongoDB still holds) and only the buyer's
+// count is cleared. The full reconciler pass then returns the units once.
+func TestReserveQuota_ShouldLeaveAvailabilityToReconciler_WhenAbortKnownButSettleFails(t *testing.T) {
 	e := newRecoveryEnv(t)
 	e.seed(t, "tk", 10, 5)
 	e.plantRow(t, "set-fail", "tk")
@@ -842,14 +887,164 @@ func TestReserveQuota_ShouldReleaseRedis_WhenAbortKnownButSettleFails(t *testing
 	_, err := srv.ReserveQuota(context.Background(), &v1.ReserveQuotaRequest{TicketId: "tk", ReservationId: "set-fail", UserId: "u", Quantity: 2})
 	e.setReservedMinimum(t, 0)
 	require.Error(t, err)
-	assert.Equal(t, 2, e.reserved(t, "tk"), "settle failed, so the entry still holds the units")
-	assert.Equal(t, 1, e.pending(t, "tk"))
-	assert.Equal(t, 10, e.avail(t, "tk"), "the attempt can never commit, so Redis is given back")
-	assert.Equal(t, 0, e.buyerCount(t, "tk", "u"))
+	e.requireState(t, 2, 1, 8, 0)
 
 	e.ageHolds(t, "tk")
-	_, recErr := e.repo.RecoverPendingHolds(context.Background(), time.Nanosecond)
-	require.NoError(t, recErr)
-	assert.Equal(t, 0, e.reserved(t, "tk"))
-	assert.Equal(t, 0, e.pending(t, "tk"))
+	require.NoError(t, e.rec.Run(context.Background()))
+	e.requireState(t, 0, 0, 10, 0)
+	require.NoError(t, e.rec.Run(context.Background()))
+	e.requireState(t, 0, 0, 10, 0)
+}
+
+// requireState checks Mongo reserved / pending entries / Redis availability /
+// the buyer's Redis count for ticket "tk" and buyer "u".
+func (e *recoveryEnv) requireState(t *testing.T, reserved, pending, avail, buyer int) {
+	t.Helper()
+	got := fmt.Sprintf("reserved=%d pending=%d available=%d buyer=%d",
+		e.reserved(t, "tk"), e.pending(t, "tk"), e.avail(t, "tk"), e.buyerCount(t, "tk", "u"))
+	want := fmt.Sprintf("reserved=%d pending=%d available=%d buyer=%d", reserved, pending, avail, buyer)
+	require.Equal(t, want, got)
+}
+
+// A full reconciler pass runs while the create is paused before its ledger
+// insert: the pass fences and returns the units and rebuilds availability. The
+// create then fails and must not add the units to availability again.
+func TestReserveQuota_ShouldNotCreditAvailabilityTwice_WhenPassRunsBeforeCreateFails(t *testing.T) {
+	e := newRecoveryEnv(t)
+	e.seed(t, "tk", 10, 5)
+	srv := grpcserver.NewTicketGrpcServer(e.repo, zap.NewNop())
+	g := e.gate.arm(cmdHas("insert", "ticket_reservations", "pa-1"))
+	errCh := make(chan error, 1)
+	go func() {
+		_, err := srv.ReserveQuota(context.Background(), &v1.ReserveQuotaRequest{TicketId: "tk", ReservationId: "pa-1", UserId: "u", Quantity: 2})
+		errCh <- err
+	}()
+	<-g.hit
+	e.requireState(t, 2, 1, 8, 2)
+	e.ageHolds(t, "tk")
+	require.NoError(t, e.rec.Run(context.Background()))
+	e.requireState(t, 0, 0, 10, 2)
+	close(g.release)
+	require.Error(t, <-errCh)
+	e.requireState(t, 0, 0, 10, 0)
+	require.NoError(t, e.rec.Run(context.Background()))
+	e.requireState(t, 0, 0, 10, 0)
+}
+
+// The create fails and settles before any pass: it returns the units to Redis
+// itself, and a later pass changes nothing. The failed insert is ambiguous but
+// did not land, so this goes through the fence rather than a direct decrement.
+func TestReserveQuota_ShouldReleaseOnce_WhenCreateFailsBeforePass(t *testing.T) {
+	e := newRecoveryEnv(t)
+	e.seed(t, "tk", 10, 5)
+	require.NoError(t, e.admin.RunCommand(context.Background(), bson.D{
+		{Key: "configureFailPoint", Value: "failCommand"},
+		{Key: "mode", Value: bson.M{"times": 1}},
+		{Key: "data", Value: bson.M{"failCommands": bson.A{"insert"}, "errorCode": 2}},
+	}).Err())
+	t.Cleanup(func() {
+		_ = e.admin.RunCommand(context.Background(), bson.D{{Key: "configureFailPoint", Value: "failCommand"}, {Key: "mode", Value: "off"}}).Err()
+	})
+	srv := grpcserver.NewTicketGrpcServer(e.repo, zap.NewNop())
+	_, err := srv.ReserveQuota(context.Background(), &v1.ReserveQuotaRequest{TicketId: "tk", ReservationId: "bp-1", UserId: "u", Quantity: 2})
+	require.Error(t, err)
+	e.requireState(t, 0, 0, 10, 0)
+	e.ageHolds(t, "tk")
+	require.NoError(t, e.rec.Run(context.Background()))
+	e.requireState(t, 0, 0, 10, 0)
+	require.NoError(t, e.rec.Run(context.Background()))
+	e.requireState(t, 0, 0, 10, 0)
+}
+
+// The counter increment is applied but reported as ambiguous. A full pass runs
+// before the create clears its Redis state: the entry is recovered and
+// availability rebuilt, and the create must then clear only the buyer's count.
+func TestReserveQuota_ShouldNotCreditAvailabilityTwice_WhenIncrementIsAmbiguousAndPassRunsFirst(t *testing.T) {
+	e := newRecoveryEnv(t)
+	e.seed(t, "tk", 10, 5)
+	hit := make(chan struct{})
+	release := make(chan struct{})
+	var once sync.Once
+	e.quotaHook.set(func(op string) {
+		once.Do(func() { close(hit); <-release })
+	})
+	require.NoError(t, e.admin.RunCommand(context.Background(), bson.D{
+		{Key: "configureFailPoint", Value: "failCommand"},
+		{Key: "mode", Value: bson.M{"times": 1}},
+		{Key: "data", Value: bson.M{
+			"failCommands":      bson.A{"update"},
+			"writeConcernError": bson.M{"code": 64, "errmsg": "waiting for replication timed out"},
+		}},
+	}).Err())
+	t.Cleanup(func() {
+		_ = e.admin.RunCommand(context.Background(), bson.D{{Key: "configureFailPoint", Value: "failCommand"}, {Key: "mode", Value: "off"}}).Err()
+	})
+	srv := grpcserver.NewTicketGrpcServer(e.repo, zap.NewNop())
+	errCh := make(chan error, 1)
+	go func() {
+		_, err := srv.ReserveQuota(context.Background(), &v1.ReserveQuotaRequest{TicketId: "tk", ReservationId: "ai-1", UserId: "u", Quantity: 2})
+		errCh <- err
+	}()
+	<-hit
+	e.requireState(t, 2, 1, 8, 2)
+	e.ageHolds(t, "tk")
+	require.NoError(t, e.rec.Run(context.Background()))
+	e.requireState(t, 0, 0, 10, 2)
+	close(release)
+	require.Error(t, <-errCh)
+	e.requireState(t, 0, 0, 10, 0)
+	require.NoError(t, e.rec.Run(context.Background()))
+	e.requireState(t, 0, 0, 10, 0)
+}
+
+// An ambiguous increment that never landed leaves nothing in MongoDB; the
+// create clears the buyer's count and the next pass restores availability.
+func TestReserveQuota_ShouldRestoreAvailabilityByPass_WhenIncrementIsAmbiguousAndNeverLanded(t *testing.T) {
+	e := newRecoveryEnv(t)
+	e.seed(t, "tk", 10, 5)
+	require.NoError(t, e.admin.RunCommand(context.Background(), bson.D{
+		{Key: "configureFailPoint", Value: "failCommand"},
+		{Key: "mode", Value: bson.M{"times": 1}},
+		{Key: "data", Value: bson.M{"failCommands": bson.A{"update"}, "errorCode": 2}},
+	}).Err())
+	t.Cleanup(func() {
+		_ = e.admin.RunCommand(context.Background(), bson.D{{Key: "configureFailPoint", Value: "failCommand"}, {Key: "mode", Value: "off"}}).Err()
+	})
+	srv := grpcserver.NewTicketGrpcServer(e.repo, zap.NewNop())
+	_, err := srv.ReserveQuota(context.Background(), &v1.ReserveQuotaRequest{TicketId: "tk", ReservationId: "an-1", UserId: "u", Quantity: 2})
+	require.Error(t, err)
+	e.requireState(t, 0, 0, 8, 0)
+	require.NoError(t, e.rec.Run(context.Background()))
+	e.requireState(t, 0, 0, 10, 0)
+	require.NoError(t, e.rec.Run(context.Background()))
+	e.requireState(t, 0, 0, 10, 0)
+}
+
+// A rejected increment (the server says nothing was written) releases at once.
+func TestReserveQuota_ShouldReleaseAtOnce_WhenIncrementIsDefinitelyRejected(t *testing.T) {
+	e := newRecoveryEnv(t)
+	e.seed(t, "tk", 10, 5)
+	e.setReservedMinimum(t, 100) // the increment fails document validation
+	srv := grpcserver.NewTicketGrpcServer(e.repo, zap.NewNop())
+	_, err := srv.ReserveQuota(context.Background(), &v1.ReserveQuotaRequest{TicketId: "tk", ReservationId: "dr-1", UserId: "u", Quantity: 2})
+	e.setReservedMinimum(t, 0)
+	require.Error(t, err)
+	e.requireState(t, 0, 0, 10, 0)
+	require.NoError(t, e.rec.Run(context.Background()))
+	e.requireState(t, 0, 0, 10, 0)
+}
+
+// Replaying a live reservation answers with the remaining quota including it.
+func TestReserveQuota_ShouldReportRemainingWithReservation_WhenReplayed(t *testing.T) {
+	e := newRecoveryEnv(t)
+	e.seed(t, "tk", 10, 5)
+	srv := grpcserver.NewTicketGrpcServer(e.repo, zap.NewNop())
+	req := &v1.ReserveQuotaRequest{TicketId: "tk", ReservationId: "rp-1", UserId: "u", Quantity: 2}
+	first, err := srv.ReserveQuota(context.Background(), req)
+	require.NoError(t, err)
+	assert.EqualValues(t, 8, first.Remaining)
+	again, err := srv.ReserveQuota(context.Background(), req)
+	require.NoError(t, err)
+	assert.EqualValues(t, 8, again.Remaining)
+	e.requireState(t, 2, 0, 8, 2)
 }
