@@ -92,39 +92,63 @@ def named(docs, kind, name):
     return [d for d in docs if d["kind"] == kind and d["metadata"]["name"] == name]
 
 
-def has_port(ports, port):
-    return any(int(p.get("port", 0)) == port and p.get("protocol", "TCP") == "TCP" for p in ports or [])
+class Unevaluable(Exception):
+    """A rendered policy uses a form this checker cannot evaluate safely."""
+
+
+def has_port(ports, port, protocol="TCP"):
+    """Kubernetes port semantics: missing or empty `ports` admits every port; an
+    entry's protocol defaults to TCP; an entry without `port` admits every port of
+    its protocol; `endPort` makes an inclusive range. A named port cannot be
+    resolved from a rendered policy alone, so it is refused rather than guessed."""
+    if not ports:
+        return True
+    for p in ports:
+        if p.get("protocol", "TCP") != protocol:
+            continue
+        lo = p.get("port")
+        if lo is None:
+            return True
+        if isinstance(lo, str):
+            raise Unevaluable(f"named port {lo!r} cannot be evaluated from a rendered policy")
+        hi = p.get("endPort", lo)
+        if int(lo) <= port <= int(hi):
+            return True
+    return False
+
+
+def selector_matches(sel, labels):
+    if sel.get("matchExpressions"):
+        raise Unevaluable("selector matchExpressions cannot be evaluated by this checker")
+    return sel.get("matchLabels", {}).items() <= labels.items()
 
 
 def peer_matches(peer, labels):
+    """podSelector peers match by labels (an empty selector matches every pod). A
+    namespaceSelector-only peer matches every pod in the selected namespaces, which
+    may include the target, so it counts as matching. ipBlock cannot be judged."""
+    if "ipBlock" in peer:
+        raise Unevaluable("ipBlock peers cannot be evaluated against pod labels")
     sel = peer.get("podSelector")
     if sel is None:
-        return False  # only podSelector peers are used by these charts
-    return sel.get("matchLabels", {}).items() <= labels.items()
+        return "namespaceSelector" in peer
+    return selector_matches(sel, labels)
+
+
+def rule_admits(rule, peers_key, labels, port):
+    """One ingress/egress rule: missing or empty from/to admits every peer."""
+    peers = rule.get(peers_key)
+    return (not peers or any(peer_matches(p, labels) for p in peers)) and has_port(rule.get("ports"), port)
 
 
 def ingress_admits(policy_spec, src_labels, port):
     """Evaluate a rendered NetworkPolicy ingress as Kubernetes would: some rule
-    must list a matching peer AND the port. A rule with no `from` admits every
-    source; a rule with no `ports` admits every port."""
-    for rule in policy_spec.get("ingress", []):
-        peers = rule.get("from")
-        peer_ok = peers is None or any(peer_matches(p, src_labels) for p in peers)
-        ports = rule.get("ports")
-        port_ok = ports is None or has_port(ports, port)
-        if peer_ok and port_ok:
-            return True
-    return False
+    must admit the source AND the port."""
+    return any(rule_admits(r, "from", src_labels, port) for r in policy_spec.get("ingress", []))
 
 
 def egress_admits_to(policy_spec, dst_labels, port):
-    for rule in policy_spec.get("egress", []):
-        peers = rule.get("to")
-        if peers is None:
-            continue  # destination-less rules (DNS, datastores) are not a pod grant
-        if any(peer_matches(p, dst_labels) for p in peers) and has_port(rule.get("ports"), port):
-            return True
-    return False
+    return any(rule_admits(r, "to", dst_labels, port) for r in policy_spec.get("egress", []))
 
 
 def check_accounts(overlay, release, expect_no_policy, docs):
@@ -446,10 +470,12 @@ def _peer_hits(peer, policy_ns, target):
     """One NetworkPolicy peer against a pod: podSelector alone means the policy's
     own namespace; namespaceSelector alone any pod there; both together AND."""
     pod_sel, ns_sel = peer.get("podSelector"), peer.get("namespaceSelector")
+    if "ipBlock" in peer:
+        raise Unevaluable("ipBlock peers cannot be evaluated against pods")
     if pod_sel is None and ns_sel is None:
-        return False  # ipBlock peers never match a pod here
+        return False
     ns_ok = target["ns"] == policy_ns if ns_sel is None else ns_labels(target["ns"]).items() >= ns_sel.get("matchLabels", {}).items()
-    pod_ok = True if pod_sel is None else target["labels"].items() >= pod_sel.get("matchLabels", {}).items()
+    pod_ok = True if pod_sel is None else selector_matches(pod_sel, target["labels"])
     return ns_ok and pod_ok
 
 
@@ -468,9 +494,8 @@ def flow_allowed(policies, src, dst, port):
         for sp in selecting:
             for rule in sp.get(key, []):
                 peers = rule.get(peers_key)
-                peer_ok = peers is None or any(_peer_hits(p, who["ns"], other) for p in peers)
-                ports = rule.get("ports")
-                port_ok = ports is None or has_port(ports, port)
+                peer_ok = not peers or any(_peer_hits(p, who["ns"], other) for p in peers)
+                port_ok = has_port(rule.get("ports"), port)
                 ok = ok or (peer_ok and port_ok)
         if not ok:
             return False
@@ -542,9 +567,87 @@ def check_connectivity(overlay, mesh_on, docs_by_release):
             check(needle not in text, f"{tag}: no mesh grant ({needle}) in any rendered NetworkPolicy")
 
 
+def expect_unevaluable(fn):
+    try:
+        fn()
+    except Unevaluable:
+        return True
+    return False
+
+
+def self_test(release, docs):
+    """Regression cases for the matcher and for loosened policies. Pure data: no
+    cluster. `docs` is one rendered release (non-local overlay); each case loosens
+    a copy of it and the accounts check must report the loosening."""
+    import copy
+
+    u = {"app.kubernetes.io/name": "user-service", "app.kubernetes.io/instance": "x"}
+    other = {**u, "app.kubernetes.io/instance": "y"}
+    cases = [
+        ("no ports admits every port", has_port(None, 1) and has_port([], 1)),
+        ("port entry without port admits its protocol", has_port([{"protocol": "TCP"}], 50053) and not has_port([{"protocol": "UDP"}], 50053)),
+        ("protocol defaults to TCP", has_port([{"port": 50053}], 50053) and not has_port([{"port": 50053, "protocol": "UDP"}], 50053)),
+        ("endPort range is inclusive", has_port([{"port": 50000, "endPort": 50100}], 50053) and not has_port([{"port": 50000, "endPort": 50052}], 50053)
+         and has_port([{"port": 50053, "endPort": 50053}], 50053)),
+        ("named port is refused", expect_unevaluable(lambda: has_port([{"port": "grpc"}], 50053))),
+        ("matchExpressions is refused", expect_unevaluable(lambda: peer_matches({"podSelector": {"matchExpressions": [{}]}}, u))),
+        ("ipBlock is refused", expect_unevaluable(lambda: peer_matches({"ipBlock": {"cidr": "0.0.0.0/0"}}, u))),
+        ("empty podSelector matches every pod", peer_matches({"podSelector": {}}, u)),
+        ("namespaceSelector-only peer matches", peer_matches({"namespaceSelector": {}}, u)),
+        ("missing/empty to admits every destination", egress_admits_to({"egress": [{"ports": [{"port": 50053}]}]}, u, 50053)
+         and egress_admits_to({"egress": [{"to": [], "ports": [{"port": 50053}]}]}, u, 50053)
+         and not egress_admits_to({"egress": [{"ports": [{"port": 53}]}]}, u, 50053)),
+        ("missing/empty from admits every source", ingress_admits({"ingress": [{"from": []}]}, u, 1)),
+        ("peer match + no ports admits every port", egress_admits_to({"egress": [{"to": [{"podSelector": {"matchLabels": {"app.kubernetes.io/name": "user-service"}}}]}]}, other, 50053)),
+        ("same peer, only another release's labels, still not matched", not egress_admits_to(
+            {"egress": [{"to": [{"podSelector": {"matchLabels": u}}], "ports": [{"port": 50053}]}]}, other, 50053)),
+    ]
+    for name, ok in cases:
+        check(ok, f"self-test matcher: {name}")
+
+    name_only = {"podSelector": {"matchLabels": {"app.kubernetes.io/name": "user-service"}}}
+    ticket_only = {"podSelector": {"matchLabels": {"app.kubernetes.io/name": "ticket-service"}}}
+    port_forms = {
+        "no ports": {},
+        "empty ports": {"ports": []},
+        "port entry without port": {"ports": [{"protocol": "TCP"}]},
+        "endPort range": {"ports": [{"port": 50000, "endPort": 50100}]},
+    }
+    user, ticket = f"{release}-user-service", f"{release}-ticket-service"
+
+    def mutated(policy_name, direction, rule):
+        d = copy.deepcopy(docs)
+        spec = next(x for x in d if x["kind"] == "NetworkPolicy" and x["metadata"]["name"] == policy_name)["spec"]
+        spec[direction].append(rule)
+        return d
+
+    def reports(d, needle):
+        saved = list(failures)
+        del failures[:]
+        import io, contextlib
+        with contextlib.redirect_stdout(io.StringIO()):
+            check_accounts("self-test", release, False, d)
+        found = [f for f in failures if needle in f]
+        failures[:] = saved
+        return bool(found)
+
+    for label, ports in port_forms.items():
+        check(reports(mutated(ticket, "egress", {"to": [name_only], **ports}), "egress denies another release's user-service"),
+              f"self-test: ticket-service egress to name-only user-service ({label}) is reported")
+        check(reports(mutated(user, "ingress", {"from": [ticket_only], **ports}), "ingress denies another release's ticket-service"),
+              f"self-test: user-service ingress from name-only ticket-service ({label}) is reported")
+    check(reports(mutated(user, "ingress", {"ports": [{"port": GRPC_PORT}]}), "ingress denies another release's ticket-service"),
+          "self-test: user-service ingress rule without from is reported")
+    check(reports(mutated(ticket, "egress", {"ports": [{"port": GRPC_PORT}]}), "egress denies another release's user-service"),
+          "self-test: ticket-service egress rule without to is reported")
+    check(expect_unevaluable(lambda: egress_admits_to({"egress": [{"to": [name_only], "ports": [{"port": "grpc"}]}]}, u, GRPC_PORT)),
+          "self-test: named port in a policy is refused, not passed")
+
+
 def main():
     work = prepare()
     try:
+        self_test("selftest", render("prod", "selftest", work))
         for overlay, expect_none in OVERLAYS.items():
             for release in RELEASES:
                 print(f"[{overlay} / release {release}]")
