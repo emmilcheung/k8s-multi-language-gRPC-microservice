@@ -199,48 +199,90 @@ Both operations are idempotent:
 
 ### 5.1 Key Structure
 
-Use Redis hash tags so the design remains compatible with Redis Cluster.
+Use Redis hash tags so the design remains compatible with Redis Cluster. IDs are
+URL-escaped inside the keys, so an ID containing `:`, `{` or `}` cannot collide
+with another key, and IDs are never parsed back out of a key.
 
 ```text
-ticket-service:{ticketId}:available                  -> STRING int
-ticket-service:{ticketId}:user-reserved:{userId}    -> STRING int
+ticket-service:{ticketId}:available             -> STRING int   quota - reserved - sold
+ticket-service:{ticketId}:holds                 -> HASH         holdToken -> "<qty>:<len(user)>:<user><reservationId>"
+ticket-service:{ticketId}:hold-index            -> ZSET         holdToken scored by the time it is next due for a check (ms)
+ticket-service:{ticketId}:buyer-held:{userId}   -> STRING int   sum of that buyer's entries in `holds`
 ```
 
 Notes:
 
-- Both keys share the `{ticketId}` hash tag and can participate in one Lua script.
+- All keys share the `{ticketId}` hash tag and can participate in one Lua script.
 - Keys are persistent inventory keys by design. This is one of the rare intentional exceptions to the default TTL guideline.
+- There is one `holds` entry per create attempt, keyed by the attempt's `holdToken`
+  (generated before the Redis step and also stored on the ledger row).
+  `buyer-held` is changed only by the scripts that add or remove an entry, in the
+  same script, so it always equals the sum of that buyer's entries.
+- The earlier per-buyer integer `ticket-service:{ticketId}:user-reserved:{userId}`
+  is no longer read or written. Leftover keys are inert and may be deleted with
+  `SCAN MATCH 'ticket-service:*:user-reserved:*'` + `DEL`.
 
 ### 5.2 Reserve Lua Script
 
 Inputs:
 
-- availability key
-- per-user reserved key
-- requested quantity
-- maxPerUser
+- availability, `holds`, `hold-index` and `buyer-held` keys
+- holdToken, requested quantity, maxPerUser, first check time, encoded entry
 
 Behavior:
 
-1. fail if `available < quantity`
-2. fail if `userReserved + quantity > maxPerUser`
-3. decrement availability
-4. increment user reserved count
-5. return remaining inventory
+1. if the token is already in `holds`, succeed without debiting again (a retry of the same attempt)
+2. fail if the availability key is absent (the caller reseeds from MongoDB and retries)
+3. fail if `available < quantity`
+4. fail if `buyer-held + quantity > maxPerUser`
+5. decrement availability, increment `buyer-held`, add the entry to `holds` and `hold-index`
+6. return remaining inventory
 
 ### 5.3 Release / Finalize Lua Scripts
 
+Both take the token from the ledger row and act on that one entry:
+
 `ReleaseReservation`:
 
-- increments availability
-- decrements per-user reserved count
+- if the entry exists (and belongs to that buyer): removes it, decrements `buyer-held`
+  and returns its units to availability, all in the one script
+- if the entry is gone (already released, recovered, or never recorded): does nothing
 
 `FinalizeReservation`:
 
-- decrements per-user reserved count only
+- removes the entry and decrements `buyer-held` only
 - does not change availability because the quantity was already removed at reserve time
 
-These scripts are only executed after the reservation ledger state transition is validated.
+Because removal is by token and happens at most once, a release or finalize that
+is repeated, delayed, or arrives after recovery cannot lower another hold's
+units. These scripts are only executed after the reservation ledger state
+transition is validated.
+
+### 5.4 Recovery of stranded entries
+
+If a release, finalize or sweep loses its Redis step, the entry stays and the
+buyer's count is too high. The reconciler checks due entries (via `hold-index`)
+against the reservation ledger, one entry at a time:
+
+| Ledger | Action |
+|---|---|
+| row carries this token and is `RESERVED` | keep (live) |
+| row carries this token and has ended | remove |
+| row carries another token (or none) | remove (this attempt can never commit) |
+| no row | write the abort marker under the reservation ID (the fence a pending-hold recovery uses), then remove |
+| ledger unreadable or unfenceable | keep |
+
+Removal is by token and never credits availability: the reconciler recomputes
+availability from MongoDB in the same pass. Time only decides **when** an entry
+is checked (kept entries are re-checked after 30 minutes), never whether removing
+it is safe. Work is bounded per ticket (500) and per pass (5,000), and a pass that
+runs out of budget resumes at the next ticket on the following pass.
+
+Known limits: after total Redis loss buyer counts restart at zero (MongoDB's
+quota guard still bounds inventory); an entry whose index member was lost is not
+found; during a rolling upgrade, old replicas keep using the old key family, so a
+buyer's count can be briefly under- or over-stated until they are replaced; MongoDB's
+conditional update remains the authority against overselling.
 
 ---
 
@@ -449,7 +491,7 @@ Run a periodic job in `ticket-service`:
 1. scan all active reservations
 2. recompute per-ticket `reserved`
 3. compare with ticket document counters
-4. compare with Redis availability and per-user reserved counts
+4. compare with Redis availability, and check the per-buyer `holds` entries against the ledger (section 5.4)
 5. correct Redis drift to match Mongo
 6. alert on durable drift rather than silently rewriting Mongo
 
