@@ -387,7 +387,7 @@ Agent(...WS8...)  # Independent; can run while WS3/4 finishing
 - **WS9A-9G:** Completed; all tests passing
 - **WS9C, 9H:** Final workstreams; in progress
 
-See `TICKETING_STATUS.md` for session-by-session progress.
+See [`status.md`](status.md) for session-by-session progress.
 
 ---
 

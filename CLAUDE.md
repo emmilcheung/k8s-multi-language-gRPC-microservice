@@ -13,14 +13,21 @@ Production-style e-commerce ticketing platform: polyglot microservices (Go, Java
 
 ## Checks before declaring done
 
-[`.github/workflows/ci.yml`](.github/workflows/ci.yml) is the source of truth; run what it runs for each service you touched. Commands that are easy to miss:
+[`.github/workflows/ci.yml`](.github/workflows/ci.yml) is the source of truth; run what it runs for each service you touched. Static checks it gates on:
 
-| Service | Command |
+| Area | Command |
 |---|---|
-| auth, payment, user, client | `pnpm lint` and `pnpm exec tsc --noEmit` |
+| auth, payment, user | `pnpm lint` |
+| client | `pnpm codegen`, then `pnpm lint` |
+| mcp-service | `pnpm lint` and `pnpm typecheck` |
 | ticket, expiration, venue, attendance | `go vet ./...` and `golangci-lint run` (may not be installed locally; say so if skipped) |
-| order | `mvn -q checkstyle:check` |
 | queue | `dotnet build -c Release` |
-| `proto/` | `buf lint` from the repo root |
+| `proto/` | `buf lint`; on PRs also `buf breaking` against main |
+| kong-gateway | in `services/kong-gateway`: `scripts/build.sh` + `scripts/validate.sh` per env, plus the `scripts/test-*.sh` suites |
+| supergraph | `rover supergraph compose --config services/apollo-router/supergraph-config.yaml` |
+| `infra/helm` | `helm template` piped to `kubeconform`; `tag: latest` is rejected |
+| `infra/terraform` | `terraform fmt -check -recursive`, `init -backend=false` + `validate` per environment |
+
+Not gated by CI: order-service `mvn -q checkstyle:check` (configured in its `pom.xml`; CI runs compile and tests only), `tsc --noEmit` on the NestJS services, and `packages/ticketing-mcp-server` and `libs/grpc-stubs` (no CI job).
 
 Client E2E (`cd services/client && pnpm test:e2e`) needs the root `docker-compose.yml` stack up. On macOS the Docker daemon is often stopped: `open -a Docker`, then `docker compose up -d`.

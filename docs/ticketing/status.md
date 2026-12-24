@@ -84,8 +84,8 @@
 ### Documentation (microservices/)
 - `CLAUDE.md` — Updated with orchestration references
 - `docs/README.md` [NEW] — Navigation guide
-- `docs/TICKETING_WORKSTREAMS.md` [NEW] — Complete feature specifications
-- `docs/TICKETING_STATUS.md` [NEW] — This file
+- `docs/ticketing/workstreams.md` [NEW] — Complete feature specifications
+- `docs/ticketing/status.md` [NEW] — This file
 
 ---
 
@@ -149,7 +149,7 @@ gh pr create \
   --base main \
   --head feat/seats-purchasement \
   --title "feat: complete ticketing revamp with world-standard features" \
-  --body "See docs/TICKETING_STATUS.md for full implementation details."
+  --body "See docs/ticketing/status.md for full implementation details."
 ```
 
 ### Integration Testing Checklist
