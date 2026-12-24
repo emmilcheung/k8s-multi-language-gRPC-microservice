@@ -4,6 +4,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strconv"
+	"strings"
+	"time"
 
 	"github.com/redis/go-redis/v9"
 )
@@ -12,6 +15,7 @@ import (
 //
 //	ticket-service:{ticketId}:available             -> STRING int (quota - reserved - sold)
 //	ticket-service:{ticketId}:user-reserved:{userId} -> STRING int (sum of active reservation quantities)
+//	ticket-service:{ticketId}:user-touch:{userId}    -> STRING marker, expires after BuyerSettleWindow
 //
 // Keys are persistent inventory keys by design — they are not given a TTL because
 // they track live inventory state. Reconciliation workers correct drift on restart.
@@ -23,6 +27,23 @@ func availableKey(ticketID string) string {
 func userReservedKey(ticketID, userID string) string {
 	return fmt.Sprintf("ticket-service:{%s}:user-reserved:%s", ticketID, userID)
 }
+
+// userTouchKey is a short-lived marker written by every script that changes a
+// buyer's counter. While it exists the counter may belong to a hold whose
+// MongoDB ledger row is not written yet, so the repair script leaves it alone.
+func userTouchKey(ticketID, userID string) string {
+	return fmt.Sprintf("ticket-service:{%s}:user-touch:%s", ticketID, userID)
+}
+
+// BuyerSettleWindow is how long a buyer's counter must be untouched in Redis
+// (and their ledger rows unchanged in MongoDB) before it may be repaired. It
+// has to be longer than the slowest CreateReservation / Release / Finalize call.
+const BuyerSettleWindow = 2 * time.Minute
+
+const (
+	userReservedKeyPrefix = "ticket-service:{"
+	userReservedKeyInfix  = "}:user-reserved:"
+)
 
 // Sentinel errors returned by the Lua scripts.
 var (
@@ -90,6 +111,7 @@ if userRes + qty > maxPer then
 end
 redis.call('DECRBY', KEYS[1], qty)
 redis.call('INCRBY', KEYS[2], qty)
+redis.call('SET', KEYS[3], '1', 'PX', ARGV[3])
 return avail - qty
 `)
 
@@ -105,6 +127,7 @@ if userRes == false then userRes = 0 end
 local newUser = userRes - qty
 if newUser < 0 then newUser = 0 end
 redis.call('SET', KEYS[2], newUser)
+redis.call('SET', KEYS[3], '1', 'PX', ARGV[2])
 return redis.call('GET', KEYS[1])
 `)
 
@@ -116,7 +139,30 @@ if userRes == false then userRes = 0 end
 local newUser = userRes - qty
 if newUser < 0 then newUser = 0 end
 redis.call('SET', KEYS[1], newUser)
+redis.call('SET', KEYS[2], '1', 'PX', ARGV[2])
 return newUser
+`)
+
+// repairBuyerScript lowers a buyer's counter to the value the MongoDB ledger
+// supports. It is a compare-and-set: it acts only when the counter still holds
+// the value the caller observed AND no reserve/release/finalize touched it
+// within the settle window (the touch marker has expired). Any concurrent
+// change makes it a no-op, so it can be repeated or raced safely and it never
+// raises a counter.
+var repairBuyerScript = redis.NewScript(`
+if redis.call('EXISTS', KEYS[2]) == 1 then return 0 end
+local cur = redis.call('GET', KEYS[1])
+if cur == false then return 0 end
+local observed = tonumber(ARGV[1])
+local target = tonumber(ARGV[2])
+if tonumber(cur) ~= observed then return 0 end
+if target >= observed then return 0 end
+if target <= 0 then
+  redis.call('DEL', KEYS[1])
+else
+  redis.call('SET', KEYS[1], target)
+end
+return 1
 `)
 
 // RedisQuotaManager is the production Redis implementation of QuotaManager.
@@ -142,8 +188,8 @@ func (m *RedisQuotaManager) Seed(ctx context.Context, ticketID string, available
 
 // Reserve runs the atomic reserve Lua script.
 func (m *RedisQuotaManager) Reserve(ctx context.Context, ticketID, userID string, quantity, maxPerUser int) error {
-	keys := []string{availableKey(ticketID), userReservedKey(ticketID, userID)}
-	result, err := reserveScript.Run(ctx, m.client, keys, quantity, maxPerUser).Int()
+	keys := []string{availableKey(ticketID), userReservedKey(ticketID, userID), userTouchKey(ticketID, userID)}
+	result, err := reserveScript.Run(ctx, m.client, keys, quantity, maxPerUser, BuyerSettleWindow.Milliseconds()).Int()
 	if err != nil && !errors.Is(err, redis.Nil) {
 		return fmt.Errorf("redis reserve script: %w", err)
 	}
@@ -160,8 +206,8 @@ func (m *RedisQuotaManager) Reserve(ctx context.Context, ticketID, userID string
 
 // Release runs the atomic release Lua script.
 func (m *RedisQuotaManager) Release(ctx context.Context, ticketID, userID string, quantity int) error {
-	keys := []string{availableKey(ticketID), userReservedKey(ticketID, userID)}
-	if err := releaseScript.Run(ctx, m.client, keys, quantity).Err(); err != nil && !errors.Is(err, redis.Nil) {
+	keys := []string{availableKey(ticketID), userReservedKey(ticketID, userID), userTouchKey(ticketID, userID)}
+	if err := releaseScript.Run(ctx, m.client, keys, quantity, BuyerSettleWindow.Milliseconds()).Err(); err != nil && !errors.Is(err, redis.Nil) {
 		return fmt.Errorf("redis release script: %w", err)
 	}
 	return nil
@@ -169,8 +215,8 @@ func (m *RedisQuotaManager) Release(ctx context.Context, ticketID, userID string
 
 // Finalize runs the atomic finalize Lua script (user-reserved counter only).
 func (m *RedisQuotaManager) Finalize(ctx context.Context, ticketID, userID string, quantity int) error {
-	keys := []string{userReservedKey(ticketID, userID)}
-	if err := finalizeScript.Run(ctx, m.client, keys, quantity).Err(); err != nil && !errors.Is(err, redis.Nil) {
+	keys := []string{userReservedKey(ticketID, userID), userTouchKey(ticketID, userID)}
+	if err := finalizeScript.Run(ctx, m.client, keys, quantity, BuyerSettleWindow.Milliseconds()).Err(); err != nil && !errors.Is(err, redis.Nil) {
 		return fmt.Errorf("redis finalize script: %w", err)
 	}
 	return nil
@@ -187,3 +233,67 @@ func (m *RedisQuotaManager) Available(ctx context.Context, ticketID string) (int
 	}
 	return val, nil
 }
+
+// BuyerCount is one per-buyer reserved counter found in Redis.
+type BuyerCount struct {
+	TicketID string
+	UserID   string
+	Reserved int
+}
+
+// BuyerCountRepairer is implemented by quota managers whose per-buyer counters
+// can be audited and lowered. The no-Redis manager does not implement it.
+type BuyerCountRepairer interface {
+	// ForEachBuyerCount calls fn for every per-buyer counter with a positive value.
+	ForEachBuyerCount(ctx context.Context, fn func(BuyerCount) error) error
+	// RepairBuyerCount lowers the counter from observed to target when, and only
+	// when, it still equals observed and has been untouched for BuyerSettleWindow.
+	// It reports whether the counter was changed.
+	RepairBuyerCount(ctx context.Context, ticketID, userID string, observed, target int) (bool, error)
+}
+
+// ForEachBuyerCount scans the keyspace for per-buyer counters.
+func (m *RedisQuotaManager) ForEachBuyerCount(ctx context.Context, fn func(BuyerCount) error) error {
+	iter := m.client.Scan(ctx, 0, userReservedKeyPrefix+"*"+userReservedKeyInfix+"*", 200).Iterator()
+	for iter.Next(ctx) {
+		key := iter.Val()
+		rest, ok := strings.CutPrefix(key, userReservedKeyPrefix)
+		if !ok {
+			continue
+		}
+		ticketID, userID, ok := strings.Cut(rest, userReservedKeyInfix)
+		if !ok || ticketID == "" || userID == "" {
+			continue
+		}
+		val, err := m.client.Get(ctx, key).Result()
+		if errors.Is(err, redis.Nil) {
+			continue
+		}
+		if err != nil {
+			return fmt.Errorf("redis get buyer count: %w", err)
+		}
+		n, convErr := strconv.Atoi(val)
+		if convErr != nil || n <= 0 {
+			continue
+		}
+		if err := fn(BuyerCount{TicketID: ticketID, UserID: userID, Reserved: n}); err != nil {
+			return err
+		}
+	}
+	if err := iter.Err(); err != nil {
+		return fmt.Errorf("redis scan buyer counts: %w", err)
+	}
+	return nil
+}
+
+// RepairBuyerCount runs the compare-and-set repair script.
+func (m *RedisQuotaManager) RepairBuyerCount(ctx context.Context, ticketID, userID string, observed, target int) (bool, error) {
+	keys := []string{userReservedKey(ticketID, userID), userTouchKey(ticketID, userID)}
+	n, err := repairBuyerScript.Run(ctx, m.client, keys, observed, target).Int()
+	if err != nil && !errors.Is(err, redis.Nil) {
+		return false, fmt.Errorf("redis repair buyer script: %w", err)
+	}
+	return n == 1, nil
+}
+
+var _ BuyerCountRepairer = (*RedisQuotaManager)(nil)

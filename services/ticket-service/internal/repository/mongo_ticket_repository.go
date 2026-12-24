@@ -1181,6 +1181,31 @@ func (r *MongoTicketRepository) sumUserActiveReservations(ctx context.Context, t
 	return total, cursor.Err()
 }
 
+// BuyerLedgerState reports what the reservation ledger supports for one buyer's
+// per-buyer Redis counter: the quantity held in RESERVED rows, and whether any
+// of the buyer's rows for the ticket changed at or after settledBefore (such a
+// change may still have its Redis release/finalize in flight).
+//
+// The sum is read BEFORE the recency check on purpose: a row that moves out of
+// RESERVED between the two reads is reported as recent, so the caller skips it
+// rather than repairing from a sum that already excludes a unit whose Redis
+// counterpart has not been applied yet.
+func (r *MongoTicketRepository) BuyerLedgerState(ctx context.Context, ticketID, userID string, settledBefore time.Time) (active int, recentChange bool, err error) {
+	active, err = r.sumUserActiveReservations(ctx, ticketID, userID)
+	if err != nil {
+		return 0, false, err
+	}
+	n, err := r.reservations.CountDocuments(ctx, bson.M{
+		"ticketId":  ticketID,
+		"userId":    userID,
+		"updatedAt": bson.M{"$gte": settledBefore},
+	})
+	if err != nil {
+		return 0, false, fmt.Errorf("count recent buyer reservations: %w", err)
+	}
+	return active, n > 0, nil
+}
+
 // FindReservationByID returns the reservation for the given reservationId.
 func (r *MongoTicketRepository) FindReservationByID(ctx context.Context, reservationID string) (*TicketReservation, error) {
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
