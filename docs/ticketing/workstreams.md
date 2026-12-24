@@ -387,4 +387,17 @@ Agent(...WS8...)  # Independent; can run while WS3/4 finishing
 - **WS9A-9G:** Completed; all tests passing
 - **WS9C, 9H:** Final workstreams; in progress
 
-See `TICKETING_STATUS.md` for session-by-session progress.
+See [`status.md`](status.md) for session-by-session progress.
+
+---
+
+## Architectural Decisions
+
+| Decision | Why |
+| -------- | --- |
+| Event metadata denormalized on Ticket | Avoid cross-service joins on every list read; eventual consistency acceptable |
+| TicketType set on plan attach, not on create | Type cannot be known without a plan; lazy is correct |
+| Assignment mode enforced in both UI and backend | Defense-in-depth; UI is not trusted alone |
+| Stripe.js tokenization client-side | Card details never reach our backend; PCI handled by Stripe |
+| AWAITING_PAYMENT via Kafka event, not direct call | Decoupled; payment-service doesn't need order-service dependency |
+| Layout JSON capped at 1 MB | Prevent organizer-side storage exhaustion via plan editor |
