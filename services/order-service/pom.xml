@@ -28,8 +28,9 @@
     <!-- CVE-2026-54291: postgresql JDBC driver -->
     <postgresql.version>42.7.13</postgresql.version>
     <!-- Security patches -->
-    <!-- CVE-2026-29145/34500/34487/34483/29146/24880/24734/32990/25854: Tomcat multiple CVEs -->
-    <tomcat.version>11.0.25</tomcat.version>
+    <!-- CVE-2026-29145/34500/34487/34483/29146/24880/24734/32990/25854, CVE-2026-118028: Tomcat multiple CVEs.
+         The Spring Boot 4.0.8 BOM manages 11.0.24, which is older than the fix, so the override stays. -->
+    <tomcat.version>11.0.29</tomcat.version>
     <!-- CVE-2026-45292: OpenTelemetry baggage propagators unbounded memory allocation -->
     <opentelemetry.version>1.62.0</opentelemetry.version>
     <!-- CVE-2026-22737/22735/22745/22741, CVE-2026-41853/41846/41844/41843/41841/41845/41842/41852/41851/41850/41848: spring-framework multiple CVEs -->
@@ -95,11 +96,12 @@
         <artifactId>lz4-java</artifactId>
         <version>1.11.4</version>
       </dependency>
-      <!-- CVE-2026-35554: kafka-clients DoS vulnerability -->
+      <!-- CVE-2026-35554, CVE-2026-110985, CVE-2026-111108, CVE-2026-111115: kafka-clients.
+           4.2.2 is the smallest release that fixes all of them (4.1.x has no fix). -->
       <dependency>
         <groupId>org.apache.kafka</groupId>
         <artifactId>kafka-clients</artifactId>
-        <version>4.1.2</version>
+        <version>4.2.2</version>
       </dependency>
       <!-- Pin graphql-java so federation-jvm does not downgrade it.
            CVE-2026-102554: 25.0/25.1 shade guava 32.1.2-jre; 25.2 shades guava 33.8.0 -->
@@ -261,11 +263,11 @@
       <artifactId>spring-boot-starter-kafka-test</artifactId>
       <scope>test</scope>
     </dependency>
-    <!-- CVE-2026-35554: kafka-clients test artifact override for fixed version -->
+    <!-- kafka-clients test artifact; keep in step with the kafka-clients pin above -->
     <dependency>
       <groupId>org.apache.kafka</groupId>
       <artifactId>kafka-clients</artifactId>
-      <version>4.1.2</version>
+      <version>4.2.2</version>
       <scope>test</scope>
       <classifier>test</classifier>
     </dependency>
