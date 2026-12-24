@@ -30,6 +30,9 @@ func (s *stubTicketRepo) Create(_ context.Context, _ *repository.Ticket) error {
 func (s *stubTicketRepo) FindByID(_ context.Context, _ string) (*repository.Ticket, error) {
 	panic("stubTicketRepo.FindByID not implemented")
 }
+func (s *stubTicketRepo) FindByIDUncached(_ context.Context, _ string) (*repository.Ticket, error) {
+	panic("stubTicketRepo.FindByIDUncached not implemented")
+}
 func (s *stubTicketRepo) FindByIDs(_ context.Context, _ []string) ([]*repository.Ticket, error) {
 	panic("stubTicketRepo.FindByIDs not implemented")
 }

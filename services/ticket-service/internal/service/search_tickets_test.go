@@ -43,6 +43,9 @@ func (s *stubSearchRepo) Create(_ context.Context, _ *repository.Ticket) error {
 func (s *stubSearchRepo) FindByID(_ context.Context, _ string) (*repository.Ticket, error) {
 	panic("stubSearchRepo: FindByID not implemented")
 }
+func (s *stubSearchRepo) FindByIDUncached(_ context.Context, _ string) (*repository.Ticket, error) {
+	panic("stubSearchRepo: FindByIDUncached not implemented")
+}
 func (s *stubSearchRepo) FindAll(_ context.Context, _ repository.PaginationParams) ([]*repository.Ticket, error) {
 	panic("stubSearchRepo: FindAll not implemented")
 }

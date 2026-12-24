@@ -24,6 +24,12 @@ func (r *dupRepo) FindByID(context.Context, string) (*repository.Ticket, error) 
 	return &repository.Ticket{ID: "t1", Quota: 10, MaxPerUser: 4}, nil
 }
 
+// FindByID stands for a stale cached read (nothing reserved yet); the uncached
+// read sees the reservation.
+func (r *dupRepo) FindByIDUncached(context.Context, string) (*repository.Ticket, error) {
+	return &repository.Ticket{ID: "t1", Quota: 10, Reserved: 2, MaxPerUser: 4}, nil
+}
+
 func (r *dupRepo) CreateReservation(context.Context, *repository.TicketReservation) error {
 	return r.createErr
 }
@@ -50,6 +56,22 @@ func TestReserveQuota_DuplicateReserved_IsIdempotentSuccess(t *testing.T) {
 	resp, err := reserve(t, &dupRepo{createErr: errors.New("E11000 duplicate key"), existing: existing(repository.ReservationStatusReserved)})
 	if err != nil || !resp.Success {
 		t.Fatalf("want idempotent success, got resp=%v err=%v", resp, err)
+	}
+}
+
+// Remaining must come from a read that bypasses the ticket cache, on a plain
+// create and on a replay of a live reservation alike.
+func TestReserveQuota_SuccessAndReplay_ReportRemainingFromUncachedRead(t *testing.T) {
+	for name, repo := range map[string]*dupRepo{
+		"create": {},
+		"replay": {createErr: errors.New("E11000 duplicate key"), existing: existing(repository.ReservationStatusReserved)},
+	} {
+		t.Run(name, func(t *testing.T) {
+			resp, err := reserve(t, repo)
+			if err != nil || resp.Remaining != 8 {
+				t.Fatalf("want remaining 8, got resp=%v err=%v", resp, err)
+			}
+		})
 	}
 }
 

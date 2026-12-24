@@ -5,6 +5,7 @@ import (
 	"context"
 	"fmt"
 	"net/url"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -93,6 +94,14 @@ type recoveryEnv struct {
 	admin   *mongo.Database
 	// quotaHook can pause the repository's Redis release calls.
 	quotaHook *quotaHook
+	// cached is the repository wrapped as cmd/server/main.go wraps it; the
+	// ReserveQuota tests go through it so a stale cached ticket cannot hide.
+	cached *repository.CachingTicketRepository
+}
+
+// server returns the gRPC server over the caching repository, as in production.
+func (e *recoveryEnv) server() *grpcserver.TicketGrpcServer {
+	return grpcserver.NewTicketGrpcServer(e.cached, zap.NewNop())
 }
 
 // quotaHook wraps the Redis quota manager so a test can hold the create's
@@ -172,6 +181,7 @@ func newRecoveryEnv(t *testing.T) *recoveryEnv {
 
 	return &recoveryEnv{
 		repo: repo, quota: qm, gate: g, rc: rc, admin: raw.Database("admin"), quotaHook: hook,
+		cached:  repository.NewCachingTicketRepository(repo, cache.NewRedisSWRCache(rc), zap.NewNop()),
 		tickets: raw.Database(db).Collection("tickets"),
 		resv:    raw.Database(db).Collection("ticket_reservations"),
 		rec:     reconciler.New(repo, repo, qm, rc, time.Minute, zap.NewNop()),
@@ -683,7 +693,7 @@ func (e *recoveryEnv) failNextInsertWithWriteConcernError(t *testing.T) {
 // it just before the abort marker is written, runs `during`, then lets it finish.
 func (e *recoveryEnv) reserveWithLandedInsertThen(t *testing.T, id string, expiresAt time.Time, during func()) (*v1.ReserveQuotaResponse, error) {
 	t.Helper()
-	srv := grpcserver.NewTicketGrpcServer(e.repo, zap.NewNop())
+	srv := e.server()
 	e.failNextInsertWithWriteConcernError(t)
 	g := e.gate.arm(cmdHas("insert", "ticket_reservations", "abortToken"))
 	req := &v1.ReserveQuotaRequest{TicketId: "tk", ReservationId: id, UserId: "u", Quantity: 2}
@@ -802,12 +812,13 @@ func TestReserveQuota_ShouldKeepRedisDebit_WhenOwnershipReadFails(t *testing.T) 
 	assert.Equal(t, 1, e.pending(t, "tk"), "the entry stays until recovery resolves it")
 	assert.Equal(t, 8, e.avail(t, "tk"), "Redis stays debited while ownership is unknown")
 	assert.Equal(t, 2, e.buyerCount(t, "tk", "u"))
+	assert.EqualValues(t, 8, e.replayRemaining(t, "amb-unk"), "replay before the pass")
 
 	e.ageHolds(t, "tk")
-	_, recErr := e.repo.RecoverPendingHolds(context.Background(), time.Nanosecond)
-	require.NoError(t, recErr)
+	require.NoError(t, e.rec.Run(context.Background()))
 	assert.Equal(t, 2, e.reserved(t, "tk"))
 	assert.Equal(t, 0, e.pending(t, "tk"))
+	assert.EqualValues(t, 8, e.replayRemaining(t, "amb-unk"), "replay after the pass")
 }
 
 // The insert landed but the abort marker cannot be written, so this create does
@@ -830,12 +841,13 @@ func TestReserveQuota_ShouldKeepRedisDebit_WhenAbortMarkerCannotBeWrittenAndRowL
 	assert.Equal(t, 1, e.pending(t, "tk"))
 	assert.Equal(t, 8, e.avail(t, "tk"))
 	assert.Equal(t, 2, e.buyerCount(t, "tk", "u"))
+	assert.EqualValues(t, 8, e.replayRemaining(t, "amb-mk"), "replay before the pass")
 
 	e.ageHolds(t, "tk")
-	_, recErr := e.repo.RecoverPendingHolds(context.Background(), time.Nanosecond)
-	require.NoError(t, recErr)
+	require.NoError(t, e.rec.Run(context.Background()))
 	assert.Equal(t, 2, e.reserved(t, "tk"))
 	assert.Equal(t, 0, e.pending(t, "tk"))
+	assert.EqualValues(t, 8, e.replayRemaining(t, "amb-mk"), "replay after the pass")
 }
 
 // The insert never landed (the create gave up) and the abort marker cannot be written either, so the
@@ -883,7 +895,7 @@ func TestReserveQuota_ShouldLeaveAvailabilityToReconciler_WhenAbortKnownButSettl
 	e.seed(t, "tk", 10, 5)
 	e.plantRow(t, "set-fail", "tk")
 	e.setReservedMinimum(t, 2)
-	srv := grpcserver.NewTicketGrpcServer(e.repo, zap.NewNop())
+	srv := e.server()
 	_, err := srv.ReserveQuota(context.Background(), &v1.ReserveQuotaRequest{TicketId: "tk", ReservationId: "set-fail", UserId: "u", Quantity: 2})
 	e.setReservedMinimum(t, 0)
 	require.Error(t, err)
@@ -912,7 +924,7 @@ func (e *recoveryEnv) requireState(t *testing.T, reserved, pending, avail, buyer
 func TestReserveQuota_ShouldNotCreditAvailabilityTwice_WhenPassRunsBeforeCreateFails(t *testing.T) {
 	e := newRecoveryEnv(t)
 	e.seed(t, "tk", 10, 5)
-	srv := grpcserver.NewTicketGrpcServer(e.repo, zap.NewNop())
+	srv := e.server()
 	g := e.gate.arm(cmdHas("insert", "ticket_reservations", "pa-1"))
 	errCh := make(chan error, 1)
 	go func() {
@@ -945,7 +957,7 @@ func TestReserveQuota_ShouldReleaseOnce_WhenCreateFailsBeforePass(t *testing.T) 
 	t.Cleanup(func() {
 		_ = e.admin.RunCommand(context.Background(), bson.D{{Key: "configureFailPoint", Value: "failCommand"}, {Key: "mode", Value: "off"}}).Err()
 	})
-	srv := grpcserver.NewTicketGrpcServer(e.repo, zap.NewNop())
+	srv := e.server()
 	_, err := srv.ReserveQuota(context.Background(), &v1.ReserveQuotaRequest{TicketId: "tk", ReservationId: "bp-1", UserId: "u", Quantity: 2})
 	require.Error(t, err)
 	e.requireState(t, 0, 0, 10, 0)
@@ -979,7 +991,7 @@ func TestReserveQuota_ShouldNotCreditAvailabilityTwice_WhenIncrementIsAmbiguousA
 	t.Cleanup(func() {
 		_ = e.admin.RunCommand(context.Background(), bson.D{{Key: "configureFailPoint", Value: "failCommand"}, {Key: "mode", Value: "off"}}).Err()
 	})
-	srv := grpcserver.NewTicketGrpcServer(e.repo, zap.NewNop())
+	srv := e.server()
 	errCh := make(chan error, 1)
 	go func() {
 		_, err := srv.ReserveQuota(context.Background(), &v1.ReserveQuotaRequest{TicketId: "tk", ReservationId: "ai-1", UserId: "u", Quantity: 2})
@@ -1010,7 +1022,7 @@ func TestReserveQuota_ShouldRestoreAvailabilityByPass_WhenIncrementIsAmbiguousAn
 	t.Cleanup(func() {
 		_ = e.admin.RunCommand(context.Background(), bson.D{{Key: "configureFailPoint", Value: "failCommand"}, {Key: "mode", Value: "off"}}).Err()
 	})
-	srv := grpcserver.NewTicketGrpcServer(e.repo, zap.NewNop())
+	srv := e.server()
 	_, err := srv.ReserveQuota(context.Background(), &v1.ReserveQuotaRequest{TicketId: "tk", ReservationId: "an-1", UserId: "u", Quantity: 2})
 	require.Error(t, err)
 	e.requireState(t, 0, 0, 8, 0)
@@ -1025,7 +1037,7 @@ func TestReserveQuota_ShouldReleaseAtOnce_WhenIncrementIsDefinitelyRejected(t *t
 	e := newRecoveryEnv(t)
 	e.seed(t, "tk", 10, 5)
 	e.setReservedMinimum(t, 100) // the increment fails document validation
-	srv := grpcserver.NewTicketGrpcServer(e.repo, zap.NewNop())
+	srv := e.server()
 	_, err := srv.ReserveQuota(context.Background(), &v1.ReserveQuotaRequest{TicketId: "tk", ReservationId: "dr-1", UserId: "u", Quantity: 2})
 	e.setReservedMinimum(t, 0)
 	require.Error(t, err)
@@ -1038,7 +1050,7 @@ func TestReserveQuota_ShouldReleaseAtOnce_WhenIncrementIsDefinitelyRejected(t *t
 func TestReserveQuota_ShouldReportRemainingWithReservation_WhenReplayed(t *testing.T) {
 	e := newRecoveryEnv(t)
 	e.seed(t, "tk", 10, 5)
-	srv := grpcserver.NewTicketGrpcServer(e.repo, zap.NewNop())
+	srv := e.server()
 	req := &v1.ReserveQuotaRequest{TicketId: "tk", ReservationId: "rp-1", UserId: "u", Quantity: 2}
 	first, err := srv.ReserveQuota(context.Background(), req)
 	require.NoError(t, err)
@@ -1047,4 +1059,73 @@ func TestReserveQuota_ShouldReportRemainingWithReservation_WhenReplayed(t *testi
 	require.NoError(t, err)
 	assert.EqualValues(t, 8, again.Remaining)
 	e.requireState(t, 2, 0, 8, 2)
+}
+
+// ─── Remaining through the caching wrapper ───────────────────────────────────
+
+func (e *recoveryEnv) reserveReq(id string) *v1.ReserveQuotaRequest {
+	return &v1.ReserveQuotaRequest{TicketId: "tk", ReservationId: id, UserId: "u", Quantity: 2}
+}
+
+// replayRemaining replays a reservation and returns the Remaining it reports.
+func (e *recoveryEnv) replayRemaining(t *testing.T, id string) int32 {
+	t.Helper()
+	resp, err := e.server().ReserveQuota(context.Background(), e.reserveReq(id))
+	require.NoError(t, err)
+	return resp.Remaining
+}
+
+// cachedTicketEntry returns the raw cached ticket entry stored under the ticket's key.
+func (e *recoveryEnv) cachedTicketEntry(t *testing.T) (string, string) {
+	t.Helper()
+	keys, err := e.rc.Keys(context.Background(), "*tk*").Result()
+	require.NoError(t, err)
+	var found []string
+	for _, k := range keys {
+		if !strings.HasPrefix(k, "ticket-service:{") && !strings.HasSuffix(k, ":lock") {
+			found = append(found, k)
+		}
+	}
+	require.Len(t, found, 1, "expected exactly one cached ticket entry, got %v", keys)
+	v, err := e.rc.Get(context.Background(), found[0]).Result()
+	require.NoError(t, err)
+	return found[0], v
+}
+
+// With the production caching wrapper, the first ReserveQuota read fills the
+// ticket cache and a reservation does not touch it, so Remaining has to come
+// from a read that bypasses it.
+func TestReserveQuota_ShouldReportFreshRemaining_WhenTicketIsCached(t *testing.T) {
+	e := newRecoveryEnv(t)
+	e.seed(t, "tk", 10, 5)
+
+	resp, err := e.server().ReserveQuota(context.Background(), e.reserveReq("fr-1"))
+	require.NoError(t, err)
+	assert.EqualValues(t, 8, resp.Remaining, "ordinary create")
+	assert.EqualValues(t, 8, e.replayRemaining(t, "fr-1"), "replay")
+	e.ageHolds(t, "tk")
+	require.NoError(t, e.rec.Run(context.Background()))
+	assert.EqualValues(t, 8, e.replayRemaining(t, "fr-1"), "replay after a reconciler pass")
+}
+
+// A reservation neither removes nor rewrites the cached ticket entry.
+func TestReserveQuota_ShouldLeaveCachedTicketEntryUntouched(t *testing.T) {
+	e := newRecoveryEnv(t)
+	e.seed(t, "tk", 10, 5)
+	_, err := e.cached.FindByID(context.Background(), "tk") // fills the cache
+	require.NoError(t, err)
+	key, before := e.cachedTicketEntry(t)
+	ttlBefore, err := e.rc.PTTL(context.Background(), key).Result()
+	require.NoError(t, err)
+
+	_, err = e.server().ReserveQuota(context.Background(), e.reserveReq("ce-1"))
+	require.NoError(t, err)
+	e.replayRemaining(t, "ce-1")
+
+	keyAfter, after := e.cachedTicketEntry(t)
+	assert.Equal(t, key, keyAfter)
+	assert.Equal(t, before, after, "entry was rewritten")
+	ttlAfter, err := e.rc.PTTL(context.Background(), key).Result()
+	require.NoError(t, err)
+	assert.LessOrEqual(t, ttlAfter, ttlBefore, "entry was re-stored with a fresh TTL")
 }

@@ -309,6 +309,10 @@ type PaginationParams struct {
 type TicketRepository interface {
 	Create(ctx context.Context, t *Ticket) error
 	FindByID(ctx context.Context, id string) (*Ticket, error)
+	// FindByIDUncached reads the ticket straight from the source of truth,
+	// never from or into a cache. Use it where counters must be current (the
+	// remaining quota right after a reservation); FindByID may be stale.
+	FindByIDUncached(ctx context.Context, id string) (*Ticket, error)
 	// FindByIDs fetches multiple tickets by primary key in a single round-trip.
 	// The returned slice is in the same order as the input ids; missing tickets
 	// are represented as nil at the corresponding index.
@@ -745,6 +749,10 @@ func (r *MongoTicketRepository) Create(ctx context.Context, t *Ticket) error {
 }
 
 // FindByID retrieves a ticket by its UUID string ID.
+func (r *MongoTicketRepository) FindByIDUncached(ctx context.Context, id string) (*Ticket, error) {
+	return r.FindByID(ctx, id)
+}
+
 func (r *MongoTicketRepository) FindByID(ctx context.Context, id string) (*Ticket, error) {
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
