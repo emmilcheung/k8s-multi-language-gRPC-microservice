@@ -127,6 +127,13 @@ func main() {
 	} else {
 		ticketRepo = repository.NewCachingTicketRepository(mongoRepo, cache.NewNoopCache(), log)
 		log.Info("REDIS_URL not set, ticket cache disabled")
+
+		// Without Redis there is no reconciler, but abandoned pending holds still
+		// need settling so a failed compensation cannot keep units reserved.
+		// Only that recovery runs here (no expiry sweep, as before).
+		recoveryCtx, recoveryCancel := context.WithCancel(context.Background())
+		defer recoveryCancel()
+		go reconciler.RunPendingHoldRecovery(recoveryCtx, mongoRepo, reconciler.DefaultInterval, log)
 	}
 
 	// Kafka producer

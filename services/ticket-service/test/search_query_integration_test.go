@@ -53,6 +53,9 @@ func (f *fakeTicketRepo) Create(_ context.Context, _ *repository.Ticket) error {
 func (f *fakeTicketRepo) FindByID(_ context.Context, _ string) (*repository.Ticket, error) {
 	panic("fakeTicketRepo: FindByID not implemented")
 }
+func (f *fakeTicketRepo) FindByIDUncached(_ context.Context, _ string) (*repository.Ticket, error) {
+	panic("fakeTicketRepo: FindByIDUncached not implemented")
+}
 func (f *fakeTicketRepo) FindAll(_ context.Context, _ repository.PaginationParams) ([]*repository.Ticket, error) {
 	panic("fakeTicketRepo: FindAll not implemented")
 }

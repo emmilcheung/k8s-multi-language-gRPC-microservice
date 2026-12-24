@@ -64,6 +64,10 @@ func (m *mockRepo) Create(ctx context.Context, t *repository.Ticket) error {
 	return nil
 }
 
+func (m *mockRepo) FindByIDUncached(ctx context.Context, id string) (*repository.Ticket, error) {
+	return m.FindByID(ctx, id)
+}
+
 func (m *mockRepo) FindByID(ctx context.Context, id string) (*repository.Ticket, error) {
 	if m.err != nil {
 		return nil, m.err

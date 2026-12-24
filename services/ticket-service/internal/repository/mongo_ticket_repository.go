@@ -223,15 +223,20 @@ const (
 // TicketReservation is the durable reservation ledger entry stored in MongoDB.
 // Keyed by reservationId (caller-generated UUID) for idempotent retries.
 type TicketReservation struct {
-	ID        string            `bson:"_id"` // reservationId (UUID, caller-generated)
-	TicketID  string            `bson:"ticketId"`
-	OrderID   string            `bson:"orderId,omitempty"` // populated on FinalizeReservation
-	UserID    string            `bson:"userId"`
-	Quantity  int               `bson:"quantity"`
-	Status    ReservationStatus `bson:"status"`
-	ExpiresAt *time.Time        `bson:"expiresAt,omitempty"` // nil means no expiry
-	CreatedAt time.Time         `bson:"createdAt"`
-	UpdatedAt time.Time         `bson:"updatedAt"`
+	ID       string            `bson:"_id"` // reservationId (UUID, caller-generated)
+	TicketID string            `bson:"ticketId"`
+	OrderID  string            `bson:"orderId,omitempty"` // populated on FinalizeReservation
+	UserID   string            `bson:"userId"`
+	Quantity int               `bson:"quantity"`
+	Status   ReservationStatus `bson:"status"`
+	// HoldToken ties the row to the CreateReservation attempt that wrote it;
+	// AbortToken marks a terminal row written by recovery for an attempt that
+	// never committed. Both are empty on rows written by older versions.
+	HoldToken  string     `bson:"holdToken,omitempty"`
+	AbortToken string     `bson:"abortToken,omitempty"`
+	ExpiresAt  *time.Time `bson:"expiresAt,omitempty"` // nil means no expiry
+	CreatedAt  time.Time  `bson:"createdAt"`
+	UpdatedAt  time.Time  `bson:"updatedAt"`
 }
 
 // ErrTicketNotFound is returned when a ticket does not exist.
@@ -249,6 +254,18 @@ var ErrInsufficientQuota = errors.New("insufficient quota")
 
 // ErrPerUserLimitExceeded is returned when the per-user reservation cap would be breached.
 var ErrPerUserLimitExceeded = errors.New("per-user reservation limit exceeded")
+
+// ReservationInactiveError is returned by CreateReservation when the create's
+// own ledger row did commit but the reservation has already ended (released,
+// finalized or expired) before the create could report back.
+type ReservationInactiveError struct {
+	ReservationID string
+	Status        ReservationStatus
+}
+
+func (e *ReservationInactiveError) Error() string {
+	return fmt.Sprintf("reservation %s is already %s", e.ReservationID, e.Status)
+}
 
 // ErrReservationNotFound is returned when a reservation ID does not exist.
 var ErrReservationNotFound = errors.New("reservation not found")
@@ -292,6 +309,10 @@ type PaginationParams struct {
 type TicketRepository interface {
 	Create(ctx context.Context, t *Ticket) error
 	FindByID(ctx context.Context, id string) (*Ticket, error)
+	// FindByIDUncached reads the ticket straight from the source of truth,
+	// never from or into a cache. Use it where counters must be current (the
+	// remaining quota right after a reservation); FindByID may be stale.
+	FindByIDUncached(ctx context.Context, id string) (*Ticket, error)
 	// FindByIDs fetches multiple tickets by primary key in a single round-trip.
 	// The returned slice is in the same order as the input ids; missing tickets
 	// are represented as nil at the corresponding index.
@@ -595,6 +616,11 @@ func ensureIndexes(ctx context.Context, coll *mongo.Collection) error {
 			Keys:    bson.D{{Key: "seatingPlanId", Value: 1}},
 			Options: options.Index().SetName("idx_seatingPlanId").SetSparse(true),
 		},
+		// Lets the reconciler find tickets with unresolved pending holds.
+		{
+			Keys:    bson.D{{Key: "pendingHolds.at", Value: 1}},
+			Options: options.Index().SetName("idx_pendingHolds_at").SetSparse(true),
+		},
 		// Multikey index backing ClaimPendingOutboxEvents. Without it every claim
 		// is a COLLSCAN of the whole tickets collection, ~2×/sec per relay replica
 		// even when there is nothing to publish.
@@ -720,6 +746,12 @@ func (r *MongoTicketRepository) Create(ctx context.Context, t *Ticket) error {
 	}
 
 	return nil
+}
+
+// FindByIDUncached reads straight from MongoDB, like FindByID, so callers can
+// bypass a caching wrapper around the repository.
+func (r *MongoTicketRepository) FindByIDUncached(ctx context.Context, id string) (*Ticket, error) {
+	return r.FindByID(ctx, id)
 }
 
 // FindByID retrieves a ticket by its UUID string ID.
@@ -1102,14 +1134,30 @@ func (r *MongoTicketRepository) CreateReservation(ctx context.Context, res *Tick
 			},
 		},
 	}
+	// The same atomic update records a pending hold describing these units. It is
+	// removed once the ledger row exists, or settled by compensation/recovery,
+	// so the counter increment is never left without an owner.
+	holdToken := uuid.NewString()
+	res.HoldToken = holdToken
+	hold := newPendingHold(holdToken, res, now)
 	ticketUpdate := bson.M{
-		"$inc": bson.M{"reserved": res.Quantity, "version": 1},
-		"$set": bson.M{"updatedAt": now},
+		"$inc":  bson.M{"reserved": res.Quantity, "version": 1},
+		"$set":  bson.M{"updatedAt": now},
+		"$push": bson.M{"pendingHolds": hold},
 	}
 	result, updErr := r.collection.UpdateOne(ctx, ticketFilter, ticketUpdate)
 	if updErr != nil {
 		if redisReserved {
-			_ = r.quota.Release(ctx, res.TicketID, res.UserID, res.Quantity)
+			if definiteWriteFailure(updErr) {
+				// The server rejected the update: nothing was added to `reserved`.
+				_ = r.quota.Release(ctx, res.TicketID, res.UserID, res.Quantity)
+			} else {
+				// The update may have landed, and its pending entry may already be
+				// recovered with availability rebuilt from the counter. Crediting
+				// availability here could count the units twice, so only the buyer's
+				// count is cleared; the reconciler restores availability.
+				r.releaseBuyerCount(ctx, res)
+			}
 		}
 		return fmt.Errorf("increment ticket reserved counter: %w", updErr)
 	}
@@ -1122,25 +1170,69 @@ func (r *MongoTicketRepository) CreateReservation(ctx context.Context, res *Tick
 	}
 
 	// ── Insert reservation document ───────────────────────────────────────────
-	// The ticket counter is already incremented. If the insert fails we must
-	// compensate by decrementing the counter.
-	if _, insErr := r.reservations.InsertOne(ctx, res); insErr != nil {
-		// Compensate: roll back the ticket counter increment.
-		compensateFilter := bson.M{"_id": res.TicketID}
-		compensateUpdate := bson.M{
-			"$inc": bson.M{"reserved": -res.Quantity, "version": 1},
-			"$set": bson.M{"updatedAt": time.Now().UTC()},
+	// Every step from here is bounded, and runs on a context that a cancelled
+	// caller cannot strand, so the pending hold is settled promptly.
+	postCtx, postCancel := context.WithTimeout(context.WithoutCancel(ctx), postIncrementTimeout)
+	defer postCancel()
+
+	insCtx, insCancel := context.WithTimeout(ctx, postIncrementTimeout)
+	_, insErr := r.reservations.InsertOne(insCtx, res)
+	insCancel()
+	if insErr == nil {
+		if _, err := r.settlePendingHold(postCtx, res.TicketID, hold, false); err != nil {
+			// Harmless: recovery sees the row carrying our token and only drops the entry.
+			r.log.Warn("failed to clear pending hold after reservation insert",
+				zap.String("ticketId", res.TicketID), zap.String("reservationId", res.ID), zap.Error(err))
 		}
-		if _, compErr := r.collection.UpdateOne(ctx, compensateFilter, compensateUpdate); compErr != nil {
-			// The counter rollback failed: `reserved` is now inflated and will
-			// undersell this ticket until reconciled. Surface loudly — a silent
-			// failure here drifts inventory with no signal (docs/09).
-			r.log.Error("failed to compensate ticket reserved counter after reservation insert failure",
-				zap.String("ticketId", res.TicketID),
-				zap.Int("quantity", res.Quantity),
-				zap.Error(compErr))
+		return nil
+	}
+
+	// The insert failed. When the server certainly rejected it, the units go back
+	// directly. When the outcome is unknown the row may still land, so the fence
+	// in resolvePendingHold decides instead of guessing.
+	var settleErr error
+	outcome := holdAborted
+	settled := false
+	var status ReservationStatus
+	if definiteWriteFailure(insErr) {
+		settled, settleErr = r.settlePendingHold(postCtx, res.TicketID, hold, true)
+	} else {
+		var resolved holdResolution
+		resolved, settleErr = r.resolvePendingHold(postCtx, res.TicketID, hold)
+		outcome, status, settled = resolved.Outcome, resolved.Status, resolved.Settled
+	}
+	if settleErr != nil {
+		// The pending hold stays on the ticket and the reconciler settles it;
+		// surface it so the drift is visible meanwhile (docs/09).
+		r.log.Error("failed to settle pending hold after reservation insert failure",
+			zap.String("ticketId", res.TicketID),
+			zap.Int("quantity", res.Quantity),
+			zap.Error(settleErr))
+	}
+
+	switch outcome {
+	case holdCommitted:
+		// The insert did commit. Whatever has happened to the row since (release,
+		// finalize, expiry) already adjusted Mongo and Redis, so nothing is
+		// given back here.
+		if status == ReservationStatusReserved {
+			return nil
 		}
-		if redisReserved {
+		return &ReservationInactiveError{ReservationID: res.ID, Status: status}
+	case holdUnknown:
+		// The attempt may have committed or still commit: the Redis debit stays,
+		// matching the units the ticket still holds. Recovery settles Mongo and
+		// the reconciler recomputes availability.
+		r.log.Error("reservation insert outcome unknown; Redis quota left debited",
+			zap.String("ticketId", res.TicketID),
+			zap.String("reservationId", res.ID),
+			zap.Int("quantity", res.Quantity))
+		return fmt.Errorf("insert reservation: %w", insErr)
+	}
+	if redisReserved {
+		if settled && settleErr == nil {
+			// This call moved the units out of `reserved` itself, so it also
+			// returns them to Redis availability.
 			if relErr := r.quota.Release(ctx, res.TicketID, res.UserID, res.Quantity); relErr != nil {
 				r.log.Error("failed to release Redis quota after reservation insert failure",
 					zap.String("ticketId", res.TicketID),
@@ -1148,11 +1240,28 @@ func (r *MongoTicketRepository) CreateReservation(ctx context.Context, res *Tick
 					zap.Int("quantity", res.Quantity),
 					zap.Error(relErr))
 			}
+		} else {
+			// Someone else already settled the entry (availability was rebuilt
+			// from the counter since) or settling failed (the counter still
+			// holds the units). Either way availability is the reconciler's:
+			// only the buyer's count is cleared here.
+			r.releaseBuyerCount(ctx, res)
 		}
-		return fmt.Errorf("insert reservation: %w", insErr)
 	}
+	return fmt.Errorf("insert reservation: %w", insErr)
+}
 
-	return nil
+// releaseBuyerCount lowers only the buyer's Redis count for a reservation that
+// was never created, leaving availability to whoever moved the units in MongoDB.
+// It uses the finalize script, which decrements exactly that count.
+func (r *MongoTicketRepository) releaseBuyerCount(ctx context.Context, res *TicketReservation) {
+	if err := r.quota.Finalize(ctx, res.TicketID, res.UserID, res.Quantity); err != nil {
+		r.log.Error("failed to clear buyer's Redis count after failed reservation",
+			zap.String("ticketId", res.TicketID),
+			zap.String("userId", res.UserID),
+			zap.Int("quantity", res.Quantity),
+			zap.Error(err))
+	}
 }
 
 // sumUserActiveReservations returns the total quantity of RESERVED reservations

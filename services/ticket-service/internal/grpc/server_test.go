@@ -24,6 +24,12 @@ func (r *dupRepo) FindByID(context.Context, string) (*repository.Ticket, error) 
 	return &repository.Ticket{ID: "t1", Quota: 10, MaxPerUser: 4}, nil
 }
 
+// FindByID stands for a stale cached read (nothing reserved yet); the uncached
+// read sees the reservation.
+func (r *dupRepo) FindByIDUncached(context.Context, string) (*repository.Ticket, error) {
+	return &repository.Ticket{ID: "t1", Quota: 10, Reserved: 2, MaxPerUser: 4}, nil
+}
+
 func (r *dupRepo) CreateReservation(context.Context, *repository.TicketReservation) error {
 	return r.createErr
 }
@@ -50,6 +56,22 @@ func TestReserveQuota_DuplicateReserved_IsIdempotentSuccess(t *testing.T) {
 	resp, err := reserve(t, &dupRepo{createErr: errors.New("E11000 duplicate key"), existing: existing(repository.ReservationStatusReserved)})
 	if err != nil || !resp.Success {
 		t.Fatalf("want idempotent success, got resp=%v err=%v", resp, err)
+	}
+}
+
+// Remaining must come from a read that bypasses the ticket cache, on a plain
+// create and on a replay of a live reservation alike.
+func TestReserveQuota_SuccessAndReplay_ReportRemainingFromUncachedRead(t *testing.T) {
+	for name, repo := range map[string]*dupRepo{
+		"create": {},
+		"replay": {createErr: errors.New("E11000 duplicate key"), existing: existing(repository.ReservationStatusReserved)},
+	} {
+		t.Run(name, func(t *testing.T) {
+			resp, err := reserve(t, repo)
+			if err != nil || resp.Remaining != 8 {
+				t.Fatalf("want remaining 8, got resp=%v err=%v", resp, err)
+			}
+		})
 	}
 }
 
@@ -108,4 +130,25 @@ type accountRepo struct {
 
 func (r *accountRepo) FindByID(context.Context, string) (*repository.Ticket, error) {
 	return &repository.Ticket{ID: "t1", AccountID: r.accountID}, nil
+}
+
+// A create that fenced itself leaves a RELEASED row carrying its own hold token;
+// that must read as a failed create (Internal), not as an inactive earlier reservation.
+type ownFenceRepo struct{ dupRepo }
+
+func (r *ownFenceRepo) CreateReservation(_ context.Context, res *repository.TicketReservation) error {
+	res.HoldToken = "tok"
+	return errors.New("insert reservation: context deadline exceeded")
+}
+
+func TestReserveQuota_OwnFenceRow_IsInternal(t *testing.T) {
+	ex := existing(repository.ReservationStatusReleased)
+	ex.AbortToken = "tok"
+	s := NewTicketGrpcServer(&ownFenceRepo{dupRepo{existing: ex}}, zap.NewNop())
+	_, err := s.ReserveQuota(context.Background(), &v1.ReserveQuotaRequest{
+		TicketId: "t1", ReservationId: "r1", UserId: "u1", Quantity: 2,
+	})
+	if status.Code(err) != codes.Internal {
+		t.Fatalf("want Internal, got %v", err)
+	}
 }

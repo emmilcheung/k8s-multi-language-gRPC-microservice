@@ -106,6 +106,14 @@ func (r *CachingTicketRepository) FindByID(ctx context.Context, id string) (*Tic
 	return &ticket, nil
 }
 
+// FindByIDUncached bypasses the cache entirely: it neither reads nor writes
+// the ticket entry. A reservation must not touch the entry (invalidating it
+// would keep a hot ticket's key cold during a sale), so callers that need
+// current counters read through here instead.
+func (r *CachingTicketRepository) FindByIDUncached(ctx context.Context, id string) (*Ticket, error) {
+	return r.inner.FindByIDUncached(ctx, id)
+}
+
 // triggerTicketRefresh asynchronously rebuilds a stale ticket entry. The
 // per-pod in-flight guard ensures at most one refresh goroutine per key on this
 // pod (so a burst of stale reads doesn't spawn a goroutine each), and the Redis

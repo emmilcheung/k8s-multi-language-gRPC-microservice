@@ -174,6 +174,7 @@ func (s *TicketGrpcServer) ReserveQuota(ctx context.Context, req *v1.ReserveQuot
 	}
 
 	if err := s.repo.CreateReservation(ctx, resv); err != nil {
+		var inactive *repository.ReservationInactiveError
 		switch {
 		case errors.Is(err, repository.ErrTicketNotFound):
 			return nil, status.Errorf(codes.NotFound, "ticket not found: %s", req.TicketId)
@@ -190,11 +191,17 @@ func (s *TicketGrpcServer) ReserveQuota(ctx context.Context, req *v1.ReserveQuot
 				zap.String("userId", req.UserId),
 			)
 			return nil, status.Errorf(codes.FailedPrecondition, "per-user limit exceeded for ticket %s", req.TicketId)
+		case errors.As(err, &inactive):
+			return nil, status.Errorf(codes.FailedPrecondition,
+				"%s%s is %s", ReservationInactivePrefix, inactive.ReservationID, inactive.Status)
 		default:
 			// Check if the duplicate key indicates the reservationId was already used.
 			// We treat an existing RESERVED reservation with same id as idempotent success.
 			existing, findErr := s.repo.FindReservationByID(ctx, req.ReservationId)
-			if findErr == nil && existing.TicketID == req.TicketId && existing.UserID == req.UserId && existing.Quantity == int(req.Quantity) {
+			// A row aborted by this very call's own fence is not an earlier
+			// reservation reusing the id: report the failed create as Internal.
+			ownFence := findErr == nil && existing.AbortToken != "" && existing.AbortToken == resv.HoldToken
+			if findErr == nil && !ownFence && existing.TicketID == req.TicketId && existing.UserID == req.UserId && existing.Quantity == int(req.Quantity) {
 				// Only a live reservation may be reused; a released/expired/sold one no longer
 				// holds inventory, so accepting it would let the caller oversell.
 				if existing.Status != repository.ReservationStatusReserved {
@@ -204,13 +211,13 @@ func (s *TicketGrpcServer) ReserveQuota(ctx context.Context, req *v1.ReserveQuot
 				s.log.Info("grpc ReserveQuota: idempotent duplicate accepted",
 					zap.String("reservationId", req.ReservationId),
 				)
-				remaining := ticket.Quota - ticket.Reserved - ticket.Sold
+				remaining := s.remainingAfterReserve(ctx, ticket, int32(ticket.Quota-ticket.Reserved-ticket.Sold))
 				return &v1.ReserveQuotaResponse{
 					Success:       true,
 					ReservationId: existing.ID,
 					TicketId:      ticket.ID,
 					Quantity:      int32(existing.Quantity),
-					Remaining:     int32(remaining),
+					Remaining:     remaining,
 					Title:         ticket.Title,
 					Price:         ticket.Price,
 					MaxPerUser:    int32(ticket.MaxPerUser),
@@ -225,13 +232,7 @@ func (s *TicketGrpcServer) ReserveQuota(ctx context.Context, req *v1.ReserveQuot
 		}
 	}
 
-	// Recompute remaining after reservation.
-	// We re-read the ticket to get the updated counters. If the read fails we
-	// approximate from pre-reservation data so we always return success.
-	remaining := int32(ticket.Quota - ticket.Reserved - ticket.Sold - int(req.Quantity))
-	if updated, readErr := s.repo.FindByID(ctx, req.TicketId); readErr == nil {
-		remaining = int32(updated.Quota - updated.Reserved - updated.Sold)
-	}
+	remaining := s.remainingAfterReserve(ctx, ticket, int32(ticket.Quota-ticket.Reserved-ticket.Sold-int(req.Quantity)))
 
 	s.log.Info("grpc ReserveQuota: reservation created",
 		zap.String("ticketId", req.TicketId),
@@ -251,6 +252,17 @@ func (s *TicketGrpcServer) ReserveQuota(ctx context.Context, req *v1.ReserveQuot
 		Price:         ticket.Price,
 		MaxPerUser:    int32(ticket.MaxPerUser),
 	}, nil
+}
+
+// remainingAfterReserve returns the ticket's remaining quota after a reservation
+// that is known to be live. The ticket read before the create does not include
+// it (and may come from the cache), so the ticket is read again, bypassing the
+// cache; if that read fails, fallback is used so the call still answers success.
+func (s *TicketGrpcServer) remainingAfterReserve(ctx context.Context, ticket *repository.Ticket, fallback int32) int32 {
+	if updated, err := s.repo.FindByIDUncached(ctx, ticket.ID); err == nil {
+		return int32(updated.Quota - updated.Reserved - updated.Sold)
+	}
+	return fallback
 }
 
 // ReleaseReservation transitions a reservation from RESERVED → RELEASED and
