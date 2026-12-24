@@ -162,6 +162,45 @@ func (h *quotaHook) Finalize(ctx context.Context, hd cache.Hold) (bool, error) {
 	return h.RedisQuotaManager.Finalize(ctx, hd)
 }
 
+var (
+	recoveryMongoOnce sync.Once
+	recoveryMongoURL  *url.URL
+	recoveryMongoErr  error
+)
+
+// sharedRecoveryMongo starts one MongoDB replica set for all recovery tests in
+// the process (each test uses its own database), instead of one container per
+// test; the container is removed when the test process exits.
+func sharedRecoveryMongo(t *testing.T) *url.URL {
+	t.Helper()
+	recoveryMongoOnce.Do(func() {
+		ctx := context.Background()
+		c, err := tcmongo.Run(ctx, "mongo:7", tcmongo.WithReplicaSet("rs0"),
+			testcontainers.WithCmdArgs("--setParameter", "enableTestCommands=1"))
+		if err != nil {
+			recoveryMongoErr = err
+			return
+		}
+		uri, err := c.ConnectionString(ctx)
+		if err != nil {
+			recoveryMongoErr = err
+			return
+		}
+		u, err := url.Parse(uri)
+		if err != nil {
+			recoveryMongoErr = err
+			return
+		}
+		q := u.Query()
+		q.Del("replicaSet")
+		q.Set("directConnection", "true")
+		u.RawQuery = q.Encode()
+		recoveryMongoURL = u
+	})
+	require.NoError(t, recoveryMongoErr)
+	return recoveryMongoURL
+}
+
 func newRecoveryEnv(t *testing.T) *recoveryEnv {
 	t.Helper()
 	if testing.Short() {
@@ -169,18 +208,7 @@ func newRecoveryEnv(t *testing.T) *recoveryEnv {
 	}
 	ctx := context.Background()
 
-	c, err := tcmongo.Run(ctx, "mongo:7", tcmongo.WithReplicaSet("rs0"),
-		testcontainers.WithCmdArgs("--setParameter", "enableTestCommands=1"))
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = c.Terminate(ctx) })
-	uri, err := c.ConnectionString(ctx)
-	require.NoError(t, err)
-	u, err := url.Parse(uri)
-	require.NoError(t, err)
-	q := u.Query()
-	q.Del("replicaSet")
-	q.Set("directConnection", "true")
-	u.RawQuery = q.Encode()
+	u := sharedRecoveryMongo(t)
 
 	mr, err := miniredis.Run()
 	require.NoError(t, err)
@@ -194,8 +222,11 @@ func newRecoveryEnv(t *testing.T) *recoveryEnv {
 	// Repository client: its commands can be paused by the gate.
 	client, err := mongo.Connect(options.Client().ApplyURI(u.String()).SetMonitor(g.monitor()))
 	require.NoError(t, err)
-	t.Cleanup(func() { _ = client.Disconnect(ctx) })
 	db := dbName(t.Name())
+	t.Cleanup(func() {
+		_ = client.Database(db).Drop(ctx)
+		_ = client.Disconnect(ctx)
+	})
 	repo, err := repository.NewMongoTicketRepositoryWithClient(ctx, client, db,
 		repository.WithQuotaManager(hook), repository.WithLogger(zap.NewNop()))
 	require.NoError(t, err)
