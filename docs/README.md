@@ -6,10 +6,8 @@ Project documentation. Organized for on-demand loading by agents and humans.
 
 - **Standards** — `01-*.md` through `14-*.md`: engineering conventions (API, data, security, observability, etc.). See [`../AGENTS.md`](../AGENTS.md) for the full TOC.
 - **Development guide** — [`development.md`](development.md): run, test and debug locally (Compose, minikube, protobuf, E2E)
-- **Process** — agent-facing procedures:
+- **Process**:
   - [`15-agent-hard-stops.md`](15-agent-hard-stops.md) — operations requiring explicit user confirmation
-  - [`17-agent-workflow.md`](17-agent-workflow.md) — post-harness validation loop
-  - [`SUBAGENT_ORCHESTRATION.md`](SUBAGENT_ORCHESTRATION.md) — project-specific manager/worker patterns
 - **Log** — rolling state:
   - [`16-session-progress-log.md`](16-session-progress-log.md) — chronological session record
   - [`ticketing/status.md`](ticketing/status.md) + [`ticketing/workstreams.md`](ticketing/workstreams.md)

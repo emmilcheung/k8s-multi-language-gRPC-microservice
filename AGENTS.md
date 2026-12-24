@@ -1,6 +1,6 @@
 # Engineering Documentation Index
 
-> Lightweight TOC for on-demand loading. The agent contract and hard stops live in [`CLAUDE.md`](CLAUDE.md). Human onboarding (ports, stack, local dev) lives in [`README.md`](README.md). Load individual `docs/XX-*.md` files only when their topic is relevant to the task at hand.
+> Lightweight TOC for on-demand loading. Agent rules and pre-merge checks live in [`CLAUDE.md`](CLAUDE.md). Human onboarding (ports, stack, local dev) lives in [`README.md`](README.md). Load individual `docs/XX-*.md` files only when their topic is relevant to the task at hand.
 
 ## Standards
 
@@ -26,9 +26,7 @@
 | File | Purpose |
 |---|---|
 | [`docs/15-agent-hard-stops.md`](docs/15-agent-hard-stops.md) | Full detail on the operations requiring user confirmation |
-| [`docs/17-agent-workflow.md`](docs/17-agent-workflow.md) | Post-harness validation loop (lint + E2E) |
 | [`docs/18-slos-and-load-testing.md`](docs/18-slos-and-load-testing.md) | Read-path SLOs, error budget, k6 load-test methodology |
-| [`docs/SUBAGENT_ORCHESTRATION.md`](docs/SUBAGENT_ORCHESTRATION.md) | Project-specific manager/worker patterns, dependency graph |
 
 ## Log
 
@@ -37,14 +35,6 @@
 | [`docs/16-session-progress-log.md`](docs/16-session-progress-log.md) | Chronological session record, PRs, state transitions |
 | [`docs/ticketing/status.md`](docs/ticketing/status.md) | Ticketing workstream status |
 | [`docs/ticketing/workstreams.md`](docs/ticketing/workstreams.md) | Ticketing workstream specs |
-
-## Agent skills (invokable)
-
-- `/orchestrate` — manager-worker mode for multi-workstream features
-- `lint-check` — CI-aligned static validation
-- `end-to-end-check` — E2E coverage guard after implementation loops
-- `frontend-design` — distinctive production-grade UI
-- Built-in superpowers skills — brainstorming, TDD, debugging, planning
 
 ## Contributing to docs
 
