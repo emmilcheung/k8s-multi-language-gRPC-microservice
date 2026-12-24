@@ -145,9 +145,36 @@ def effective_policy(docs, pod_labels):
     return merged
 
 
+def policy_types(policy_spec):
+    """Kubernetes defaults an omitted policyTypes: Ingress always applies, Egress
+    only when the policy has egress rules."""
+    if "policyTypes" in policy_spec:
+        return policy_spec["policyTypes"]
+    return ["Ingress"] + (["Egress"] if policy_spec.get("egress") else [])
+
+
 def covers(policy_spec, direction):
-    """Egress/Ingress only restrict a pod when listed in policyTypes."""
-    return direction in policy_spec.get("policyTypes", [])
+    """Egress/Ingress only restrict a pod when the policy's types include them."""
+    return direction in policy_types(policy_spec)
+
+
+def unsafe_peers(spec, direction, port, safe):
+    """Judge a merged policy from its selectors, not from sample labels: for every
+    rule that covers `port`, every peer must satisfy `safe(podSelector labels)`.
+    A rule without peers, a peer without a podSelector (namespaceSelector-only) or
+    an unsafe selector is returned as a description."""
+    key = "from" if direction == "ingress" else "to"
+    bad = []
+    for i, rule in enumerate(spec.get(direction, [])):
+        if not has_port(rule.get("ports"), port):
+            continue
+        if not rule.get(key):
+            bad.append(f"{direction}[{i}] has no {key} peers")
+        for peer in rule.get(key) or []:
+            labels = peer.get("podSelector", {}).get("matchLabels") if "podSelector" in peer else None
+            if labels is None or not safe(labels):
+                bad.append(f"{direction}[{i}] peer {peer}")
+    return bad
 
 
 def render(overlay, release, work, api_versions=(), extra=()):
@@ -267,13 +294,17 @@ def check_accounts(overlay, release, expect_no_policy, docs):
         for caller in CALLERS:
             check(ingress_admits(user_np, {"app.kubernetes.io/name": caller, "app.kubernetes.io/instance": release}, GRPC_PORT),
                   f"user-service ingress admits {caller} on TCP {GRPC_PORT}")
-            # Ingress judged alone: the caller's own egress must not be what saves us.
-            check(not ingress_admits(user_np, {"app.kubernetes.io/name": caller, "app.kubernetes.io/instance": f"{release}-other"}, GRPC_PORT),
-                  f"user-service ingress denies another release's {caller} on TCP {GRPC_PORT}")
             check(not ingress_admits(user_np, {"app.kubernetes.io/name": caller, "app.kubernetes.io/instance": release}, GRPC_PORT + 1),
                   f"user-service ingress denies {caller} on wrong TCP {GRPC_PORT + 1}")
-        check(not ingress_admits(user_np, {"app.kubernetes.io/name": "payment-service", "app.kubernetes.io/instance": release}, GRPC_PORT),
-              f"user-service ingress denies an unrelated pod on TCP {GRPC_PORT}")
+        # Ingress judged alone, from the selectors themselves (the caller's own egress
+        # must not be what saves us): every peer on the gRPC port must pin an expected
+        # caller name AND this release. order-service is a legitimate gRPC caller the
+        # chart grants on purpose (it is not in CALLERS because it sets no
+        # ACCOUNTS_GRPC_ADDR).
+        callers_ok = set(CALLERS) | {"order-service"}
+        bad = unsafe_peers(user_np, "ingress", GRPC_PORT,
+                           lambda l: l.get("app.kubernetes.io/name") in callers_ok and l.get("app.kubernetes.io/instance") == release)
+        check(not bad, f"user-service ingress on TCP {GRPC_PORT} admits only this release's expected callers (offending: {bad})")
     for caller in CALLERS:
         np_ = policies.get(f"{release}-{caller}")
         check(np_ is not None, f"{caller} NetworkPolicy renders")
@@ -286,9 +317,12 @@ def check_accounts(overlay, release, expect_no_policy, docs):
                 np_ = effective_policy(docs, caller_dep[0]["spec"]["template"]["metadata"]["labels"])
             check(egress_admits_to(np_, {"app.kubernetes.io/name": "user-service", "app.kubernetes.io/instance": release}, GRPC_PORT),
                   f"{caller} egress admits user-service on TCP {GRPC_PORT}")
-            # Egress judged alone: user-service's own ingress must not be what saves us.
-            check(not egress_admits_to(np_, {"app.kubernetes.io/name": "user-service", "app.kubernetes.io/instance": f"{release}-other"}, GRPC_PORT),
-                  f"{caller} egress denies another release's user-service on TCP {GRPC_PORT}")
+            # Egress judged alone, from the selectors: a peer on the gRPC port is safe only if
+            # it pins this release's instance or pins a name other than user-service.
+            bad = unsafe_peers(np_, "egress", GRPC_PORT,
+                               lambda l: l.get("app.kubernetes.io/instance") == release
+                               or l.get("app.kubernetes.io/name", "user-service") != "user-service")
+            check(not bad, f"{caller} egress on TCP {GRPC_PORT} reaches only this release's user-service (offending: {bad})")
             check(not egress_admits_to(np_, {"app.kubernetes.io/name": "user-service", "app.kubernetes.io/instance": release}, GRPC_PORT + 1),
                   f"{caller} egress denies user-service on wrong TCP {GRPC_PORT + 1}")
 
@@ -581,7 +615,7 @@ def flow_allowed(policies, src, dst, port):
     for side, who, other, key, peers_key in (("Egress", src, dst, "egress", "to"), ("Ingress", dst, src, "ingress", "from")):
         selecting = [sp for ns, sp in policies
                      if ns == who["ns"] and who["labels"].items() >= sp["podSelector"].get("matchLabels", {}).items()
-                     and side in sp.get("policyTypes", [])]
+                     and side in policy_types(sp)]
         if not selecting:
             continue
         ok = False
@@ -725,14 +759,17 @@ def self_test(release, docs, mesh_docs):
         failures[:] = saved
         return bool(found)
 
+    def policy(d, name):
+        return next(x for x in d if x["kind"] == "NetworkPolicy" and x["metadata"]["name"] == name)
+
     for label, ports in port_forms.items():
-        check(reports(mutated(ticket, "egress", {"to": [name_only], **ports}), "egress denies another release's user-service"),
+        check(reports(mutated(ticket, "egress", {"to": [name_only], **ports}), "egress on TCP 50053 reaches only this release's user-service"),
               f"self-test: ticket-service egress to name-only user-service ({label}) is reported")
-        check(reports(mutated(user, "ingress", {"from": [ticket_only], **ports}), "ingress denies another release's ticket-service"),
+        check(reports(mutated(user, "ingress", {"from": [ticket_only], **ports}), "ingress on TCP 50053 admits only this release's expected callers"),
               f"self-test: user-service ingress from name-only ticket-service ({label}) is reported")
-    check(reports(mutated(user, "ingress", {"ports": [{"port": GRPC_PORT}]}), "ingress denies another release's ticket-service"),
+    check(reports(mutated(user, "ingress", {"ports": [{"port": GRPC_PORT}]}), "ingress on TCP 50053 admits only this release's expected callers"),
           "self-test: user-service ingress rule without from is reported")
-    check(reports(mutated(ticket, "egress", {"ports": [{"port": GRPC_PORT}]}), "egress denies another release's user-service"),
+    check(reports(mutated(ticket, "egress", {"ports": [{"port": GRPC_PORT}]}), "egress on TCP 50053 reaches only this release's user-service"),
           "self-test: ticket-service egress rule without to is reported")
     check(expect_unevaluable(lambda: egress_admits_to({"egress": [{"to": [name_only], "ports": [{"port": "grpc"}]}]}, u, GRPC_PORT)),
           "self-test: named port in a policy is refused, not passed")
@@ -743,21 +780,47 @@ def self_test(release, docs, mesh_docs):
         key = "from" if direction == "Ingress" else "to"
         return {"kind": "NetworkPolicy", "metadata": {"name": f"{release}-extra", "namespace": NAMESPACE},
                 "spec": {"podSelector": {"matchLabels": {"app.kubernetes.io/name": selected}},
-                         "policyTypes": types or [direction], direction.lower(): [{key: [peer]}]}}
+                         **({} if types == "default" else {"policyTypes": types or [direction]}),
+                         direction.lower(): [{key: [peer]}]}}
 
     d = docs + [extra_policy("ticket-service", "Egress", name_only)]
-    check(reports(d, "ticket-service egress denies another release's user-service"), "self-test: extra policy loosening caller egress is reported")
+    check(reports(d, "ticket-service egress on TCP 50053 reaches only this release's user-service"), "self-test: extra policy loosening caller egress is reported")
     d = docs + [extra_policy("user-service", "Ingress", ticket_only)]
-    check(reports(d, "user-service ingress denies another release's ticket-service"), "self-test: extra policy loosening user-service ingress is reported")
+    check(reports(d, "user-service ingress on TCP 50053 admits only this release's expected callers"), "self-test: extra policy loosening user-service ingress is reported")
+    # Peer selectors outside any sampled label set, in an extra policy, both directions.
+    loose = {
+        "instance-only": lambda name: {"podSelector": {"matchLabels": {"app.kubernetes.io/instance": "tenant-a"}}},
+        "name plus extra label, no instance": lambda name: {"podSelector": {"matchLabels": {"app.kubernetes.io/name": name, "qa": "extra"}}},
+        "name only": lambda name: {"podSelector": {"matchLabels": {"app.kubernetes.io/name": name}}},
+        "namespaceSelector only": lambda name: {"namespaceSelector": {}},
+    }
+    for label, peer in loose.items():
+        check(reports(docs + [extra_policy("ticket-service", "Egress", peer("user-service"))], "reaches only this release's user-service"),
+              f"self-test: extra egress policy with a {label} peer is reported")
+        check(reports(docs + [extra_policy("user-service", "Ingress", peer("ticket-service"))], "admits only this release's expected callers"),
+              f"self-test: extra ingress policy with a {label} peer is reported")
+    # Omitted policyTypes defaults to Ingress (+ Egress when egress rules exist).
+    check(reports(docs + [extra_policy("ticket-service", "Egress", name_only, types="default")], "reaches only this release's user-service"),
+          "self-test: extra egress policy without policyTypes still counts")
+    check(reports(docs + [extra_policy("user-service", "Ingress", ticket_only, types="default")], "admits only this release's expected callers"),
+          "self-test: extra ingress policy without policyTypes still counts")
+    check(covers({"ingress": []}, "Ingress") and not covers({"ingress": []}, "Egress") and covers({"egress": [{}]}, "Egress"),
+          "self-test: omitted policyTypes defaults to Ingress, plus Egress when egress rules exist")
+    d = copy.deepcopy(docs)
+    del policy(d, ticket)["spec"]["policyTypes"]
+    check(not reports(d, "policyTypes include Egress"), "self-test: a named policy without policyTypes but with egress rules covers Egress")
+    d = copy.deepcopy(docs)
+    pol = policy(d, ticket)["spec"]
+    del pol["policyTypes"]
+    pol.pop("egress")
+    check(reports(d, "policyTypes include Egress"), "self-test: a named policy without policyTypes or egress rules does not cover Egress")
+
     d = docs + [extra_policy("ticket-service", "Egress", name_only, types=["Ingress"])]
-    check(reports(d, "denies") == reports(docs, "denies"),
+    check(reports(d, "this release's") == reports(docs, "this release's"),
           "self-test: a rule in a direction the policy does not list grants nothing")
 
     # Policy-shape regressions: unsupported forms are refused up front, and a policy
     # that selects nothing or omits a direction from policyTypes is not a restriction.
-    def policy(d, name):
-        return next(x for x in d if x["kind"] == "NetworkPolicy" and x["metadata"]["name"] == name)
-
     def refused(d, name):
         try:
             validate_policy(policy(d, name))
