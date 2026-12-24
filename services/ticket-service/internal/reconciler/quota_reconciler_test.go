@@ -2,6 +2,7 @@ package reconciler_test
 
 import (
 	"context"
+	"fmt"
 	"testing"
 	"time"
 
@@ -330,4 +331,39 @@ func TestRun_ShouldNotWriteAvailability_WhenMongoReadFailsTransiently(t *testing
 
 	require.Error(t, rec.Run(context.Background()))
 	assert.Empty(t, qm.seeds, "a failed Mongo read must not write any availability")
+}
+
+// hungrySweeper reports every ticket as having more due entries than any batch,
+// so one ticket always uses its whole allowance.
+type hungrySweeper struct {
+	stubSweeper
+	checked map[string]int
+}
+
+func (h *hungrySweeper) RecoverBuyerHolds(_ context.Context, ticketID string, limit int) (repository.BuyerHoldStats, error) {
+	h.checked[ticketID] += limit
+	return repository.BuyerHoldStats{Checked: limit, Kept: limit}, nil
+}
+
+// Entries of tickets with a lot of due work must not starve the tickets behind
+// them: when a pass runs out of budget, the next one resumes where it stopped.
+func TestReconciler_Run_ShouldResumeBuyerHoldChecks_WhenPassRunsOutOfBudget(t *testing.T) {
+	qm, rdb, cleanup := newTestRedisQuotaManager(t)
+	defer cleanup()
+
+	var tickets []*repository.Ticket
+	for i := 0; i < 14; i++ {
+		tickets = append(tickets, gaTicket(fmt.Sprintf("t%02d", i), 10, 0, 0))
+	}
+	sw := &hungrySweeper{checked: map[string]int{}}
+	r := reconciler.New(&stubTicketRepo{tickets: tickets}, sw, qm, rdb, 0, newTestLogger(t))
+
+	require.NoError(t, r.Run(context.Background()))
+	assert.Positive(t, sw.checked["t00"])
+	assert.Zero(t, sw.checked["t13"], "the first pass ran out of budget before the last tickets")
+
+	first := sw.checked["t00"]
+	require.NoError(t, r.Run(context.Background()))
+	assert.Positive(t, sw.checked["t13"], "the next pass reaches the tickets the first one skipped")
+	assert.Equal(t, first, sw.checked["t00"], "and does not start over at the front")
 }

@@ -1,0 +1,269 @@
+package cache_test
+
+import (
+	"context"
+	"testing"
+	"time"
+
+	"github.com/acme/ticket-service/internal/cache"
+	"github.com/redis/go-redis/v9"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+// quotaFactory returns a fresh, empty RedisQuotaManager for one test.
+type quotaFactory func(t *testing.T) (*cache.RedisQuotaManager, *redis.Client)
+
+func hold(ticket, user, token string, qty int) cache.Hold {
+	return cache.Hold{Token: token, TicketID: ticket, UserID: user, ReservationID: "res-" + token, Quantity: qty}
+}
+
+var soon = func() time.Time { return time.Now().Add(time.Minute) }
+
+// runQuotaSuite is shared by the miniredis unit run and the real-Redis run.
+func runQuotaSuite(t *testing.T, newQM quotaFactory) {
+	ctx := context.Background()
+
+	t.Run("Seed sets and is idempotent unless forced", func(t *testing.T) {
+		qm, _ := newQM(t)
+		require.NoError(t, qm.Seed(ctx, "t", 5, false))
+		require.NoError(t, qm.Seed(ctx, "t", 99, false))
+		a, err := qm.Available(ctx, "t")
+		require.NoError(t, err)
+		assert.Equal(t, 5, a)
+		require.NoError(t, qm.Seed(ctx, "t", 20, true))
+		a, _ = qm.Available(ctx, "t")
+		assert.Equal(t, 20, a)
+	})
+
+	t.Run("Available is ErrKeyNotInitialised when absent", func(t *testing.T) {
+		qm, _ := newQM(t)
+		v, err := qm.Available(ctx, "none")
+		assert.ErrorIs(t, err, cache.ErrKeyNotInitialised)
+		assert.Equal(t, -1, v)
+	})
+
+	t.Run("Reserve debits and counts the buyer", func(t *testing.T) {
+		qm, _ := newQM(t)
+		require.NoError(t, qm.Seed(ctx, "t", 10, false))
+		require.NoError(t, qm.Reserve(ctx, hold("t", "u", "k1", 3), 5, soon()))
+		a, _ := qm.Available(ctx, "t")
+		assert.Equal(t, 7, a)
+		n, err := qm.BuyerHeld(ctx, "t", "u")
+		require.NoError(t, err)
+		assert.Equal(t, 3, n)
+	})
+
+	t.Run("Reserve rejects insufficient inventory without side effects", func(t *testing.T) {
+		qm, _ := newQM(t)
+		require.NoError(t, qm.Seed(ctx, "t", 2, false))
+		err := qm.Reserve(ctx, hold("t", "u", "k1", 3), 10, soon())
+		assert.ErrorIs(t, err, cache.ErrQuotaInsufficient)
+		a, _ := qm.Available(ctx, "t")
+		assert.Equal(t, 2, a)
+		n, _ := qm.BuyerHeld(ctx, "t", "u")
+		assert.Equal(t, 0, n)
+	})
+
+	t.Run("Reserve rejects the buyer cap", func(t *testing.T) {
+		qm, _ := newQM(t)
+		require.NoError(t, qm.Seed(ctx, "t", 100, false))
+		require.NoError(t, qm.Reserve(ctx, hold("t", "u", "k1", 2), 2, soon()))
+		err := qm.Reserve(ctx, hold("t", "u", "k2", 1), 2, soon())
+		assert.ErrorIs(t, err, cache.ErrUserLimitExceeded)
+		a, _ := qm.Available(ctx, "t")
+		assert.Equal(t, 98, a)
+	})
+
+	t.Run("Reserve with a missing availability key records nothing", func(t *testing.T) {
+		qm, _ := newQM(t)
+		err := qm.Reserve(ctx, hold("t", "u", "k1", 1), 5, soon())
+		assert.ErrorIs(t, err, cache.ErrKeyNotInitialised)
+		n, _ := qm.BuyerHeld(ctx, "t", "u")
+		assert.Equal(t, 0, n)
+	})
+
+	t.Run("Reserve with a token already present does not debit again", func(t *testing.T) {
+		qm, _ := newQM(t)
+		require.NoError(t, qm.Seed(ctx, "t", 10, false))
+		h := hold("t", "u", "k1", 3)
+		require.NoError(t, qm.Reserve(ctx, h, 5, soon()))
+		require.NoError(t, qm.Reserve(ctx, h, 5, soon()))
+		a, _ := qm.Available(ctx, "t")
+		assert.Equal(t, 7, a)
+		n, _ := qm.BuyerHeld(ctx, "t", "u")
+		assert.Equal(t, 3, n)
+	})
+
+	t.Run("Release returns units once and clears the entry", func(t *testing.T) {
+		qm, _ := newQM(t)
+		require.NoError(t, qm.Seed(ctx, "t", 5, false))
+		h := hold("t", "u", "k1", 2)
+		require.NoError(t, qm.Reserve(ctx, h, 5, soon()))
+		ok, err := qm.Release(ctx, h)
+		require.NoError(t, err)
+		assert.True(t, ok)
+		a, _ := qm.Available(ctx, "t")
+		assert.Equal(t, 5, a)
+		n, _ := qm.BuyerHeld(ctx, "t", "u")
+		assert.Equal(t, 0, n)
+	})
+
+	t.Run("Release twice or late is a no-op and cannot lower another hold", func(t *testing.T) {
+		qm, _ := newQM(t)
+		require.NoError(t, qm.Seed(ctx, "t", 10, false))
+		a1, a2 := hold("t", "u", "k1", 2), hold("t", "u", "k2", 3)
+		require.NoError(t, qm.Reserve(ctx, a1, 9, soon()))
+		require.NoError(t, qm.Reserve(ctx, a2, 9, soon()))
+		for i := 0; i < 3; i++ {
+			_, err := qm.Release(ctx, a1)
+			require.NoError(t, err)
+		}
+		a, _ := qm.Available(ctx, "t")
+		assert.Equal(t, 7, a)
+		n, _ := qm.BuyerHeld(ctx, "t", "u")
+		assert.Equal(t, 3, n, "the other attempt's units must stay counted")
+	})
+
+	t.Run("Release of an unknown token changes nothing", func(t *testing.T) {
+		qm, _ := newQM(t)
+		require.NoError(t, qm.Seed(ctx, "t", 10, false))
+		ok, err := qm.Release(ctx, hold("t", "u", "ghost", 1))
+		require.NoError(t, err)
+		assert.False(t, ok)
+		a, _ := qm.Available(ctx, "t")
+		assert.Equal(t, 10, a)
+	})
+
+	t.Run("Release by another user's identity does nothing", func(t *testing.T) {
+		qm, _ := newQM(t)
+		require.NoError(t, qm.Seed(ctx, "t", 10, false))
+		h := hold("t", "u", "k1", 2)
+		require.NoError(t, qm.Reserve(ctx, h, 5, soon()))
+		other := h
+		other.UserID = "someone-else"
+		ok, err := qm.Release(ctx, other)
+		require.NoError(t, err)
+		assert.False(t, ok)
+		n, _ := qm.BuyerHeld(ctx, "t", "u")
+		assert.Equal(t, 2, n)
+	})
+
+	t.Run("Release credits nothing when the availability key is gone", func(t *testing.T) {
+		qm, rc := newQM(t)
+		require.NoError(t, qm.Seed(ctx, "t", 5, false))
+		h := hold("t", "u", "k1", 2)
+		require.NoError(t, qm.Reserve(ctx, h, 5, soon()))
+		require.NoError(t, rc.Del(ctx, "ticket-service:{t}:available").Err())
+		ok, err := qm.Release(ctx, h)
+		require.NoError(t, err)
+		assert.True(t, ok)
+		_, err = qm.Available(ctx, "t")
+		assert.ErrorIs(t, err, cache.ErrKeyNotInitialised)
+	})
+
+	t.Run("Finalize clears the entry and keeps availability", func(t *testing.T) {
+		qm, _ := newQM(t)
+		require.NoError(t, qm.Seed(ctx, "t", 5, false))
+		h := hold("t", "u", "k1", 2)
+		require.NoError(t, qm.Reserve(ctx, h, 5, soon()))
+		ok, err := qm.Finalize(ctx, h)
+		require.NoError(t, err)
+		assert.True(t, ok)
+		ok, err = qm.Finalize(ctx, h)
+		require.NoError(t, err)
+		assert.False(t, ok)
+		a, _ := qm.Available(ctx, "t")
+		assert.Equal(t, 3, a)
+		n, _ := qm.BuyerHeld(ctx, "t", "u")
+		assert.Equal(t, 0, n)
+	})
+
+	t.Run("Empty token is a no-op", func(t *testing.T) {
+		qm, _ := newQM(t)
+		require.NoError(t, qm.Seed(ctx, "t", 5, false))
+		ok, err := qm.Release(ctx, hold("t", "u", "", 2))
+		require.NoError(t, err)
+		assert.False(t, ok)
+		ok, err = qm.Finalize(ctx, hold("t", "u", "", 2))
+		require.NoError(t, err)
+		assert.False(t, ok)
+	})
+
+	t.Run("Ids with key separators never collide", func(t *testing.T) {
+		qm, _ := newQM(t)
+		require.NoError(t, qm.Seed(ctx, "a:b", 10, false))
+		require.NoError(t, qm.Seed(ctx, "a", 10, false))
+		require.NoError(t, qm.Reserve(ctx, hold("a:b", "u:{x}", "k1", 2), 5, soon()))
+		require.NoError(t, qm.Reserve(ctx, hold("a", "b:u:{x}", "k2", 3), 5, soon()))
+		n1, _ := qm.BuyerHeld(ctx, "a:b", "u:{x}")
+		n2, _ := qm.BuyerHeld(ctx, "a", "b:u:{x}")
+		assert.Equal(t, 2, n1)
+		assert.Equal(t, 3, n2)
+		_, err := qm.Release(ctx, hold("a:b", "u:{x}", "k1", 2))
+		require.NoError(t, err)
+		n2, _ = qm.BuyerHeld(ctx, "a", "b:u:{x}")
+		assert.Equal(t, 3, n2)
+	})
+
+	t.Run("DueHolds lists only due entries and DeferHold moves them", func(t *testing.T) {
+		qm, _ := newQM(t)
+		require.NoError(t, qm.Seed(ctx, "t", 10, false))
+		now := time.Now()
+		require.NoError(t, qm.Reserve(ctx, hold("t", "u", "due", 1), 9, now.Add(-time.Second)))
+		require.NoError(t, qm.Reserve(ctx, hold("t", "u", "later", 1), 9, now.Add(time.Hour)))
+		got, err := qm.DueHolds(ctx, "t", now, 10)
+		require.NoError(t, err)
+		require.Len(t, got, 1)
+		assert.Equal(t, "due", got[0].Token)
+		assert.Equal(t, "res-due", got[0].ReservationID)
+		assert.Equal(t, "u", got[0].UserID)
+		assert.Equal(t, 1, got[0].Quantity)
+
+		require.NoError(t, qm.DeferHold(ctx, got[0], now.Add(time.Hour)))
+		got, err = qm.DueHolds(ctx, "t", now, 10)
+		require.NoError(t, err)
+		assert.Empty(t, got)
+	})
+
+	t.Run("DeferHold never adds an entry that was removed", func(t *testing.T) {
+		qm, _ := newQM(t)
+		require.NoError(t, qm.Seed(ctx, "t", 10, false))
+		h := hold("t", "u", "k1", 1)
+		require.NoError(t, qm.Reserve(ctx, h, 9, time.Now().Add(-time.Second)))
+		_, err := qm.Finalize(ctx, h)
+		require.NoError(t, err)
+		require.NoError(t, qm.DeferHold(ctx, h, time.Now().Add(-time.Hour)))
+		got, err := qm.DueHolds(ctx, "t", time.Now(), 10)
+		require.NoError(t, err)
+		assert.Empty(t, got)
+	})
+
+	t.Run("DueHolds honours the limit, oldest first", func(t *testing.T) {
+		qm, _ := newQM(t)
+		require.NoError(t, qm.Seed(ctx, "t", 100, false))
+		base := time.Now().Add(-time.Hour)
+		for i := 0; i < 5; i++ {
+			tok := string(rune('a' + i))
+			require.NoError(t, qm.Reserve(ctx, hold("t", "u", tok, 1), 50, base.Add(time.Duration(i)*time.Second)))
+		}
+		got, err := qm.DueHolds(ctx, "t", time.Now(), 2)
+		require.NoError(t, err)
+		require.Len(t, got, 2)
+		assert.Equal(t, "a", got[0].Token)
+		assert.Equal(t, "b", got[1].Token)
+	})
+
+	t.Run("Full lifecycle across buyers", func(t *testing.T) {
+		qm, _ := newQM(t)
+		require.NoError(t, qm.Seed(ctx, "t", 3, false))
+		b1 := hold("t", "b1", "k1", 2)
+		require.NoError(t, qm.Reserve(ctx, b1, 3, soon()))
+		assert.ErrorIs(t, qm.Reserve(ctx, hold("t", "b2", "k2", 2), 3, soon()), cache.ErrQuotaInsufficient)
+		_, err := qm.Release(ctx, b1)
+		require.NoError(t, err)
+		require.NoError(t, qm.Reserve(ctx, hold("t", "b2", "k2", 2), 3, soon()))
+		a, _ := qm.Available(ctx, "t")
+		assert.Equal(t, 1, a)
+	})
+}

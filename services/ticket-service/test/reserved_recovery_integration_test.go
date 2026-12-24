@@ -3,6 +3,7 @@ package integration_test
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"net/url"
 	"strings"
@@ -108,8 +109,26 @@ func (e *recoveryEnv) server() *grpcserver.TicketGrpcServer {
 // Redis clean-up (Release / Finalize) at an exact point.
 type quotaHook struct {
 	*cache.RedisQuotaManager
-	mu sync.Mutex
-	fn func(op string)
+	mu   sync.Mutex
+	fn   func(op string)
+	lost map[string]bool // ops answered with an error without reaching Redis
+}
+
+// lose makes the named ops ("release", "finalize") fail before they reach
+// Redis, as a lost connection would; call with no names to stop.
+func (h *quotaHook) lose(ops ...string) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.lost = map[string]bool{}
+	for _, o := range ops {
+		h.lost[o] = true
+	}
+}
+
+func (h *quotaHook) isLost(op string) bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.lost[op]
 }
 
 func (h *quotaHook) set(fn func(op string)) {
@@ -127,14 +146,20 @@ func (h *quotaHook) call(op string) {
 	}
 }
 
-func (h *quotaHook) Release(ctx context.Context, ticketID, userID string, quantity int) error {
+func (h *quotaHook) Release(ctx context.Context, hd cache.Hold) (bool, error) {
 	h.call("release")
-	return h.RedisQuotaManager.Release(ctx, ticketID, userID, quantity)
+	if h.isLost("release") {
+		return false, errors.New("redis unavailable (test)")
+	}
+	return h.RedisQuotaManager.Release(ctx, hd)
 }
 
-func (h *quotaHook) Finalize(ctx context.Context, ticketID, userID string, quantity int) error {
+func (h *quotaHook) Finalize(ctx context.Context, hd cache.Hold) (bool, error) {
 	h.call("finalize")
-	return h.RedisQuotaManager.Finalize(ctx, ticketID, userID, quantity)
+	if h.isLost("finalize") {
+		return false, errors.New("redis unavailable (test)")
+	}
+	return h.RedisQuotaManager.Finalize(ctx, hd)
 }
 
 func newRecoveryEnv(t *testing.T) *recoveryEnv {
@@ -661,10 +686,7 @@ func (r *shortCreateRepo) CreateReservation(ctx context.Context, res *repository
 // buyerCount reads the buyer's per-ticket reserved count from Redis.
 func (e *recoveryEnv) buyerCount(t *testing.T, ticketID, userID string) int {
 	t.Helper()
-	v, err := e.rc.Get(context.Background(), fmt.Sprintf("ticket-service:{%s}:user-reserved:%s", ticketID, userID)).Int()
-	if err == redis.Nil {
-		return 0
-	}
+	v, err := e.quota.BuyerHeld(context.Background(), ticketID, userID)
 	require.NoError(t, err)
 	return v
 }
