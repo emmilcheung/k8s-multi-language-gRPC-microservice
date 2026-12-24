@@ -272,17 +272,34 @@ against the reservation ledger, one entry at a time:
 | no row | write the abort marker under the reservation ID (the fence a pending-hold recovery uses), then remove |
 | ledger unreadable or unfenceable | keep |
 
-Removal is by token and never credits availability: the reconciler recomputes
-availability from MongoDB in the same pass. Time only decides **when** an entry
-is checked (kept entries are re-checked after 30 minutes), never whether removing
-it is safe. Work is bounded per ticket (500) and per pass (5,000), and a pass that
-runs out of budget resumes at the next ticket on the following pass.
+Removal is by token and never credits availability, so recovery runs after the
+pass has recomputed availability for every ticket; the time it takes cannot make
+the MongoDB values written to Redis old. Ledger rows of a batch (200 entries)
+are read with one query; an ended row never becomes active again, so acting on
+that read is safe, and entries with no row are fenced one at a time.
+
+Time only decides **when** an entry is checked, never whether removing it is
+safe. A new entry is first checked 2 minutes after it was created. An entry found
+live is checked again 1 minute later, i.e. in every pass.
+
+Latency: a stranded entry is removed by the first pass after its first check
+becomes due, so within about **one reconcile interval plus 2 minutes** (5 + 2
+minutes by default) however often it was seen live before. Work per pass is
+bounded: 1,000 entries per ticket and 10,000 per pass. If a ticket has more live
+entries than that, each pass checks the entries that were checked longest ago, so
+a stranded entry is found within `ceil(live entries of the ticket / 1,000)` passes
+(and the same with 10,000 across all tickets). A pass that runs out of budget
+continues with the next ticket in the following pass; if that ticket no longer
+exists it starts again from the first one.
 
 Known limits: after total Redis loss buyer counts restart at zero (MongoDB's
 quota guard still bounds inventory); an entry whose index member was lost is not
 found; during a rolling upgrade, old replicas keep using the old key family, so a
-buyer's count can be briefly under- or over-stated until they are replaced; MongoDB's
-conditional update remains the authority against overselling.
+buyer's count can be briefly under- or over-stated until they are replaced;
+MongoDB's conditional update remains the authority against overselling. If the
+reconciler recomputes availability between a release's MongoDB change and its
+Redis credit, availability is too high by those units until the next pass
+(MongoDB still blocks an oversell); the same gap exists without this change.
 
 ---
 
