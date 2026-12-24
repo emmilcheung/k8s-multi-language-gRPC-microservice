@@ -751,6 +751,47 @@ class OrderIntegrationTest {
                 .orElse(false));
     }
 
+    @Test
+    void poisonExpirationEvent_isRetriedThenDeadLettered() throws Exception {
+        String topic = "expiration.order.expiration_complete";
+        String poison = "{not-json " + UUID.randomUUID();
+
+        java.util.Properties props = new java.util.Properties();
+        props.put(org.apache.kafka.clients.consumer.ConsumerConfig.BOOTSTRAP_SERVERS_CONFIG,
+                kafka.getBootstrapServers());
+        props.put(org.apache.kafka.clients.consumer.ConsumerConfig.GROUP_ID_CONFIG, "dlt-probe-" + UUID.randomUUID());
+        props.put(org.apache.kafka.clients.consumer.ConsumerConfig.AUTO_OFFSET_RESET_CONFIG, "earliest");
+        props.put(org.apache.kafka.clients.consumer.ConsumerConfig.KEY_DESERIALIZER_CLASS_CONFIG,
+                org.apache.kafka.common.serialization.StringDeserializer.class.getName());
+        props.put(org.apache.kafka.clients.consumer.ConsumerConfig.VALUE_DESERIALIZER_CLASS_CONFIG,
+                org.apache.kafka.common.serialization.StringDeserializer.class.getName());
+
+        long start = System.currentTimeMillis();
+        publish(topic, poison);
+        // The DLT is auto-created when the first record is dead-lettered, after the
+        // back-off (1s + 2s + 4s). Subscribing earlier races topic creation.
+        Thread.sleep(9_000);
+
+        // Default DeadLetterPublishingRecoverer destination is "<topic>-dlt".
+        try (var probe = new org.apache.kafka.clients.consumer.KafkaConsumer<String, String>(props)) {
+            probe.subscribe(List.of(topic + "-dlt"));
+            org.apache.kafka.clients.consumer.ConsumerRecord<String, String> dead = null;
+            long deadline = System.currentTimeMillis() + 30_000;
+            while (dead == null && System.currentTimeMillis() < deadline) {
+                for (var r : probe.poll(java.time.Duration.ofMillis(500))) {
+                    if (poison.equals(r.value())) {
+                        dead = r;
+                    }
+                }
+            }
+            assertThat(dead).as("poison record reaches the dead-letter topic").isNotNull();
+            assertThat(dead.headers().lastHeader("kafka_dlt-original-topic")).isNotNull();
+            assertThat(dead.headers().lastHeader("kafka_dlt-exception-fqcn")).isNotNull();
+        }
+        // Exponential back-off (1s, 2s, 4s) means the record cannot be dead-lettered before the retries ran.
+        assertThat(System.currentTimeMillis() - start).isGreaterThanOrEqualTo(6_500L);
+    }
+
     // ── Helpers ───────────────────────────────────────────────────────────────
 
     private UUID createOrderAndReturnId(UUID targetTicketId, UUID targetUserId) throws Exception {

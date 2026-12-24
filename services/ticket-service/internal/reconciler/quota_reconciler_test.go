@@ -30,6 +30,9 @@ func (s *stubTicketRepo) Create(_ context.Context, _ *repository.Ticket) error {
 func (s *stubTicketRepo) FindByID(_ context.Context, _ string) (*repository.Ticket, error) {
 	panic("stubTicketRepo.FindByID not implemented")
 }
+func (s *stubTicketRepo) FindByIDUncached(_ context.Context, _ string) (*repository.Ticket, error) {
+	panic("stubTicketRepo.FindByIDUncached not implemented")
+}
 func (s *stubTicketRepo) FindByIDs(_ context.Context, _ []string) ([]*repository.Ticket, error) {
 	panic("stubTicketRepo.FindByIDs not implemented")
 }
@@ -282,4 +285,49 @@ func TestReconciler_RunIfLeader_ShouldSkipWhenAnotherReplicaHoldsTheLock(t *test
 	// The Redis availability key for t1 must still be absent.
 	_, err := qm.Available(ctx, "t1")
 	assert.ErrorIs(t, err, cache.ErrKeyNotInitialised, "a non-leader replica must not reseed Redis keys")
+}
+
+// ─── transient read failures ─────────────────────────────────────────────────
+
+// seedRecorder is a QuotaManager whose Available fails with a transient error
+// and which records every Seed.
+type seedRecorder struct {
+	cache.QuotaManager
+	availErr error
+	seeds    []int
+}
+
+func (s *seedRecorder) Available(_ context.Context, _ string) (int, error) {
+	return -1, s.availErr
+}
+func (s *seedRecorder) Seed(_ context.Context, _ string, available int, _ bool) error {
+	s.seeds = append(s.seeds, available)
+	return nil
+}
+
+type failingFindRepo struct {
+	*stubTicketRepo
+	err error
+}
+
+func (f *failingFindRepo) FindAll(_ context.Context, _ repository.PaginationParams) ([]*repository.Ticket, error) {
+	return nil, f.err
+}
+
+func TestRun_ShouldNotWriteAvailability_WhenRedisReadFailsTransiently(t *testing.T) {
+	qm := &seedRecorder{availErr: assert.AnError}
+	repo := &stubTicketRepo{tickets: []*repository.Ticket{gaTicket("t1", 10, 2, 1)}}
+	rec := reconciler.New(repo, &stubSweeper{}, qm, nil, time.Minute, zap.NewNop())
+
+	require.NoError(t, rec.Run(context.Background()))
+	assert.Empty(t, qm.seeds, "a failed Redis read must not turn into a reseed or force-correct")
+}
+
+func TestRun_ShouldNotWriteAvailability_WhenMongoReadFailsTransiently(t *testing.T) {
+	qm := &seedRecorder{availErr: cache.ErrKeyNotInitialised}
+	repo := &failingFindRepo{stubTicketRepo: &stubTicketRepo{}, err: assert.AnError}
+	rec := reconciler.New(repo, &stubSweeper{}, qm, nil, time.Minute, zap.NewNop())
+
+	require.Error(t, rec.Run(context.Background()))
+	assert.Empty(t, qm.seeds, "a failed Mongo read must not write any availability")
 }
