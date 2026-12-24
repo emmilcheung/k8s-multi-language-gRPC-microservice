@@ -1,6 +1,7 @@
 package integration_test
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"net/url"
@@ -9,6 +10,7 @@ import (
 	"time"
 
 	"github.com/acme/ticket-service/internal/cache"
+	"github.com/acme/ticket-service/internal/reconciler"
 	"github.com/acme/ticket-service/internal/repository"
 	v1 "github.com/org/ticketing/libs/grpc-stubs/go/tickets/v1"
 	"github.com/redis/go-redis/v9"
@@ -442,5 +444,122 @@ func TestBuyerHolds_ShouldFinishPassQuickly_WhenManyEntriesExist(t *testing.T) {
 
 	for ti := 0; ti < tickets; ti++ {
 		assert.Equal(t, per/2, e.entries(t, fmt.Sprintf("big-%d", ti)), "ended entries removed, live kept")
+	}
+}
+
+// ─── availability is not overwritten with old values ─────────────────────────
+
+// Recovery of buyer entries is slow work. A reservation that completes while it
+// runs (for the ticket being checked and for another ticket) must keep its
+// Redis change: availability written by the pass has to reflect MongoDB as of
+// the write, not as of when the page of tickets was read.
+func TestBuyerHolds_ShouldKeepAvailability_WhenHoldsCompleteDuringRecovery(t *testing.T) {
+	e := newRecoveryEnv(t)
+	e.seed(t, "a", 10, 5)
+	e.seed(t, "b", 10, 5)
+	for _, tk := range []string{"a", "b"} {
+		require.NoError(t, e.reserve(t, rq(tk, "old-"+tk, "u", 2)))
+		e.quotaHook.lose("release")
+		require.NoError(t, e.repo.ReleaseReservation(context.Background(), "old-"+tk))
+		e.quotaHook.lose()
+		e.makeDue(t, tk)
+	}
+
+	// Pause the first ledger read recovery makes (not the expiry sweep's).
+	g := e.gate.arm(func(name string, cmd []byte) bool {
+		return cmdHas("find", "ticket_reservations")(name, cmd) && !bytes.Contains(cmd, []byte("expiresAt"))
+	})
+	done := make(chan error, 1)
+	go func() { done <- e.rec.Run(context.Background()) }()
+	select {
+	case <-g.hit:
+	case <-time.After(30 * time.Second):
+		t.Fatal("recovery never started")
+	}
+
+	// While recovery is in progress, new holds complete on both tickets.
+	require.NoError(t, e.reserve(t, rq("a", "new-a", "w", 1)))
+	require.NoError(t, e.reserve(t, rq("b", "new-b", "w", 2)))
+	close(g.release)
+	require.NoError(t, <-done)
+
+	assert.Equal(t, 9, e.avail(t, "a"), "a: 10 - 1 held")
+	assert.Equal(t, 8, e.avail(t, "b"), "b: 10 - 2 held")
+	assert.Equal(t, 0, e.buyerCount(t, "a", "u"))
+	assert.Equal(t, 0, e.buyerCount(t, "b", "u"))
+	assert.Equal(t, 1, e.buyerCount(t, "a", "w"))
+	assert.Equal(t, 2, e.buyerCount(t, "b", "w"))
+}
+
+// ─── recovery latency ────────────────────────────────────────────────────────
+
+// An entry seen live in one pass is due again before the next pass, so a release
+// lost afterwards is picked up by that next pass, not 30 minutes later. Only the
+// very first check (which production delays by two minutes) is moved by the test.
+func TestBuyerHolds_ShouldBeDueAtNextPass_WhenSeenLiveThenReleaseIsLost(t *testing.T) {
+	e := newRecoveryEnv(t)
+	ctx := context.Background()
+	e.seed(t, "tk", 10, 5)
+	require.NoError(t, e.reserve(t, rq("tk", "r1", "u", 2)))
+
+	// First check, after the creation delay: live, kept.
+	e.makeDue(t, "tk")
+	require.NoError(t, e.rec.Run(ctx))
+	e.requireState(t, 2, 0, 8, 2)
+
+	e.quotaHook.lose("release")
+	require.NoError(t, e.repo.ReleaseReservation(ctx, "r1"))
+	e.quotaHook.lose()
+	e.requireState(t, 0, 0, 8, 2) // stranded until the next pass looks
+
+	// Without forcing anything: it is due once one reconcile interval has passed.
+	got, err := e.quota.DueHolds(ctx, "tk", time.Now().Add(reconciler.DefaultInterval), 10)
+	require.NoError(t, err)
+	require.Len(t, got, 1, "an entry seen live must be due again within one interval")
+	got, err = e.quota.DueHolds(ctx, "tk", time.Now(), 10)
+	require.NoError(t, err)
+	assert.Empty(t, got, "and is not re-read before that")
+	assert.LessOrEqual(t, int64(repository.LiveHoldRecheckAfter), int64(reconciler.DefaultInterval))
+}
+
+// ─── scale with live entries ─────────────────────────────────────────────────
+
+// Several thousand live entries are all read, via batched ledger reads, in one
+// pass. Time per pass is logged.
+func TestBuyerHolds_ShouldCheckThousandsOfLiveEntries_InOnePass(t *testing.T) {
+	e := newRecoveryEnv(t)
+	ctx := context.Background()
+	const tickets, per = 5, 1000
+	var rows []any
+	for ti := 0; ti < tickets; ti++ {
+		tid := fmt.Sprintf("live-%d", ti)
+		e.seed(t, tid, 5000, 5000)
+		for i := 0; i < per; i++ {
+			tok := fmt.Sprintf("%s-tok-%d", tid, i)
+			rid := fmt.Sprintf("%s-r-%d", tid, i)
+			h := cache.Hold{Token: tok, TicketID: tid, UserID: fmt.Sprintf("u%d", i%50), ReservationID: rid, Quantity: 1}
+			require.NoError(t, e.quota.Reserve(ctx, h, 5000, time.Now().Add(-time.Second)))
+			rows = append(rows, bson.M{"_id": rid, "ticketId": tid, "userId": h.UserID, "quantity": int32(1),
+				"status": repository.ReservationStatusReserved, "holdToken": tok, "createdAt": time.Now(), "updatedAt": time.Now()})
+		}
+	}
+	_, err := e.resv.InsertMany(ctx, rows)
+	require.NoError(t, err)
+
+	for pass := 1; pass <= 2; pass++ {
+		e.makeDueAll(t, tickets)
+		start := time.Now()
+		require.NoError(t, e.rec.Run(ctx))
+		t.Logf("pass %d over %d live entries took %s", pass, tickets*per, time.Since(start))
+	}
+	for ti := 0; ti < tickets; ti++ {
+		assert.Equal(t, per, e.entries(t, fmt.Sprintf("live-%d", ti)), "live entries are all kept")
+	}
+}
+
+func (e *recoveryEnv) makeDueAll(t *testing.T, tickets int) {
+	t.Helper()
+	for ti := 0; ti < tickets; ti++ {
+		e.makeDue(t, fmt.Sprintf("live-%d", ti))
 	}
 }

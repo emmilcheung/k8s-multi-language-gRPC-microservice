@@ -362,8 +362,32 @@ func TestReconciler_Run_ShouldResumeBuyerHoldChecks_WhenPassRunsOutOfBudget(t *t
 	assert.Positive(t, sw.checked["t00"])
 	assert.Zero(t, sw.checked["t13"], "the first pass ran out of budget before the last tickets")
 
-	first := sw.checked["t00"]
 	require.NoError(t, r.Run(context.Background()))
 	assert.Positive(t, sw.checked["t13"], "the next pass reaches the tickets the first one skipped")
-	assert.Equal(t, first, sw.checked["t00"], "and does not start over at the front")
+	assert.Equal(t, 1000, sw.checked["t13"], "starting with them, before going back to the front")
+}
+
+// If the ticket a pass stopped at is gone (deleted or turned into a seated
+// ticket) by the next pass, buyer-entry checks start again from the first ticket
+// rather than being skipped.
+func TestReconciler_Run_ShouldRestartBuyerHoldChecks_WhenResumeTicketIsGone(t *testing.T) {
+	qm, rdb, cleanup := newTestRedisQuotaManager(t)
+	defer cleanup()
+
+	var tickets []*repository.Ticket
+	for i := 0; i < 14; i++ {
+		tickets = append(tickets, gaTicket(fmt.Sprintf("t%02d", i), 10, 0, 0))
+	}
+	repo := &stubTicketRepo{tickets: tickets}
+	sw := &hungrySweeper{checked: map[string]int{}}
+	r := reconciler.New(repo, sw, qm, rdb, 0, newTestLogger(t))
+
+	require.NoError(t, r.Run(context.Background()))
+	require.Zero(t, sw.checked["t13"])
+	first := sw.checked["t00"]
+
+	// t10 is where the pass stopped; remove it.
+	repo.tickets = append(append([]*repository.Ticket{}, tickets[:10]...), tickets[11:]...)
+	require.NoError(t, r.Run(context.Background()))
+	assert.Greater(t, sw.checked["t00"], first, "checks restart from the top instead of being skipped")
 }
