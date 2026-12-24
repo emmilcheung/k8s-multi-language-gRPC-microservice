@@ -95,7 +95,7 @@ def validate_policy(doc):
     name = f"NetworkPolicy {doc['metadata']['name']}"
     spec = doc["spec"]
     _only(spec, {"podSelector", "policyTypes", "ingress", "egress"}, f"{name} spec")
-    if set(spec.get("policyTypes", [])) - {"Ingress", "Egress"}:
+    if set(spec.get("policyTypes") or []) - {"Ingress", "Egress"}:
         raise Unevaluable(f"{name} spec.policyTypes: unsupported value {spec['policyTypes']}")
 
     def selector(sel, where):
@@ -128,8 +128,9 @@ def selects(policy_spec, pod_labels):
 def effective_policy(docs, pod_labels):
     """What Kubernetes enforces for a pod: policies are additive, so the pod gets
     the union of the rules of EVERY policy in its namespace that selects it, taking
-    a policy's ingress/egress rules only if its policyTypes list that direction
-    (a rule in an unlisted direction grants nothing). Returns one merged spec for
+    a policy's ingress/egress rules only if its effective policy types (see
+    policy_types: the Kubernetes default when policyTypes is missing, null or
+    empty) include that direction; a rule in any other direction grants nothing. Returns one merged spec for
     ingress_admits / egress_admits_to; a direction nothing covers merges to no
     rules, so named-policy assertions that it IS covered must stay."""
     merged = {"policyTypes": [], "ingress": [], "egress": []}
@@ -146,9 +147,9 @@ def effective_policy(docs, pod_labels):
 
 
 def policy_types(policy_spec):
-    """Kubernetes defaults an omitted policyTypes: Ingress always applies, Egress
-    only when the policy has egress rules."""
-    if "policyTypes" in policy_spec:
+    """Kubernetes defaults policyTypes whenever it is missing, null or empty:
+    Ingress always applies, Egress only when the policy has egress rules."""
+    if policy_spec.get("policyTypes"):
         return policy_spec["policyTypes"]
     return ["Ingress"] + (["Egress"] if policy_spec.get("egress") else [])
 
@@ -774,13 +775,20 @@ def self_test(release, docs, mesh_docs):
     check(expect_unevaluable(lambda: egress_admits_to({"egress": [{"to": [name_only], "ports": [{"port": "grpc"}]}]}, u, GRPC_PORT)),
           "self-test: named port in a policy is refused, not passed")
 
+    def refused(d, name):
+        try:
+            validate_policy(policy(d, name))
+        except Unevaluable as e:
+            return name in str(e)
+        return False
+
     # Additive policies: a second policy selecting the same pods must be judged too,
     # and its rules count only in a direction its policyTypes list.
-    def extra_policy(selected, direction, peer, types=None):
+    def extra_policy(selected, direction, peer, types=False):  # False: list just `direction`
         key = "from" if direction == "Ingress" else "to"
         return {"kind": "NetworkPolicy", "metadata": {"name": f"{release}-extra", "namespace": NAMESPACE},
                 "spec": {"podSelector": {"matchLabels": {"app.kubernetes.io/name": selected}},
-                         **({} if types == "default" else {"policyTypes": types or [direction]}),
+                         **({} if types == "default" else {"policyTypes": [direction] if types is False else types}),
                          direction.lower(): [{key: [peer]}]}}
 
     d = docs + [extra_policy("ticket-service", "Egress", name_only)]
@@ -799,11 +807,14 @@ def self_test(release, docs, mesh_docs):
               f"self-test: extra egress policy with a {label} peer is reported")
         check(reports(docs + [extra_policy("user-service", "Ingress", peer("ticket-service"))], "admits only this release's expected callers"),
               f"self-test: extra ingress policy with a {label} peer is reported")
-    # Omitted policyTypes defaults to Ingress (+ Egress when egress rules exist).
-    check(reports(docs + [extra_policy("ticket-service", "Egress", name_only, types="default")], "reaches only this release's user-service"),
-          "self-test: extra egress policy without policyTypes still counts")
-    check(reports(docs + [extra_policy("user-service", "Ingress", ticket_only, types="default")], "admits only this release's expected callers"),
-          "self-test: extra ingress policy without policyTypes still counts")
+    # Missing, null and empty policyTypes all default to Ingress (+ Egress when egress rules exist).
+    for form, types in (("without", "default"), ("with null", None), ("with empty", [])):
+        check(reports(docs + [extra_policy("ticket-service", "Egress", name_only, types=types)], "reaches only this release's user-service"),
+              f"self-test: extra egress policy {form} policyTypes still counts")
+        check(reports(docs + [extra_policy("user-service", "Ingress", ticket_only, types=types)], "admits only this release's expected callers"),
+              f"self-test: extra ingress policy {form} policyTypes still counts")
+        d = docs + [extra_policy("ticket-service", "Egress", name_only, types=types)]
+        check(not refused(d, f"{release}-extra"), f"self-test: policyTypes {form} is accepted by validation")
     check(covers({"ingress": []}, "Ingress") and not covers({"ingress": []}, "Egress") and covers({"egress": [{}]}, "Egress"),
           "self-test: omitted policyTypes defaults to Ingress, plus Egress when egress rules exist")
     d = copy.deepcopy(docs)
@@ -821,13 +832,6 @@ def self_test(release, docs, mesh_docs):
 
     # Policy-shape regressions: unsupported forms are refused up front, and a policy
     # that selects nothing or omits a direction from policyTypes is not a restriction.
-    def refused(d, name):
-        try:
-            validate_policy(policy(d, name))
-        except Unevaluable as e:
-            return name in str(e)
-        return False
-
     expr = [{"key": "app.kubernetes.io/name", "operator": "NotIn", "values": ["ticket-service"]}]
     d = copy.deepcopy(docs)
     policy(d, ticket)["spec"]["podSelector"]["matchExpressions"] = expr
