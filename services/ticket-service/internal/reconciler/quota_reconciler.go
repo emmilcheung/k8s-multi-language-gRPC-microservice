@@ -7,9 +7,11 @@
 //  3. Force-correct Redis availability keys whose value differs from the
 //     authoritative MongoDB value (quota - reserved - sold).
 //
-// Before each ticket's availability is recomputed, the entries behind its
-// per-buyer Redis counts are checked against the reservation ledger (see
-// MongoTicketRepository.RecoverBuyerHolds).
+// After availability has been recomputed for every ticket, the entries behind
+// the per-buyer Redis counts are checked against the reservation ledger (see
+// MongoTicketRepository.RecoverBuyerHolds). That recovery never changes
+// availability, so it does not have to run first, and the time it takes cannot
+// make the MongoDB values used for availability old.
 package reconciler
 
 import (
@@ -66,12 +68,13 @@ type BuyerHoldRecoverer interface {
 }
 
 const (
-	// holdBatch is how many entries one ticket check call examines.
-	holdBatch = 100
+	// holdBatch is how many entries one check call examines; their ledger rows
+	// are read with one query.
+	holdBatch = 200
 	// holdsPerTicket caps the entries examined per ticket in one pass.
-	holdsPerTicket = 500
+	holdsPerTicket = 1000
 	// holdsPerPass caps the entries examined in one pass over all tickets.
-	holdsPerPass = 5000
+	holdsPerPass = 10000
 )
 
 // Reconciler is a background worker that corrects Redis quota drift.
@@ -199,14 +202,10 @@ func (r *Reconciler) Run(ctx context.Context) error {
 	}
 
 	// ── Phase 2 & 3: paginate tickets and reconcile Redis ─────────────────────
-	// Buyer entries are checked per ticket just before that ticket's
-	// availability is recomputed, so a removed entry and the recomputed
-	// availability agree within the same pass.
-	holds, _ := r.sweeper.(BuyerHoldRecoverer)
-	budget := holdsPerPass
-	resumeAt := r.holdResume
-	waiting := resumeAt != ""
-	r.holdResume = ""
+	// Availability is recomputed first and without any slow work in between, so
+	// the MongoDB values written to Redis are as fresh as they always were.
+	// Buyer-entry recovery never changes availability, so it runs afterwards.
+	var gaTickets []string
 	var cursor string
 	for {
 		page, err := r.repo.FindAll(ctx, repository.PaginationParams{
@@ -222,19 +221,7 @@ func (r *Reconciler) Run(ctx context.Context) error {
 			if t.SeatingPlanID != "" {
 				continue
 			}
-
-			if waiting && t.ID == resumeAt {
-				waiting = false
-			}
-			if holds != nil && !waiting && budget > 0 {
-				budget -= r.recoverBuyerHolds(ctx, holds, t.ID, budget)
-				if budget <= 0 {
-					// Out of budget: the next pass resumes here, so tickets
-					// behind this one are not starved by it.
-					r.holdResume = t.ID
-				}
-			}
-
+			gaTickets = append(gaTickets, t.ID)
 			available := t.Quota - t.Reserved - t.Sold
 			r.reconcileTicket(ctx, t.ID, available)
 		}
@@ -247,7 +234,38 @@ func (r *Reconciler) Run(ctx context.Context) error {
 		cursor = repository.EncodeCursor(last.CreatedAt, last.ID)
 	}
 
+	// ── Phase 4: check the per-buyer entries against the ledger ───────────────
+	if holds, ok := r.sweeper.(BuyerHoldRecoverer); ok {
+		r.recoverAllBuyerHolds(ctx, holds, gaTickets)
+	}
 	return nil
+}
+
+// recoverAllBuyerHolds checks due entries ticket by ticket within the pass
+// budget. It starts at the ticket where the previous pass ran out of budget (or
+// at the first ticket if that one no longer exists), so a ticket with a lot of
+// due entries cannot starve the ones behind it.
+func (r *Reconciler) recoverAllBuyerHolds(ctx context.Context, holds BuyerHoldRecoverer, tickets []string) {
+	start := 0
+	for i, id := range tickets {
+		if id == r.holdResume {
+			start = i
+			break
+		}
+	}
+	r.holdResume = ""
+	budget := holdsPerPass
+	for n := 0; n < len(tickets); n++ {
+		if ctx.Err() != nil {
+			return
+		}
+		id := tickets[(start+n)%len(tickets)]
+		if budget <= 0 {
+			r.holdResume = id
+			return
+		}
+		budget -= r.recoverBuyerHolds(ctx, holds, id, budget)
+	}
 }
 
 // recoverBuyerHolds examines one ticket's due entries, up to the ticket and pass
