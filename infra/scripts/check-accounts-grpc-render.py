@@ -160,12 +160,24 @@ def check_accounts(overlay, release, expect_no_policy, docs):
         for caller in CALLERS:
             check(ingress_admits(user_np, {"app.kubernetes.io/name": caller, "app.kubernetes.io/instance": release}, GRPC_PORT),
                   f"user-service ingress admits {caller} on TCP {GRPC_PORT}")
+            # Ingress judged alone: the caller's own egress must not be what saves us.
+            check(not ingress_admits(user_np, {"app.kubernetes.io/name": caller, "app.kubernetes.io/instance": f"{release}-other"}, GRPC_PORT),
+                  f"user-service ingress denies another release's {caller} on TCP {GRPC_PORT}")
+            check(not ingress_admits(user_np, {"app.kubernetes.io/name": caller, "app.kubernetes.io/instance": release}, GRPC_PORT + 1),
+                  f"user-service ingress denies {caller} on wrong TCP {GRPC_PORT + 1}")
+        check(not ingress_admits(user_np, {"app.kubernetes.io/name": "payment-service", "app.kubernetes.io/instance": release}, GRPC_PORT),
+              f"user-service ingress denies an unrelated pod on TCP {GRPC_PORT}")
     for caller in CALLERS:
         np_ = policies.get(f"{release}-{caller}")
         check(np_ is not None, f"{caller} NetworkPolicy renders")
         if np_:
             check(egress_admits_to(np_, {"app.kubernetes.io/name": "user-service", "app.kubernetes.io/instance": release}, GRPC_PORT),
                   f"{caller} egress admits user-service on TCP {GRPC_PORT}")
+            # Egress judged alone: user-service's own ingress must not be what saves us.
+            check(not egress_admits_to(np_, {"app.kubernetes.io/name": "user-service", "app.kubernetes.io/instance": f"{release}-other"}, GRPC_PORT),
+                  f"{caller} egress denies another release's user-service on TCP {GRPC_PORT}")
+            check(not egress_admits_to(np_, {"app.kubernetes.io/name": "user-service", "app.kubernetes.io/instance": release}, GRPC_PORT + 1),
+                  f"{caller} egress denies user-service on wrong TCP {GRPC_PORT + 1}")
 
 
 def check_router(overlay, release, expect_no_policy, docs):
