@@ -256,8 +256,8 @@ func (s *TicketGrpcServer) ReserveQuota(ctx context.Context, req *v1.ReserveQuot
 
 // remainingAfterReserve returns the ticket's remaining quota after a reservation
 // that is known to be live. The ticket read before the create does not include
-// it (and may come from the cache), so the ticket is read again, bypassing the cache; if that read fails, fallback is used so the
-// call still answers success.
+// it (and may come from the cache), so the ticket is read again, bypassing the
+// cache; if that read fails, fallback is used so the call still answers success.
 func (s *TicketGrpcServer) remainingAfterReserve(ctx context.Context, ticket *repository.Ticket, fallback int32) int32 {
 	if updated, err := s.repo.FindByIDUncached(ctx, ticket.ID); err == nil {
 		return int32(updated.Quota - updated.Reserved - updated.Sold)

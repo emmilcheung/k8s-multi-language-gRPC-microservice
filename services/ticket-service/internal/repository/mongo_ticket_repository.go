@@ -748,11 +748,13 @@ func (r *MongoTicketRepository) Create(ctx context.Context, t *Ticket) error {
 	return nil
 }
 
-// FindByID retrieves a ticket by its UUID string ID.
+// FindByIDUncached reads straight from MongoDB, like FindByID, so callers can
+// bypass a caching wrapper around the repository.
 func (r *MongoTicketRepository) FindByIDUncached(ctx context.Context, id string) (*Ticket, error) {
 	return r.FindByID(ctx, id)
 }
 
+// FindByID retrieves a ticket by its UUID string ID.
 func (r *MongoTicketRepository) FindByID(ctx context.Context, id string) (*Ticket, error) {
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
