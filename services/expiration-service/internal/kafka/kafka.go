@@ -3,7 +3,9 @@ package kafka
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"regexp"
 	"time"
 
 	confluent "github.com/confluentinc/confluent-kafka-go/v2/kafka"
@@ -16,9 +18,6 @@ const TopicOrderCreated = "orders.order.created"
 
 // TopicExpirationComplete is the topic this service produces to.
 const TopicExpirationComplete = "expiration.order.expiration_complete"
-
-// TopicExpirationCompleteDLQ is the dead-letter topic for failed expiration events.
-const TopicExpirationCompleteDLQ = "expiration.order.expiration_complete.dlq"
 
 // CloudEvent is the CloudEvents v1.0 envelope used for all Kafka events.
 type CloudEvent struct {
@@ -40,6 +39,23 @@ type OrderCreatedData struct {
 	TicketPrice float64 `json:"ticketPrice"`
 	ExpiresAt   string  `json:"expiresAt"` // ISO-8601
 	Version     int     `json:"version"`
+}
+
+// expiresAtShape is the form of expiresAt. time.Parse alone also accepts offsets
+// that do not exist, one-digit hours and a comma before the fraction. The offset
+// limit is Java's, 18:00.
+var expiresAtShape = regexp.MustCompile(`^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2}(\.\d{1,9})?)?(Z|[+-]((0\d|1[0-7]):[0-5]\d|18:00))$`)
+
+// Expiry reads expiresAt, which order-service writes with Java's
+// OffsetDateTime.toString(): that omits the seconds when they are zero.
+func (d OrderCreatedData) Expiry() (time.Time, error) {
+	for _, layout := range []string{time.RFC3339, "2006-01-02T15:04Z07:00"} {
+		if at, err := time.Parse(layout, d.ExpiresAt); err == nil && expiresAtShape.MatchString(d.ExpiresAt) {
+			return at, nil
+		}
+	}
+	// The parse error quotes the value, which must not reach the logs.
+	return time.Time{}, errors.New("malformed event: expiresAt is not an ISO 8601 date-time")
 }
 
 // ExpirationCompleteData is the domain payload of the expiration.order.expiration_complete event.
@@ -152,21 +168,23 @@ func (p *Producer) PublishExpirationComplete(ctx context.Context, orderID string
 	}
 }
 
-// PublishToDLQ routes a failed raw Kafka message to the dead-letter topic.
+// PublishToDLQ routes a failed raw Kafka message to <sourceTopic>.dlq.
 // Headers carry the source topic and the error that caused the failure for observability.
-func (p *Producer) PublishToDLQ(ctx context.Context, sourceTopic string, key, payload []byte, sourceHeaders []confluent.Header, processingErr error) error {
-	dlqTopic := TopicExpirationCompleteDLQ
+func (p *Producer) PublishToDLQ(ctx context.Context, source *confluent.Message, processingErr error) error {
+	sourceTopic := *source.TopicPartition.Topic
+	dlqTopic := sourceTopic + ".dlq"
 	spanCtx, span, _ := startKafkaProducerSpan(ctx, dlqTopic)
 	defer span.End()
 
 	p.log.Error("routing message to DLQ",
 		zap.String("sourceTopic", sourceTopic),
 		zap.String("dlqTopic", dlqTopic),
-		zap.String("key", string(key)),
+		zap.Int32("partition", source.TopicPartition.Partition),
+		zap.Int64("offset", int64(source.TopicPartition.Offset)),
 		zap.Error(processingErr),
 	)
 
-	headers := append([]confluent.Header{}, sourceHeaders...)
+	headers := append([]confluent.Header{}, source.Headers...)
 	headers = append(headers,
 		confluent.Header{Key: "x-dlq-source-topic", Value: []byte(sourceTopic)},
 		confluent.Header{Key: "x-dlq-error", Value: []byte(processingErr.Error())},
@@ -176,8 +194,8 @@ func (p *Producer) PublishToDLQ(ctx context.Context, sourceTopic string, key, pa
 	deliveryChan := make(chan confluent.Event, 1)
 	err := p.p.Produce(&confluent.Message{
 		TopicPartition: confluent.TopicPartition{Topic: &dlqTopic, Partition: confluent.PartitionAny},
-		Key:            key,
-		Value:          payload,
+		Key:            source.Key,
+		Value:          source.Value,
 		Headers:        headers,
 	}, deliveryChan)
 	if err != nil {

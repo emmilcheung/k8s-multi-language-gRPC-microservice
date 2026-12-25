@@ -99,20 +99,18 @@ func (s *IssuanceService) OnOrderCompleted(ctx context.Context, data kafka.Order
 		span.End()
 	}()
 
+	// These errors reach the logs and x-dlq-error, so they name fields, never values.
 	if data.OrderID == "" || data.TicketID == "" {
-		return fmt.Errorf("issuance: malformed event: orderId and ticketId are required (orderID=%q ticketID=%q)",
-			data.OrderID, data.TicketID)
+		return fmt.Errorf("issuance: %w: orderId and ticketId are required", kafka.ErrMalformedEvent)
 	}
 	if strings.TrimSpace(data.UserID) == "" {
-		return fmt.Errorf("issuance: malformed event: userId is required (orderID=%q ticketID=%q)",
-			data.OrderID, data.TicketID)
+		return fmt.Errorf("issuance: %w: userId is required", kafka.ErrMalformedEvent)
 	}
 	normalizedSeatIDs := make([]string, len(data.SeatIDs))
 	for i, seatID := range data.SeatIDs {
-		normalizedSeatID := strings.TrimSpace(seatID)
+		normalizedSeatID := canonicalID(strings.TrimSpace(seatID))
 		if normalizedSeatID == "" {
-			return fmt.Errorf("issuance: malformed event: seated orders require non-blank seatIds (orderID=%q ticketID=%q)",
-				data.OrderID, data.TicketID)
+			return fmt.Errorf("issuance: %w: seated orders require non-blank seatIds", kafka.ErrMalformedEvent)
 		}
 		normalizedSeatIDs[i] = normalizedSeatID
 	}
@@ -120,16 +118,20 @@ func (s *IssuanceService) OnOrderCompleted(ctx context.Context, data kafka.Order
 		seen := make(map[string]struct{}, len(normalizedSeatIDs))
 		for _, seatID := range normalizedSeatIDs {
 			if _, ok := seen[seatID]; ok {
-				return fmt.Errorf("issuance: malformed event: duplicate seatIds (orderID=%q ticketID=%q seatID=%q)",
-					data.OrderID, data.TicketID, seatID)
+				return fmt.Errorf("issuance: %w: duplicate seatIds", kafka.ErrMalformedEvent)
 			}
 			seen[seatID] = struct{}{}
 		}
 	}
 	if len(data.SeatIDs) == 0 && data.Quantity < 1 {
-		return fmt.Errorf("issuance: malformed event: GA orders require quantity >= 1 when seatIds are empty (orderID=%q ticketID=%q quantity=%d)",
-			data.OrderID, data.TicketID, data.Quantity)
+		return fmt.Errorf("issuance: %w: GA orders require quantity >= 1 when seatIds are empty", kafka.ErrMalformedEvent)
 	}
+
+	// The issuance key is compared as text, so one order must always spell it
+	// the same way. order-service already writes this form.
+	data.OrderID = canonicalID(data.OrderID)
+	data.TicketID = canonicalID(data.TicketID)
+	data.UserID = canonicalID(data.UserID)
 
 	// eventId derivation: see struct-level NOTE above.
 	eventID := data.TicketID
@@ -149,6 +151,16 @@ func (s *IssuanceService) OnOrderCompleted(ctx context.Context, data kafka.Order
 		}
 	}
 	return nil
+}
+
+// canonicalID returns a UUID in its lower-case hyphenated form, whichever
+// spelling it arrived in. Anything else is returned unchanged.
+func canonicalID(id string) string {
+	parsed, err := uuid.Parse(id)
+	if err != nil {
+		return id
+	}
+	return parsed.String()
 }
 
 // admissionUnit represents a single admission slot to be credentialed.

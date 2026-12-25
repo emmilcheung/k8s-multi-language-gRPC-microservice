@@ -3,12 +3,15 @@ package kafka
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"math"
 	"math/rand"
 	"strings"
 	"time"
 
 	confluent "github.com/confluentinc/confluent-kafka-go/v2/kafka"
+	"github.com/google/uuid"
 	"go.uber.org/zap"
 )
 
@@ -17,12 +20,16 @@ import (
 type kafkaReader interface {
 	ReadMessage(timeout time.Duration) (*confluent.Message, error)
 	CommitMessage(msg *confluent.Message) ([]confluent.TopicPartition, error)
+	partitionController
 }
 
-// dlqPublisher publishes raw bytes to a dead-letter topic.
+// dlqPublisher copies a record that cannot be processed to its dead-letter topic.
 type dlqPublisher interface {
-	Publish(topic string, key, value []byte) error
+	PublishToDLQ(source *confluent.Message, processingErr error) error
 }
+
+// ErrMalformedEvent marks a record that no retry can fix.
+var ErrMalformedEvent = errors.New("malformed event")
 
 const (
 	maxRetries     = 3
@@ -52,6 +59,37 @@ type OrderCompletedData struct {
 	// SeatIDs is non-empty for seated orders; one credential is issued per seat.
 	// For GA orders SeatIDs is empty and one credential is issued per Quantity unit.
 	SeatIDs []string `json:"seatIds"`
+}
+
+// validate rejects a record that no retry can fix. reservationId is not checked
+// because this service does not use it. The error names the field only, never
+// the value.
+func (d OrderCompletedData) validate() error {
+	// order-service holds quantity in a 32-bit int. Far larger values cannot even
+	// be allocated for and would crash the consumer on every read.
+	if d.Quantity > math.MaxInt32 {
+		return fmt.Errorf("%w: quantity is out of range", ErrMalformedEvent)
+	}
+	for _, id := range []struct{ field, value string }{
+		{"orderId", d.OrderID}, {"ticketId", d.TicketID}, {"userId", d.UserID},
+	} {
+		if !isUUID(id.value) {
+			return fmt.Errorf("%w: %s is not a UUID", ErrMalformedEvent, id.field)
+		}
+	}
+	for _, seatID := range d.SeatIDs {
+		if !isUUID(seatID) {
+			return fmt.Errorf("%w: seatIds has an entry that is not a UUID", ErrMalformedEvent)
+		}
+	}
+	return nil
+}
+
+// isUUID reports whether s is a UUID in the 36-character form order-service
+// writes. uuid.Parse alone also accepts wrappers it does not check.
+func isUUID(s string) bool {
+	_, err := uuid.Parse(s)
+	return len(s) == 36 && err == nil
 }
 
 // OrderEventHandler is implemented by the service layer to process completed order events.
@@ -127,6 +165,7 @@ func (c *OrderConsumer) Start(ctx context.Context) {
 // loop is the consume-process-commit cycle. Extracted to allow unit testing
 // against the kafkaReader interface without a real broker.
 func (c *OrderConsumer) loop(ctx context.Context, reader kafkaReader) {
+	held := heldPartitions{}
 	for {
 		select {
 		case <-ctx.Done():
@@ -135,6 +174,7 @@ func (c *OrderConsumer) loop(ctx context.Context, reader kafkaReader) {
 		default:
 		}
 
+		held.release(reader, c.log)
 		msg, err := reader.ReadMessage(100 * time.Millisecond)
 		if err != nil {
 			if kafkaErr, ok := err.(confluent.Error); ok && kafkaErr.Code() == confluent.ErrTimedOut {
@@ -145,15 +185,27 @@ func (c *OrderConsumer) loop(ctx context.Context, reader kafkaReader) {
 		}
 
 		if processErr := c.processMessage(ctx, msg); processErr != nil {
+			// A shutdown cut the retries short: leave the record for the next run.
+			if ctx.Err() != nil {
+				continue
+			}
 			c.log.Error("kafka consumer: processing failed, sending to DLQ",
 				zap.Error(processErr),
 				zap.String("topic", *msg.TopicPartition.Topic),
+				zap.Int32("partition", msg.TopicPartition.Partition),
+				zap.Int64("offset", int64(msg.TopicPartition.Offset)),
 			)
-			if dlqErr := c.producer.Publish(TopicOrderCompletedDLQ, msg.Key, msg.Value); dlqErr != nil {
-				c.log.Error("kafka consumer: DLQ publish failed, not committing offset", zap.Error(dlqErr))
-				continue // do not commit — offset will be redelivered
+			if dlqErr := c.producer.PublishToDLQ(msg, processErr); dlqErr != nil {
+				c.log.Error("kafka consumer: DLQ publish failed, record will be read again", zap.Error(dlqErr),
+					zap.String("topic", *msg.TopicPartition.Topic),
+					zap.Int32("partition", msg.TopicPartition.Partition),
+					zap.Int64("offset", int64(msg.TopicPartition.Offset)),
+				)
+				held.hold(reader, msg, c.log)
+				continue
 			}
 		}
+		held.forget(msg.TopicPartition)
 
 		if _, commitErr := reader.CommitMessage(msg); commitErr != nil {
 			c.log.Error("kafka consumer: commit failed", zap.Error(commitErr))
@@ -164,12 +216,17 @@ func (c *OrderConsumer) loop(ctx context.Context, reader kafkaReader) {
 func (c *OrderConsumer) processMessage(ctx context.Context, msg *confluent.Message) error {
 	var envelope CloudEvent
 	if err := json.Unmarshal(msg.Value, &envelope); err != nil {
-		return fmt.Errorf("unmarshal cloud event: %w", err)
+		// The decoder's error can quote the payload, so it is not passed on.
+		return errors.New("unmarshal cloud event: invalid JSON or field type")
 	}
 
 	var data OrderCompletedData
 	if err := json.Unmarshal(envelope.Data, &data); err != nil {
-		return fmt.Errorf("unmarshal order completed data: %w", err)
+		return errors.New("unmarshal order completed data: invalid JSON or field type")
+	}
+	// Checked before the handler, whose errors and logs quote these ids.
+	if err := data.validate(); err != nil {
+		return err
 	}
 
 	var lastErr error
@@ -185,6 +242,9 @@ func (c *OrderConsumer) processMessage(ctx context.Context, msg *confluent.Messa
 			delay = min(delay*2, maxRetryDelay)
 		}
 		if err := c.handler.OnOrderCompleted(ctx, data); err != nil {
+			if errors.Is(err, ErrMalformedEvent) {
+				return fmt.Errorf("kafka consumer: %w", err)
+			}
 			lastErr = err
 			c.log.Warn("kafka consumer: handler error, retrying",
 				zap.Error(err),

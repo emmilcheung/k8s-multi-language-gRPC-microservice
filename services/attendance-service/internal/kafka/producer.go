@@ -30,6 +30,9 @@ func NewProducer(brokers []string, log *zap.Logger, security ...SecurityConfig) 
 		"bootstrap.servers":  strings.Join(brokers, ","),
 		"acks":               "all",
 		"enable.idempotence": true,
+		// Bounds a publish, so that a failing .dlq cannot hold the consumer
+		// past its poll interval (librdkafka waits 5 minutes by default).
+		"message.timeout.ms": 10000,
 	}
 	sec := SecurityConfig{SecurityProtocol: "PLAINTEXT"}
 	if len(security) > 0 {
@@ -56,11 +59,28 @@ func (p *Producer) Close() {
 
 // Publish sends a raw message to the given topic.
 func (p *Producer) Publish(topic string, key, value []byte) error {
+	return p.produce(topic, key, value, nil)
+}
+
+// PublishToDLQ copies a record to <its topic>.dlq with its key, value and
+// headers, adding the source topic and the error that caused the failure.
+func (p *Producer) PublishToDLQ(source *confluent.Message, processingErr error) error {
+	topic := *source.TopicPartition.Topic
+	headers := append([]confluent.Header{}, source.Headers...)
+	headers = append(headers,
+		confluent.Header{Key: "x-dlq-source-topic", Value: []byte(topic)},
+		confluent.Header{Key: "x-dlq-error", Value: []byte(processingErr.Error())},
+	)
+	return p.produce(topic+".dlq", source.Key, source.Value, headers)
+}
+
+func (p *Producer) produce(topic string, key, value []byte, headers []confluent.Header) error {
 	deliveryChan := make(chan confluent.Event, 1)
 	err := p.p.Produce(&confluent.Message{
 		TopicPartition: confluent.TopicPartition{Topic: &topic, Partition: confluent.PartitionAny},
 		Key:            key,
 		Value:          value,
+		Headers:        headers,
 		Timestamp:      time.Now(),
 	}, deliveryChan)
 	if err != nil {

@@ -3,7 +3,7 @@ package integration_test
 // consumer_dlq_integration_test.go
 //
 // Verifies that when the Consumer's handler fails on every attempt, the raw message
-// is routed to TopicExpirationCompleteDLQ and the offset is committed.
+// is routed to orders.order.created.dlq and the offset is committed.
 
 import (
 	"context"
@@ -62,7 +62,7 @@ func startKafkaDLQ(t *testing.T) (brokers string, cleanup func()) {
 
 // TestConsumer_FailedMessageRoutedToDLQ verifies that:
 // when the OrderCreatedHandler fails on all 3 attempts, the message is routed to
-// TopicExpirationCompleteDLQ with the correct headers and the offset is committed.
+// orders.order.created.dlq with the correct headers and the offset is committed.
 func TestConsumer_FailedMessageRoutedToDLQ(t *testing.T) {
 	brokers, cleanupKafka := startKafkaDLQ(t)
 	defer cleanupKafka()
@@ -87,7 +87,7 @@ func TestConsumer_FailedMessageRoutedToDLQ(t *testing.T) {
 	require.NoError(t, err)
 	defer rawProducer.Close()
 
-	orderID := "exp-dlq-test-order-001"
+	orderID := "00000000-0000-4000-8000-000000000101"
 	expiresAt := time.Now().Add(10 * time.Minute).UTC().Format(time.RFC3339)
 
 	innerData, err := json.Marshal(map[string]interface{}{
@@ -130,7 +130,7 @@ func TestConsumer_FailedMessageRoutedToDLQ(t *testing.T) {
 	})
 	require.NoError(t, err)
 	defer dlqConsumer.Close() //nolint:errcheck
-	require.NoError(t, dlqConsumer.Subscribe(appkafka.TopicExpirationCompleteDLQ, nil))
+	require.NoError(t, dlqConsumer.Subscribe(appkafka.TopicOrderCreated+".dlq", nil))
 
 	// Run the consumer with a handler that always fails — drives retries to exhaustion.
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
@@ -169,7 +169,7 @@ func TestConsumer_FailedMessageRoutedToDLQ(t *testing.T) {
 	}
 
 	require.NotNil(t, dlqMsg, "expected message to appear on DLQ topic %q within 30 seconds",
-		appkafka.TopicExpirationCompleteDLQ)
+		appkafka.TopicOrderCreated+".dlq")
 	assert.Equal(t, envelope, dlqMsg.Value, "DLQ message payload should be the original unmodified bytes")
 	assert.Equal(t, []byte(orderID), dlqMsg.Key)
 

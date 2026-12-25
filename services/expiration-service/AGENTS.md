@@ -8,14 +8,14 @@
 
 | Field | Value |
 |---|---|
-| **Role** | Order expiration — schedules delayed jobs; emits `expiration.order.expired` events when order TTLs elapse |
+| **Role** | Order expiration — schedules delayed jobs; emits `expiration.order.expiration_complete` events when order TTLs elapse |
 | **Language** | Go 1.25+ |
 | **Framework** | Echo v4 (HTTP health/metrics) |
 | **Module** | `github.com/acme/expiration-service` |
 | **Test tooling** | `testify` + `testcontainers-go` |
 | **Queue / scheduler** | `asynq` (backed by Redis) |
 | **Cache / queue store** | Redis (`go-redis/v9`) |
-| **Messaging** | Kafka producer (`confluent-kafka-go/v2`) |
+| **Messaging** | Kafka consumer (`orders.order.created`) and producer (`confluent-kafka-go/v2`) |
 | **HTTP port** | Internal (health/metrics only — no public API) |
 
 ---
@@ -86,9 +86,17 @@ Same general Go conventions as the Go services — see [ticket-service AGENTS.md
 
 ---
 
+## Kafka — Consumer Rules
+
+- Topic consumed: `orders.order.created`; consumer group `expiration-service`.
+- Manual commit: only after the expiration is scheduled, or after `orders.order.created.dlq` has accepted the record. See [§04](../../docs/04-asynchronous-messaging.md#consumer-rules).
+- A record that does not decode, or whose `orderId` is not a UUID or `expiresAt` not a date-time with a real offset, is dead-lettered without retries, and its values are not logged. Dead-letter logs carry topic, partition and offset, never the key.
+
+---
+
 ## Kafka — Producer Rules
 
-- Topic produced: `expiration.order.expired`.
+- Topic produced: `expiration.order.expiration_complete`.
 - Partition key = `orderId`.
 - Producer config: `acks=all`, `enable.idempotence=true`.
 - CloudEvents v1.0 envelope on every message.

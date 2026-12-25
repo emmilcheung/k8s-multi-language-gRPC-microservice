@@ -22,6 +22,7 @@ type fakeReader struct {
 	messages  []*confluent.Message
 	pos       int
 	committed int
+	settled   func() // called once the loop has decided the record's fate
 }
 
 func (f *fakeReader) ReadMessage(_ time.Duration) (*confluent.Message, error) {
@@ -35,18 +36,32 @@ func (f *fakeReader) ReadMessage(_ time.Duration) (*confluent.Message, error) {
 	return msg, nil
 }
 
+func (f *fakeReader) Assignment() ([]confluent.TopicPartition, error) { return nil, nil }
+func (f *fakeReader) Pause(_ []confluent.TopicPartition) error        { return nil }
+func (f *fakeReader) Resume(_ []confluent.TopicPartition) error       { return nil }
+func (f *fakeReader) SeekPartitions(p []confluent.TopicPartition) ([]confluent.TopicPartition, error) {
+	return p, nil
+}
+
 func (f *fakeReader) CommitMessage(_ *confluent.Message) ([]confluent.TopicPartition, error) {
 	f.committed++
+	if f.settled != nil {
+		f.settled()
+	}
 	return nil, nil
 }
 
 type fakePublisher struct {
 	err       error
 	published int
+	failed    func() // called after a failed publish
 }
 
-func (p *fakePublisher) Publish(_ string, _, _ []byte) error {
+func (p *fakePublisher) PublishToDLQ(_ *confluent.Message, _ error) error {
 	p.published++
+	if p.err != nil && p.failed != nil {
+		p.failed()
+	}
 	return p.err
 }
 
@@ -90,9 +105,9 @@ func (h *validatingFakeHandler) OnOrderCompleted(_ context.Context, data OrderCo
 func buildMessage(t *testing.T) *confluent.Message {
 	t.Helper()
 	return buildMessageWithData(t, OrderCompletedData{
-		OrderID:  "order-1",
-		UserID:   "user-1",
-		TicketID: "ticket-1",
+		OrderID:  "00000000-0000-4000-8000-000000000001",
+		UserID:   "00000000-0000-4000-8000-000000000002",
+		TicketID: "00000000-0000-4000-8000-000000000003",
 	})
 }
 
@@ -154,6 +169,16 @@ func newConsumer(t *testing.T, h OrderEventHandler, p dlqPublisher) *OrderConsum
 	return c
 }
 
+// runUntilSettled runs the loop until it commits or fails to dead-letter. The
+// limit is far above the retry back-off, which shutting down must not cut short
+// here: a record interrupted by shutdown is neither published nor committed.
+func runUntilSettled(c *OrderConsumer, reader *fakeReader, pub *fakePublisher) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	reader.settled, pub.failed = cancel, cancel
+	c.loop(ctx, reader)
+}
+
 // ---------------------------------------------------------------------------
 // Issue 1a: no commit when DLQ publish fails
 // ---------------------------------------------------------------------------
@@ -166,9 +191,7 @@ func TestLoop_NoDLQ_NoCommit_WhenDLQPublishFails(t *testing.T) {
 	c := newConsumer(t, h, pub)
 
 	// Give the loop enough time to process the one message, then cancel.
-	ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
-	defer cancel()
-	c.loop(ctx, reader)
+	runUntilSettled(c, reader, pub)
 
 	assert.Equal(t, 1, pub.published, "expected exactly one DLQ publish attempt")
 	assert.Equal(t, 0, reader.committed, "offset must NOT be committed when DLQ publish fails")
@@ -185,9 +208,7 @@ func TestLoop_CommitsOffset_AfterSuccessfulProcessing(t *testing.T) {
 
 	c := newConsumer(t, h, pub)
 
-	ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
-	defer cancel()
-	c.loop(ctx, reader)
+	runUntilSettled(c, reader, pub)
 
 	assert.Equal(t, 0, pub.published, "DLQ must not be published on success")
 	assert.Equal(t, 1, reader.committed, "offset must be committed after successful processing")
@@ -204,9 +225,7 @@ func TestLoop_CommitsOffset_WhenProcessingFailsButDLQSucceeds(t *testing.T) {
 
 	c := newConsumer(t, h, pub)
 
-	ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
-	defer cancel()
-	c.loop(ctx, reader)
+	runUntilSettled(c, reader, pub)
 
 	assert.Equal(t, 1, pub.published, "DLQ must be published once")
 	assert.Equal(t, 1, reader.committed, "offset must be committed after successful DLQ forward")
@@ -223,9 +242,7 @@ func TestLoop_CommitsOffset_WhenEnvelopeJSONIsMalformed(t *testing.T) {
 
 	c := newConsumer(t, h, pub)
 
-	ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
-	defer cancel()
-	c.loop(ctx, reader)
+	runUntilSettled(c, reader, pub)
 
 	assert.Equal(t, 1, pub.published, "malformed envelope must be published to DLQ once")
 	assert.Equal(t, 1, reader.committed, "offset must be committed after DLQ forward")
@@ -243,9 +260,7 @@ func TestLoop_CommitsOffset_WhenDataJSONIsInvalid(t *testing.T) {
 
 	c := newConsumer(t, h, pub)
 
-	ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
-	defer cancel()
-	c.loop(ctx, reader)
+	runUntilSettled(c, reader, pub)
 
 	assert.Equal(t, 1, pub.published, "malformed data must be published to DLQ once")
 	assert.Equal(t, 1, reader.committed, "offset must be committed after DLQ forward")
@@ -264,13 +279,11 @@ func TestLoop_CommitsOffset_WhenDataIsIncompleteButValidJSON(t *testing.T) {
 
 	c := newConsumer(t, h, pub)
 
-	ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
-	defer cancel()
-	c.loop(ctx, reader)
+	runUntilSettled(c, reader, pub)
 
 	assert.Equal(t, 1, pub.published, "incomplete payload must be published to DLQ once")
 	assert.Equal(t, 1, reader.committed, "offset must be committed after DLQ forward")
-	assert.Equal(t, 1, h.calls, "handler must be called for syntactically valid data")
+	assert.Equal(t, 0, h.calls, "a record without its identifiers can never succeed, so it is not retried")
 }
 
 // ---------------------------------------------------------------------------

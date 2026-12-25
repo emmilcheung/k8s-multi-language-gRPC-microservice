@@ -96,9 +96,9 @@ func main() {
 	consumerCtx, cancelConsumer := context.WithCancel(context.Background())
 	go func() {
 		consumer.Start(consumerCtx, func(ctx context.Context, data appkafka.OrderCreatedData) error {
-			expiresAt, err := time.Parse(time.RFC3339, data.ExpiresAt)
+			expiresAt, err := data.Expiry()
 			if err != nil {
-				return fmt.Errorf("parse expiresAt %q: %w", data.ExpiresAt, err)
+				return err
 			}
 			return sched.ScheduleExpiration(ctx, data.OrderID, expiresAt)
 		})

@@ -4,13 +4,17 @@ package kafka
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math/rand"
 	"strings"
 	"time"
 
 	"github.com/confluentinc/confluent-kafka-go/v2/kafka"
+	"github.com/google/uuid"
 	"go.uber.org/zap"
+
+	"github.com/acme/venue-service/internal/repository"
 )
 
 const (
@@ -60,6 +64,9 @@ func NewProducer(brokers []string, log *zap.Logger, security ...SecurityConfig) 
 		"bootstrap.servers":  strings.Join(brokers, ","),
 		"acks":               "all",
 		"enable.idempotence": true,
+		// Bounds a publish, so that a failing .dlq cannot hold the consumer
+		// past its poll interval (librdkafka waits 5 minutes by default).
+		"message.timeout.ms": 10000,
 	}
 	if err := firstSecurityConfig(security).Apply(configMap); err != nil {
 		return nil, fmt.Errorf("configure kafka producer security: %w", err)
@@ -84,7 +91,8 @@ func (p *Producer) Close() {
 // PublishToDLQ routes a failed raw Kafka message to the appropriate dead-letter topic.
 // The DLQ topic name is derived by appending ".dlq" to the source topic.
 // The raw message bytes are forwarded unchanged so the DLQ consumer can inspect the original payload.
-func (p *Producer) PublishToDLQ(ctx context.Context, sourceTopic string, key, payload []byte, sourceHeaders []kafka.Header, processingErr error) error {
+func (p *Producer) PublishToDLQ(ctx context.Context, source *kafka.Message, processingErr error) error {
+	sourceTopic := *source.TopicPartition.Topic
 	dlqTopic := sourceTopic + ".dlq"
 	spanCtx, span, _ := startKafkaProducerSpan(ctx, dlqTopic)
 	defer span.End()
@@ -92,11 +100,12 @@ func (p *Producer) PublishToDLQ(ctx context.Context, sourceTopic string, key, pa
 	p.log.Error("routing message to DLQ",
 		zap.String("sourceTopic", sourceTopic),
 		zap.String("dlqTopic", dlqTopic),
-		zap.String("key", string(key)),
+		zap.Int32("partition", source.TopicPartition.Partition),
+		zap.Int64("offset", int64(source.TopicPartition.Offset)),
 		zap.Error(processingErr),
 	)
 
-	headers := append([]kafka.Header{}, sourceHeaders...)
+	headers := append([]kafka.Header{}, source.Headers...)
 	headers = append(headers,
 		kafka.Header{Key: "x-dlq-source-topic", Value: []byte(sourceTopic)},
 		kafka.Header{Key: "x-dlq-error", Value: []byte(processingErr.Error())},
@@ -106,8 +115,8 @@ func (p *Producer) PublishToDLQ(ctx context.Context, sourceTopic string, key, pa
 	deliveryChan := make(chan kafka.Event, 1)
 	err := p.p.Produce(&kafka.Message{
 		TopicPartition: kafka.TopicPartition{Topic: &dlqTopic, Partition: kafka.PartitionAny},
-		Key:            key,
-		Value:          payload,
+		Key:            source.Key,
+		Value:          source.Value,
 		Headers:        headers,
 	}, deliveryChan)
 	if err != nil {
@@ -176,11 +185,13 @@ func (oc *OrderConsumer) Start(ctx context.Context) {
 		oc.consumer.Close() //nolint:errcheck
 	}()
 
+	held := heldPartitions{}
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		default:
+			held.release(oc.consumer, oc.log)
 			msg, err := oc.consumer.ReadMessage(200 * time.Millisecond)
 			if err != nil {
 				if kerr, ok := err.(kafka.Error); ok && kerr.Code() == kafka.ErrTimedOut {
@@ -192,12 +203,21 @@ func (oc *OrderConsumer) Start(ctx context.Context) {
 
 			topic := *msg.TopicPartition.Topic
 			if processErr := oc.processWithRetry(ctx, topic, msg); processErr != nil {
-				oc.log.Error("message processing failed after all retries and DLQ write",
+				// A shutdown cut the processing short: leave the record for the next run.
+				if ctx.Err() != nil {
+					continue
+				}
+				oc.log.Error("message not dead-lettered, it will be read again",
 					zap.String("topic", topic),
+					zap.Int32("partition", msg.TopicPartition.Partition),
+					zap.Int64("offset", int64(msg.TopicPartition.Offset)),
 					zap.Error(processErr),
 				)
+				held.hold(oc.consumer, msg, oc.log)
 				continue
 			}
+
+			held.forget(msg.TopicPartition)
 
 			// Commit only after successful processing or DLQ routing — never silently discard.
 			if _, commitErr := oc.consumer.CommitMessage(msg); commitErr != nil {
@@ -209,45 +229,59 @@ func (oc *OrderConsumer) Start(ctx context.Context) {
 
 // processWithRetry attempts to handle the message up to maxRetries times with
 // exponential back-off + jitter between attempts. If all retries are exhausted,
-// the raw message is published to the dead-letter topic.
+// or at once for a record that can never be processed (it cannot be decoded, or
+// its reservation is in a final state), the raw message is published to the
+// dead-letter topic.
 func (oc *OrderConsumer) processWithRetry(ctx context.Context, topic string, msg *kafka.Message) error {
 	processCtx, span := startKafkaConsumerSpan(ctx, topic, msg.Headers)
 	defer span.End()
 
-	var lastErr error
-	for attempt := 0; attempt < maxRetries; attempt++ {
-		if attempt > 0 {
-			delay := exponentialBackoffWithJitter(attempt, baseRetryDelay, maxRetryDelay)
-			oc.log.Warn("retrying message processing",
-				zap.String("topic", topic),
-				zap.Int("attempt", attempt),
-				zap.Duration("delay", delay),
-				zap.Error(lastErr),
-			)
-			select {
-			case <-time.After(delay):
-			case <-ctx.Done():
-				return fmt.Errorf("context cancelled during retry: %w", ctx.Err())
+	// A record that does not decode is never retried.
+	data, lastErr := decodeOrderEvent(topic, msg.Value)
+	if lastErr == nil {
+		for attempt := 0; attempt < maxRetries; attempt++ {
+			if attempt > 0 {
+				delay := exponentialBackoffWithJitter(attempt, baseRetryDelay, maxRetryDelay)
+				oc.log.Warn("retrying message processing",
+					zap.String("topic", topic),
+					zap.Int("attempt", attempt),
+					zap.Duration("delay", delay),
+					zap.Error(lastErr),
+				)
+				select {
+				case <-time.After(delay):
+				case <-ctx.Done():
+					return fmt.Errorf("context cancelled during retry: %w", ctx.Err())
+				}
+			}
+
+			lastErr = oc.dispatch(processCtx, topic, data)
+			if lastErr == nil {
+				return nil // success
+			}
+			// SOLD, RELEASED and EXPIRED are final, so a retry meets the same conflict.
+			if errors.Is(lastErr, repository.ErrReservationConflict) {
+				break
 			}
 		}
+	}
 
-		if err := oc.processMessage(processCtx, topic, msg.Value); err != nil {
-			lastErr = err
-			continue
-		}
-		return nil // success
+	// A failure caused by shutting down says nothing about the record.
+	if ctx.Err() != nil {
+		return fmt.Errorf("context cancelled while processing: %w", ctx.Err())
 	}
 
 	// All retries exhausted — route to DLQ so the message is never silently lost.
 	if oc.producer != nil {
 		recordSpanError(span, lastErr)
-		if dlqErr := oc.producer.PublishToDLQ(processCtx, topic, msg.Key, msg.Value, msg.Headers, lastErr); dlqErr != nil {
+		if dlqErr := oc.producer.PublishToDLQ(processCtx, msg, lastErr); dlqErr != nil {
 			recordSpanError(span, dlqErr)
 			return fmt.Errorf("publish to DLQ failed (original error: %w): %v", lastErr, dlqErr)
 		}
-		oc.log.Error("message routed to DLQ after exhausting retries",
+		oc.log.Error("message routed to DLQ",
 			zap.String("topic", topic),
-			zap.Int("attempts", maxRetries),
+			zap.Int32("partition", msg.TopicPartition.Partition),
+			zap.Int64("offset", int64(msg.TopicPartition.Offset)),
 			zap.Error(lastErr),
 		)
 		return nil // DLQ write succeeded; offset can be committed
@@ -255,6 +289,13 @@ func (oc *OrderConsumer) processWithRetry(ctx context.Context, topic string, msg
 
 	recordSpanError(span, lastErr)
 	return fmt.Errorf("message processing failed after %d attempts (no DLQ producer configured): %w", maxRetries, lastErr)
+}
+
+// isUUID reports whether s is a UUID in the 36-character form order-service
+// writes. uuid.Parse alone also accepts wrappers it does not check.
+func isUUID(s string) bool {
+	_, err := uuid.Parse(s)
+	return len(s) == 36 && err == nil
 }
 
 // exponentialBackoffWithJitter returns a duration using full-jitter exponential back-off.
@@ -269,17 +310,41 @@ func exponentialBackoffWithJitter(attempt int, base, max time.Duration) time.Dur
 	return half + jitter
 }
 
-func (oc *OrderConsumer) processMessage(ctx context.Context, topic string, value []byte) error {
+// decodeOrderEvent reads and validates a record. Its errors mark records that no
+// retry can fix; they name fields only, never values.
+func decodeOrderEvent(topic string, value []byte) (OrderEventData, error) {
+	var none OrderEventData
 	var event CloudEvent
 	if err := json.Unmarshal(value, &event); err != nil {
-		return fmt.Errorf("unmarshal cloud event: %w", err)
+		// The decoder's error can quote the payload, so it is not passed on.
+		return none, errors.New("unmarshal cloud event: invalid JSON or field type")
 	}
 
 	var data OrderEventData
 	if err := json.Unmarshal(event.Data, &data); err != nil {
-		return fmt.Errorf("unmarshal event data: %w", err)
+		return none, errors.New("unmarshal event data: invalid JSON or field type")
+	}
+	// "data": null decodes without error but names no order at all.
+	if data.OrderID == "" && data.ReservationID == "" {
+		return none, errors.New("malformed event: orderId and reservationId are both empty")
 	}
 
+	// Both ids are optional here, but one that is present is logged and queried.
+	if data.OrderID != "" && !isUUID(data.OrderID) {
+		return none, errors.New("malformed event: orderId is not a UUID")
+	}
+	if data.ReservationID != "" && !isUUID(data.ReservationID) {
+		return none, errors.New("malformed event: reservationId is not a UUID")
+	}
+
+	// Finalizing writes orderId into a UUID column.
+	if topic == "orders.order.completed" && data.ReservationID != "" && data.OrderID == "" {
+		return none, errors.New("malformed event: completed order without an orderId")
+	}
+	return data, nil
+}
+
+func (oc *OrderConsumer) dispatch(ctx context.Context, topic string, data OrderEventData) error {
 	// Only process events that carry a reservationId — GA orders without a
 	// seated reservation are irrelevant to venue-service.
 	if data.ReservationID == "" {

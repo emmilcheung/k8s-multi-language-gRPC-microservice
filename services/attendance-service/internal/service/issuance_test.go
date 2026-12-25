@@ -19,6 +19,7 @@ import (
 )
 
 type credRepoDouble struct {
+	findKeys           []string
 	byIssuanceKey      map[string]*repository.AdmissionCredential
 	created            []*repository.AdmissionCredential
 	outboxByID         map[string]*repository.OutboxRow
@@ -39,6 +40,7 @@ func newCredRepoDouble() *credRepoDouble {
 }
 
 func (r *credRepoDouble) FindByIssuanceKey(_ context.Context, key string) (*repository.AdmissionCredential, error) {
+	r.findKeys = append(r.findKeys, key)
 	if r.findErr != nil {
 		return nil, r.findErr
 	}
@@ -452,6 +454,40 @@ func TestOnOrderCompleted_Seated_WhitespaceVariantDuplicateSeatID_ReturnsError(t
 	assert.Contains(t, err.Error(), "duplicate seatIds")
 	assert.Empty(t, repo.created)
 	assert.Empty(t, repo.outboxCreated)
+}
+
+func TestOnOrderCompleted_Seated_SameUUIDInAnotherSpelling_IsADuplicate(t *testing.T) {
+	const seat = "abcdefab-1234-4000-8000-000000000001"
+	for _, other := range []string{
+		"ABCDEFAB-1234-4000-8000-000000000001",
+		"abcdefab123440008000000000000001",
+		"urn:uuid:" + seat,
+		"{" + seat + "}",
+	} {
+		repo := newCredRepoDouble()
+		svc := newTestIssuanceService(t, repo)
+
+		err := svc.OnOrderCompleted(context.Background(), completedEvent("order-dup-spelling", "ticket-seat", 2, seat, other))
+		require.ErrorIs(t, err, kafka.ErrMalformedEvent, other)
+		assert.Empty(t, repo.findKeys, "no credential lookup")
+		assert.Empty(t, repo.created)
+	}
+}
+
+func TestOnOrderCompleted_IssuanceKeyUsesTheSpellingOrderServiceWrites(t *testing.T) {
+	const order = "abcdefab-1234-4000-8000-00000000000a"
+	const seat = "abcdefab-1234-4000-8000-000000000001"
+	for _, event := range [][2]string{
+		{order, seat},
+		{"ABCDEFAB-1234-4000-8000-00000000000A", "ABCDEFAB-1234-4000-8000-000000000001"},
+	} {
+		repo := newCredRepoDouble()
+		svc := newTestIssuanceService(t, repo)
+
+		require.NoError(t, svc.OnOrderCompleted(context.Background(), completedEvent(event[0], "ticket-seat", 1, event[1])))
+		require.Len(t, repo.created, 1)
+		assert.Equal(t, order+":seat:"+seat, repo.created[0].IssuanceKey)
+	}
 }
 
 func TestOnOrderCompleted_WritesStableCloudEventToOutbox(t *testing.T) {
