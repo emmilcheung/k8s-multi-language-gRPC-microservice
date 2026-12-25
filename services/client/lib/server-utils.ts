@@ -59,6 +59,15 @@ function decodeJwtExpiryEpochSeconds(token: string): number | null {
   }
 }
 
+/**
+ * True only while the token can still be accepted. getValidAccessToken falls
+ * back to the old token when it cannot refresh, so having one is not a session.
+ */
+export function isTokenLive(token: string): boolean {
+  const exp = decodeJwtExpiryEpochSeconds(token);
+  return exp !== null && exp > Math.floor(Date.now() / 1000);
+}
+
 export function readCurrentUserIdFromToken(token?: string): string | null {
   if (!token) return null;
   try {

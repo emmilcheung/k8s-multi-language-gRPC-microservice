@@ -147,6 +147,12 @@ async function expectButtonHoldsContents(page: Page, button: Locator) {
   await expect.poll(problems).toEqual([]);
 }
 
+/** A well-formed access token that ran out a minute ago. */
+function expiredToken(): string {
+  const exp = Math.floor(Date.now() / 1000) - 60;
+  return `e30.${Buffer.from(JSON.stringify({ exp })).toString("base64url")}.x`;
+}
+
 test.describe("buying on a phone", () => {
   test.describe.configure({ timeout: 120_000 });
 
@@ -228,6 +234,40 @@ test.describe("buying on a phone", () => {
       await expect(reserve).toBeEnabled();
       await expectNothingBehindBars(page);
       await reserve.tap();
+      await page.waitForURL(/\/orders\/.+/);
+      await page.context().close();
+    });
+  }
+
+  for (const [state, refreshToken] of [
+    ["no refresh cookie", undefined],
+    ["a refused refresh cookie", "revoked"],
+  ] as const) {
+    test(`a buyer whose session expired with ${state} signs in again`, async ({ browser }) => {
+      const ticket = await seedTicket(browser);
+      const page = await phone(browser, WIDTHS[0]);
+      const email = uniqueEmail("mobile-expired");
+      await signup(page, email);
+      await page.goto(ticket);
+      await expect(purchase(page)).toBeVisible();
+
+      // The page stays open while the session runs out underneath it.
+      const cookies = await page.context().cookies();
+      await page.context().clearCookies();
+      await page.context().addCookies(
+        cookies.flatMap((cookie) => {
+          if (cookie.name === "token") return [{ ...cookie, value: expiredToken() }];
+          if (cookie.name !== "refreshToken") return [cookie];
+          return refreshToken ? [{ ...cookie, value: refreshToken }] : [];
+        }),
+      );
+
+      await purchase(page).tap();
+      // The stale cookie must not bounce the buyer away from the form.
+      await page.waitForURL(/\/auth\/signin\?next=/);
+      await submitAuthForm(page, email, /sign in/i);
+      await page.waitForURL((url) => url.pathname === ticket);
+      await purchase(page).tap();
       await page.waitForURL(/\/orders\/.+/);
       await page.context().close();
     });

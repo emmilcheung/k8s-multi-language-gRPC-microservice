@@ -21,6 +21,7 @@ vi.mock("@/lib/graphql/execute", () => ({
 vi.mock("@/lib/server-utils", () => ({
   base: () => "http://localhost:8080",
   getValidAccessToken: () => getValidAccessTokenMock(),
+  isTokenLive: () => true,
   authHeaders: vi.fn().mockResolvedValue({ "Content-Type": "application/json" }),
 }));
 

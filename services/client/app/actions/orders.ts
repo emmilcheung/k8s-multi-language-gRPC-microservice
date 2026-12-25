@@ -4,7 +4,8 @@
 import { redirect } from "next/navigation";
 import { revalidatePath } from "next/cache";
 import { executeMutation } from "@/lib/graphql/execute";
-import { getValidAccessToken } from "@/lib/server-utils";
+import { getValidAccessToken, isTokenLive } from "@/lib/server-utils";
+import { ACCESS_TOKEN_COOKIE } from "@/lib/session-cookies";
 import {
   CancelOrderDocument,
   CreateOrderDocument,
@@ -29,9 +30,14 @@ function isRedirectError(error: unknown): error is Error & { digest?: string } {
 /**
  * A buyer without a session is sent to sign in and brought back afterwards,
  * instead of being shown the gateway's refusal of an anonymous order.
+ *
+ * Returns the cookie to send with the order, so the token checked here is the
+ * one used: a rejected refresh clears the cookie store, and reading it again
+ * would send an order that was still allowed without any session.
  */
-async function requireSession(returnTo: string): Promise<void> {
-  if (await getValidAccessToken()) return;
+async function requireSession(returnTo: string): Promise<string> {
+  const token = await getValidAccessToken();
+  if (token && isTokenLive(token)) return `${ACCESS_TOKEN_COOKIE}=${token}`;
   redirect(`/auth/signin?next=${encodeURIComponent(returnTo)}`);
 }
 
@@ -45,12 +51,12 @@ export async function createOrder(
   if (isNaN(quantity) || quantity < 1) {
     return { error: "Quantity must be at least 1." };
   }
-  await requireSession(`/tickets/${ticketId}`);
+  const cookie = await requireSession(`/tickets/${ticketId}`);
 
   try {
     const data = await executeMutation(CreateOrderDocument, {
       input: { ticketId, quantity },
-    });
+    }, { cookie });
     revalidatePath("/orders");
     redirect(`/orders/${data.createOrder.id}`);
   } catch (error) {
@@ -135,7 +141,7 @@ export async function createManualSeatedOrder(
   if (!Array.isArray(seatIds) || seatIds.length === 0) {
     return { error: "At least one seat must be selected." };
   }
-  await requireSession(`/tickets/${ticketId}/seats`);
+  const cookie = await requireSession(`/tickets/${ticketId}/seats`);
 
   try {
     const data = await executeMutation(CreateSeatedOrderDocument, {
@@ -145,7 +151,7 @@ export async function createManualSeatedOrder(
         seatIds,
         quantity: seatIds.length,
       },
-    });
+    }, { cookie });
     revalidatePath("/orders");
     redirect(`/orders/${data.createSeatedOrder.id}`);
   } catch (error) {
@@ -170,12 +176,12 @@ export async function createAutoAssignSeatedOrder(
 
   if (!sectionId) return { error: "Section is required for auto-assign." };
   if (isNaN(quantity) || quantity < 1) return { error: "Quantity must be at least 1." };
-  await requireSession(`/tickets/${ticketId}/seats`);
+  const cookie = await requireSession(`/tickets/${ticketId}/seats`);
 
   try {
     const data = await executeMutation(CreateSeatedOrderDocument, {
       input: { ticketId, planId, sectionId, quantity },
-    });
+    }, { cookie });
     revalidatePath("/orders");
     redirect(`/orders/${data.createSeatedOrder.id}`);
   } catch (error) {
