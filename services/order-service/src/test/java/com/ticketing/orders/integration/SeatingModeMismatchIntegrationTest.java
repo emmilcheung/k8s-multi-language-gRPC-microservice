@@ -139,10 +139,14 @@ class SeatingModeMismatchIntegrationTest {
     private void assertRejectedOverGraphQl(Map<String, Object> order, String message) throws Exception {
         var response = post("/graphql", Map.of("query", MUTATION, "variables", Map.of("input", order)));
 
-        JsonNode error = mapper.readTree(response.body()).path("errors").path(0);
+        JsonNode errors = mapper.readTree(response.body()).path("errors");
+        assertThat(errors.size()).as("errors in %s", errors).isEqualTo(1);
+        JsonNode error = errors.path(0);
         assertThat(error.path("message").asString()).isEqualTo(message);
-        assertThat(error.path("extensions").path("classification").asString()).isEqualTo("BAD_REQUEST");
-        assertThat(error.path("extensions").path("code").asString()).isEqualTo("BAD_REQUEST");
+        assertThat(error.path("path")).isEqualTo(mapper.readTree("[\"createSeatedOrder\"]"));
+        assertThat(error.path("locations").size()).isEqualTo(1);
+        assertThat(error.path("extensions")).isEqualTo(
+                mapper.readTree("{\"code\":\"BAD_REQUEST\",\"classification\":\"BAD_REQUEST\"}"));
         assertThat(orderRepository.count()).isZero();
     }
 

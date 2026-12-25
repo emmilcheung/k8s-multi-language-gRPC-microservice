@@ -1317,6 +1317,7 @@ paths:
       summary: Update plan metadata (owner only)
       description: |
         `name` is required. Any other field that is omitted keeps its stored value.
+        This endpoint does not change `holdTtlSec`: a value sent for it is ignored.
       security:
         - cookieAuth: []
       requestBody:

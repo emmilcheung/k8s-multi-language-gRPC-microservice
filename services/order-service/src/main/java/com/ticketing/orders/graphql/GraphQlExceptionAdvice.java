@@ -2,6 +2,8 @@ package com.ticketing.orders.graphql;
 
 import com.ticketing.orders.exception.BadRequestException;
 import graphql.GraphQLError;
+import graphql.GraphqlErrorBuilder;
+import graphql.schema.DataFetchingEnvironment;
 import org.springframework.graphql.data.method.annotation.GraphQlExceptionHandler;
 import org.springframework.graphql.execution.ErrorType;
 import org.springframework.web.bind.annotation.ControllerAdvice;
@@ -17,8 +19,10 @@ import java.util.Map;
 public class GraphQlExceptionAdvice {
 
     @GraphQlExceptionHandler
-    public GraphQLError handleBadRequest(BadRequestException ex) {
-        return GraphQLError.newError()
+    public GraphQLError handleBadRequest(BadRequestException ex, DataFetchingEnvironment env) {
+        // Built from the environment so the error carries the field's path; without
+        // it graphql-java adds a second error for the non-null field.
+        return GraphqlErrorBuilder.newError(env)
                 .errorType(ErrorType.BAD_REQUEST)
                 .message(ex.getMessage())
                 .extensions(Map.of("code", "BAD_REQUEST"))
