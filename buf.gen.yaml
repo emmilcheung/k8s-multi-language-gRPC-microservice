@@ -5,11 +5,10 @@ version: v2
 # Output lands in libs/grpc-stubs/<lang>/ — committed to the repo so each
 # service can import without running buf generate locally.
 #
-# Prerequisites (install once):
-#   brew install bufbuild/buf/buf
-#   go install google.golang.org/protobuf/cmd/protoc-gen-go@latest
-#   go install google.golang.org/grpc/cmd/protoc-gen-go-grpc@latest
-#   npm install -g @bufbuild/protoc-gen-es @connectrpc/protoc-gen-connect-es
+# Prerequisites: buf (brew install bufbuild/buf/buf) and Go. The plugins run
+# through `go run` at the exact versions below, so nothing else is installed and
+# no Buf account is needed. CI fails if the committed stubs differ from this
+# output, so commit the regenerated files with any change here.
 #
 # Java (order-service) uses the Maven protobuf plugin at build time — no
 # separate gen step required here.
@@ -22,12 +21,12 @@ managed:
 
 plugins:
   # ── Go (ticket-service, expiration-service) ──────────────────────────────────
-  - remote: buf.build/protocolbuffers/go
+  - local: ["go", "run", "google.golang.org/protobuf/cmd/protoc-gen-go@v1.36.12"]
     out: libs/grpc-stubs/go
     opt:
       - paths=source_relative
 
-  - remote: buf.build/grpc/go
+  - local: ["go", "run", "google.golang.org/grpc/cmd/protoc-gen-go-grpc@v1.6.2"]
     out: libs/grpc-stubs/go
     opt:
       - paths=source_relative
