@@ -228,6 +228,112 @@ describe("transfer page", () => {
   });
 });
 
+describe("a link to one pass", () => {
+  it.each([
+    ["one other pass", [held(2)]],
+    ["several other passes", [held(2), held(3)]],
+  ])("should not turn into another on the transfer page, with %s", async (_, list) => {
+    lookup(passes(list));
+    await transfer({ pass: "cred-1" });
+
+    expect(screen.getByRole("alert")).toHaveTextContent(/no longer in your account/i);
+    expect(screen.queryByLabelText(/their email/i)).not.toBeInTheDocument();
+    expect(document.querySelector('input[name="credentialId"]')).toBeNull();
+    expect(screen.getByRole("link", { name: /pass 02/i })).not.toHaveAttribute("aria-current");
+  });
+
+  it.each([
+    ["one other pass", [held(2)]],
+    ["several other passes", [held(2), held(3)]],
+  ])("should not show another pass's code on the admission page, with %s", async (_, list) => {
+    lookup(passes(list));
+    await admission({ orderId: "order-1", pass: "cred-1" });
+
+    expect(screen.getByRole("heading", { name: /that pass is no longer in your account/i })).toBeInTheDocument();
+    expect(screen.queryByRole("img", { name: /admission qr code/i })).not.toBeInTheDocument();
+    expect(screen.getByRole("link", { name: "Show Pass 02" })).toHaveAttribute(
+      "href",
+      "/tickets/ticket-1/admission?orderId=order-1&pass=cred-2"
+    );
+  });
+
+  it("should say a received pass is gone rather than that the page does not exist", async () => {
+    lookup(passes([]));
+    await admission({ pass: "cred-1" });
+
+    expect(screen.getByRole("heading", { name: /that pass is no longer in your account/i })).toBeInTheDocument();
+  });
+
+  it("should not preselect the one pass left of a several-ticket order", async () => {
+    lookup(passes([held(2)], { issuedCount: 2 }));
+    await transfer();
+
+    expect(screen.queryByLabelText(/their email/i)).not.toBeInTheDocument();
+  });
+
+  it("should preselect the pass of a single-ticket order", async () => {
+    serverApiMock.mockResolvedValue(order({ quantity: 1 }));
+    lookup(passes([held(1)]));
+    await transfer();
+
+    expect(screen.getByLabelText(/their email/i)).toBeInTheDocument();
+  });
+});
+
+describe("passes still being issued", () => {
+  it("should say more are coming on the transfer page, keep checking and select nothing", async () => {
+    vi.useFakeTimers();
+    lookup(passes([held(1)]));
+    await transfer();
+
+    expect(screen.getByText(/1 more ticket is being prepared/i)).toBeInTheDocument();
+    expect(screen.queryByLabelText(/their email/i)).not.toBeInTheDocument();
+    await act(() => vi.advanceTimersByTimeAsync(3000));
+    expect(refreshMock).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    ["admission", () => admission()],
+    ["transfer", () => transfer()],
+  ])("should keep showing progress on the %s page after every issued pass was sent", async (_, open) => {
+    vi.useFakeTimers();
+    lookup(passes([], { notHeld: true, issuedCount: 1 }));
+    await open();
+
+    expect(screen.getByRole("heading", { name: /preparing your tickets/i })).toBeInTheDocument();
+    expect(screen.getByText(/1 more ticket is being prepared/i)).toBeInTheDocument();
+    await act(() => vi.advanceTimersByTimeAsync(3000));
+    expect(refreshMock).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    ["admission", () => admission()],
+    ["transfer", () => transfer()],
+  ])("should not promise more on the %s page once all were issued and sent", async (_, open) => {
+    lookup(passes([], { notHeld: true, issuedCount: 2 }));
+    await open();
+
+    expect(screen.queryByText(/being prepared/i)).not.toBeInTheDocument();
+    expect(screen.getByRole("heading", { name: /no passes/i })).toBeInTheDocument();
+  });
+});
+
+describe("cancelled order", () => {
+  it.each([
+    ["no passes", passes([])],
+    ["passes sent away", passes([], { notHeld: true })],
+    ["passes still held", passes([held(1), held(2)])],
+  ])("should read as cancelled on the transfer page, with %s", async (_, result) => {
+    serverApiMock.mockResolvedValue(order({ status: "CANCELLED" }));
+    lookup(result);
+    await transfer();
+
+    expect(screen.getByRole("heading", { name: /this order was cancelled/i })).toBeInTheDocument();
+    expect(screen.queryByText(/once the order is paid/i)).not.toBeInTheDocument();
+    expect(screen.queryByLabelText(/their email/i)).not.toBeInTheDocument();
+  });
+});
+
 describe("seat labels", () => {
   it.each([
     ["R3S7", ["3", "7"]],

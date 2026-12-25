@@ -633,11 +633,25 @@ test(
     await page.getByRole("link", { name: "Transfer Pass 02" }).click();
     await page.waitForURL(/\/transfer\?pass=/);
     await expect(page.getByRole("link", { name: /^P02/ })).toHaveAttribute("aria-current", "true");
+    // A second tab holds the same form, as drawn before anything was sent.
+    const sentElsewhere = await page.context().newPage();
+    await sentElsewhere.goto(page.url());
+    await sentElsewhere.getByLabel(/their email/i).fill(friendEmail);
+
     await page.getByLabel(/their email/i).fill(friendEmail);
     await page.getByRole("button", { name: /send transfer/i }).click();
     await expect(page.getByRole("status")).toContainText(/transfer request sent/i, { timeout: 30_000 });
 
+    await sentElsewhere.getByRole("button", { name: /send transfer/i }).click();
+    await expect(sentElsewhere.locator("p[role=alert]")).toContainText(/already waiting/i, { timeout: 30_000 });
+    await sentElsewhere.close();
+
     await page.goto(`/tickets/${ticketId}/admission?orderId=${orderId}`);
+    // Another form stays open on the other pass while it is checked in.
+    const usedMeanwhile = await page.context().newPage();
+    await usedMeanwhile.goto((await page.getByRole("link", { name: "Transfer Pass 01" }).getAttribute("href"))!);
+    await usedMeanwhile.getByLabel(/their email/i).fill(friendEmail);
+
     const rows = page.getByRole("listitem").filter({ has: page.getByRole("link", { name: /^Show Pass/ }) });
     await expect(rows.nth(1)).toContainText("Transfer pending");
     await expect(rows.nth(0)).not.toContainText("Transfer pending");
@@ -655,6 +669,10 @@ test(
     await signout(page);
 
     await signin(page, buyerEmail);
+    await usedMeanwhile.getByRole("button", { name: /send transfer/i }).click();
+    await expect(usedMeanwhile.locator("p[role=alert]")).toContainText(/already been used/i, { timeout: 30_000 });
+    await usedMeanwhile.close();
+
     await page.goto(`/tickets/${ticketId}/admission?orderId=${orderId}`);
     await expect(rows.nth(0)).toContainText("USED");
     await expect(rows.nth(1)).toContainText("ISSUED");

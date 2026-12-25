@@ -10,6 +10,7 @@ import {
   loadHeldPasses,
   loadOrder,
   orderedPassCount,
+  passesStillIssuing,
   passName,
   seatLabelFor,
   seatParts,
@@ -91,7 +92,22 @@ export default async function AdmissionPage({ params, searchParams }: Props) {
   const order =
     orderLookup?.kind === "ok" && orderLookup.order.ticket.id === ticketId ? orderLookup.order : null;
 
+  const stillIssuing = passesStillIssuing(order, held);
+  const passHref = (passId: string) =>
+    `/tickets/${ticketId}/admission?${new URLSearchParams({
+      ...(orderId ? { orderId } : {}),
+      pass: passId,
+    })}`;
+
   if (held.passes.length === 0) {
+    if (!orderId && requestedPassId) {
+      return (
+        <PassNotice
+          title="That pass is no longer in your account"
+          message="A pass you send to someone else moves to their account."
+        />
+      );
+    }
     if (!orderId || !orderLookup) notFound();
     if (orderLookup.kind === "not-found") notFound();
     if (orderLookup.kind === "forbidden") {
@@ -104,20 +120,31 @@ export default async function AdmissionPage({ params, searchParams }: Props) {
     }
     if (orderLookup.kind === "failed") return failed;
     if (!order) notFound();
-    if (held.notHeld) {
-      return (
-        <PassNotice
-          title="No passes in your account for this order"
-          message={`Passes you send to someone else move to their account. If you have not sent any, contact support and quote order ${order.id}.`}
-          orderId={order.id}
-        />
-      );
-    }
     if (order.status === "cancelled") {
       return (
         <PassNotice
           title="This order was cancelled"
           message="No tickets were issued for it."
+          orderId={order.id}
+        />
+      );
+    }
+    if (held.notHeld && stillIssuing > 0) {
+      return (
+        <PassNotice
+          title="Payment received — preparing your tickets"
+          message={`The tickets issued so far are no longer in your account. ${stillIssuing} more ${stillIssuing === 1 ? "ticket is" : "tickets are"} being prepared, and this page updates by itself.`}
+          orderId={order.id}
+        >
+          <AutoRefresh orderId={order.id} />
+        </PassNotice>
+      );
+    }
+    if (held.notHeld) {
+      return (
+        <PassNotice
+          title="No passes in your account for this order"
+          message={`Passes you send to someone else move to their account. If you have not sent any, contact support and quote order ${order.id}.`}
           orderId={order.id}
         />
       );
@@ -138,9 +165,33 @@ export default async function AdmissionPage({ params, searchParams }: Props) {
     );
   }
 
-  // Open the requested pass, otherwise the first one still to be used.
+  // A pass named in the address is that pass or none: another code shown in its
+  // place could be handed to the wrong person or used up by mistake.
+  const requested = held.passes.find((entry) => entry.pass.id === requestedPassId);
+  if (requestedPassId && !requested) {
+    return (
+      <PassNotice
+        title="That pass is no longer in your account"
+        message="Choose which of your passes to open."
+        orderId={order?.id}
+      >
+        <ul className="flex flex-col gap-2">
+          {held.passes.map((entry) => (
+            <li key={entry.pass.id}>
+              <Link href={passHref(entry.pass.id)} className={buttonVariants({ variant: "outline", size: "sm" })}>
+                Show {passName(entry)}
+              </Link>
+            </li>
+          ))}
+        </ul>
+        {stillIssuing > 0 && order ? <AutoRefresh orderId={order.id} /> : null}
+      </PassNotice>
+    );
+  }
+
+  // Without one, open the first pass still to be used.
   const selected =
-    held.passes.find((entry) => entry.pass.id === requestedPassId) ??
+    requested ??
     held.passes.find((entry) => entry.pass.status === "ISSUED") ??
     held.passes[0]!;
   const raw = selected.pass;
@@ -159,8 +210,6 @@ export default async function AdmissionPage({ params, searchParams }: Props) {
   const ticketData = await executeQuery(TicketDetailDocument, { id: ticketId }, { cookie }).catch(() => null);
 
   const ticket = ticketData?.ticket;
-  const stillIssuing =
-    order?.status === "complete" ? Math.max(orderedPassCount(order) - held.issuedCount, 0) : 0;
   // Without the order (a pass sent to this account) only the passes held are known.
   const orderTotal = order ? Math.max(orderedPassCount(order), held.issuedCount) : undefined;
   const severalOrders = new Set(held.passes.map((entry) => entry.pass.orderId)).size > 1;
@@ -333,10 +382,7 @@ export default async function AdmissionPage({ params, searchParams }: Props) {
                         {entry.pass.status}
                       </Badge>
                       <Link
-                        href={`/tickets/${ticketId}/admission?${new URLSearchParams({
-                          ...(orderId ? { orderId } : {}),
-                          pass: entry.pass.id,
-                        })}`}
+                        href={passHref(entry.pass.id)}
                         aria-current={isOpen ? "true" : undefined}
                         aria-label={`Show ${name}`}
                         className={cn(buttonVariants({ variant: "ghost", size: "sm" }), "text-ink")}

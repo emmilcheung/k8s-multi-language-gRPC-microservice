@@ -22,6 +22,9 @@ export function TransferForm({
   // A send that just succeeded keeps its own message rather than the reason
   // the refreshed pass now gives.
   if (blockedReason) {
+    if (state?.error) {
+      return <p role="alert" className="text-sm text-bad">{state.error}</p>;
+    }
     return (
       <p role="status" className={state?.success ? "text-sm text-ok" : "text-sm text-mute"}>
         {state?.success ?? blockedReason}

@@ -6,6 +6,8 @@ import {
   canTransfer,
   loadHeldPasses,
   loadOrder,
+  orderedPassCount,
+  passesStillIssuing,
   passName,
   seatLabelFor,
   type HeldPass,
@@ -61,7 +63,31 @@ export default async function TransferPage({ params, searchParams }: Props) {
   const held = await loadHeldPasses(order.ticket.id, order.id, cookieStore.toString());
   if (!held) return failed;
 
+  if (order.status === "cancelled") {
+    return (
+      <PassNotice
+        title="This order was cancelled"
+        message="Its tickets cannot be sent."
+        orderId={order.id}
+      />
+    );
+  }
+
+  const stillIssuing = passesStillIssuing(order, held);
+  const comingMessage = `${stillIssuing} more ${stillIssuing === 1 ? "ticket is" : "tickets are"} being prepared.`;
+
   if (held.passes.length === 0) {
+    if (held.notHeld && stillIssuing > 0) {
+      return (
+        <PassNotice
+          title="Payment received — preparing your tickets"
+          message={`The tickets issued so far are no longer in your account. ${comingMessage} This page updates by itself.`}
+          orderId={order.id}
+        >
+          <AutoRefresh orderId={order.id} />
+        </PassNotice>
+      );
+    }
     if (held.notHeld) {
       return (
         <PassNotice
@@ -91,10 +117,16 @@ export default async function TransferPage({ params, searchParams }: Props) {
     );
   }
 
-  // Nothing is picked for the user when there is more than one pass to choose from.
-  const selected =
-    held.passes.find((entry) => entry.pass.id === requestedPassId) ??
-    (held.passes.length === 1 ? held.passes[0] : undefined);
+  // A pass named in the address is that pass or none. Without one, a pass is
+  // picked only for a single-ticket order: otherwise the one left in the list
+  // may not be the one the user means.
+  const requested = held.passes.find((entry) => entry.pass.id === requestedPassId);
+  const selected = requestedPassId
+    ? requested
+    : orderedPassCount(order) === 1 && held.passes.length === 1
+      ? held.passes[0]
+      : undefined;
+  const requestedGone = Boolean(requestedPassId) && !requested;
   const selectedSeat = selected ? seatLabelFor(order, selected) : undefined;
 
   return (
@@ -108,6 +140,19 @@ export default async function TransferPage({ params, searchParams }: Props) {
         <h1 className="text-2xl font-semibold tracking-tight text-ink">Transfer pass</h1>
         <p className="mt-2 text-sm text-mute">Send one pass to a friend by entering their email.</p>
       </div>
+
+      {stillIssuing > 0 ? (
+        <div className="flex flex-col gap-2 rounded-xl border border-line bg-subtle px-3 py-3">
+          <p className="text-sm text-ink">Payment received — {comingMessage}</p>
+          <AutoRefresh orderId={order.id} />
+        </div>
+      ) : null}
+
+      {requestedGone ? (
+        <p role="alert" className="rounded-xl border border-line bg-subtle px-3 py-3 text-sm text-ink">
+          The pass you asked for is no longer in your account. Nothing has been selected for you.
+        </p>
+      ) : null}
 
       <div className="grid gap-5 lg:grid-cols-[1.4fr_1fr]">
         <div className="flex flex-col gap-4">

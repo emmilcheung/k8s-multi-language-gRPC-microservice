@@ -10,7 +10,8 @@ import {
   CreatePaymentDocument,
   CreateSeatedOrderDocument,
   RequestRefundDocument,
-  TransferAdmissionCredentialDocument,
+  SendAdmissionPassDocument,
+  type SendPassOutcome,
 } from "@/lib/graphql/generated";
 
 export interface OrderState {
@@ -171,6 +172,16 @@ export async function createAutoAssignSeatedOrder(
   }
 }
 
+/** Why a pass was not sent, in the words the customer reads. */
+const SEND_REFUSALS: Record<Exclude<SendPassOutcome, "SENT">, string> = {
+  ALREADY_USED: "This pass has already been used, so it was not sent.",
+  ALREADY_PENDING: "This pass is already waiting for someone to accept it, so it was not sent again.",
+  NO_LONGER_VALID: "This pass is no longer valid, so it was not sent.",
+  NOT_HELD: "This pass is no longer in your account, so it was not sent.",
+  RECIPIENT_NOT_FOUND: "No account uses that email address. Ask your friend to sign up first.",
+  RECIPIENT_IS_SELF: "That is your own email address. Enter your friend's.",
+};
+
 export async function initiateTransfer(
   orderId: string,
   _prev: OrderState,
@@ -185,18 +196,20 @@ export async function initiateTransfer(
     return { error: "Recipient email is required." };
   }
   try {
-    await executeMutation(TransferAdmissionCredentialDocument, {
+    const data = await executeMutation(SendAdmissionPassDocument, {
       input: {
         credentialId,
         recipientEmail: recipient,
       },
     });
+    // Also after a refusal: the pass has changed since the page was drawn.
     revalidatePath(`/orders/${orderId}`);
     revalidatePath(`/orders/${orderId}/transfer`);
-    return { success: "Transfer request sent." };
+    const { outcome } = data.sendAdmissionPass;
+    return outcome === "SENT" ? { success: "Transfer request sent." } : { error: SEND_REFUSALS[outcome] };
   } catch (error) {
     if (isRedirectError(error)) throw error;
-    return { error: error instanceof Error ? error.message : "Failed to transfer pass." };
+    return { error: "We couldn't confirm the transfer. Reload this page to see whether the pass was sent." };
   }
 }
 

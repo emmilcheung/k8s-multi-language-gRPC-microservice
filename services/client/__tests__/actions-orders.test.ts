@@ -149,19 +149,47 @@ describe("order server actions", () => {
     expect(result).toEqual({ error: "Recipient email is required." });
   });
 
-  it("initiateTransfer calls GraphQL transfer mutation", async () => {
-    executeMutationMock.mockResolvedValue({
-      transferAdmissionCredential: { pendingTransferId: "xfer-1" },
-    });
+  function transferForm() {
     const formData = new FormData();
     formData.set("credentialId", "cred-1");
     formData.set("recipient", "friend@example.com");
+    return formData;
+  }
 
-    const result = await initiateTransfer("order-9", {}, formData);
+  it("initiateTransfer sends the chosen pass", async () => {
+    executeMutationMock.mockResolvedValue({ sendAdmissionPass: { outcome: "SENT" } });
+
+    const result = await initiateTransfer("order-9", {}, transferForm());
+
     expect(result).toEqual({ success: "Transfer request sent." });
     expect(executeMutationMock).toHaveBeenCalledWith(expect.anything(), {
       input: { credentialId: "cred-1", recipientEmail: "friend@example.com" },
     });
+  });
+
+  it.each([
+    ["ALREADY_USED", /already been used/i],
+    ["ALREADY_PENDING", /already waiting/i],
+    ["NO_LONGER_VALID", /no longer valid/i],
+    ["NOT_HELD", /no longer in your account/i],
+    ["RECIPIENT_NOT_FOUND", /no account uses that email/i],
+    ["RECIPIENT_IS_SELF", /your own email/i],
+  ])("initiateTransfer gives the reason for %s and redraws the passes", async (outcome, reason) => {
+    executeMutationMock.mockResolvedValue({ sendAdmissionPass: { outcome } });
+
+    const result = await initiateTransfer("order-9", {}, transferForm());
+
+    expect(result.success).toBeUndefined();
+    expect(result.error).toMatch(reason);
+    expect(revalidatePathMock).toHaveBeenCalledWith("/orders/order-9/transfer");
+  });
+
+  it("initiateTransfer does not claim an outcome when the request fails", async () => {
+    executeMutationMock.mockRejectedValue(new Error("Subgraph errors redacted"));
+
+    const result = await initiateTransfer("order-9", {}, transferForm());
+
+    expect(result.error).toMatch(/couldn't confirm the transfer/i);
   });
 
   it("requestRefund requires reason", async () => {

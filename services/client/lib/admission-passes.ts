@@ -48,6 +48,20 @@ export function orderedPassCount(order: Order): number {
   return order.seats?.length || order.quantity;
 }
 
+/**
+ * How many passes of a paid order have yet to be issued. A buyer who holds none
+ * is told the issued count only if they sent passes away; without it, nothing is
+ * known to be on the way.
+ */
+export function passesStillIssuing(
+  order: Order | null,
+  held: AdmissionPassesQuery["admissionPasses"]
+): number {
+  if (order?.status !== "complete") return 0;
+  if (held.notHeld && held.issuedCount === 0) return 0;
+  return Math.max(orderedPassCount(order) - held.issuedCount, 0);
+}
+
 export function seatLabelFor(order: Order | null, held: HeldPass): string | undefined {
   return order?.seats?.find((seat) => seat.seatId.toLowerCase() === held.seatId?.toLowerCase())?.seatLabel;
 }
