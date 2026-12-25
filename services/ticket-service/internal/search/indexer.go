@@ -3,6 +3,7 @@ package search
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math/rand"
 	"strconv"
@@ -228,12 +229,13 @@ func (i *Indexer) decodeMessage(payload []byte) (Doc, string, int, error) {
 		Data json.RawMessage `json:"data"`
 	}
 	if err := json.Unmarshal(payload, &envelope); err != nil {
-		return Doc{}, "", 0, &decodeError{cause: fmt.Errorf("unmarshal cloud event envelope: %w", err)}
+		// The decoder's error can quote the payload, so it is not passed on.
+		return Doc{}, "", 0, &decodeError{cause: errors.New("unmarshal cloud event envelope: invalid JSON")}
 	}
 
 	var data kafka.TicketEventData
 	if err := json.Unmarshal(envelope.Data, &data); err != nil {
-		return Doc{}, "", 0, &decodeError{cause: fmt.Errorf("unmarshal ticket event data: %w", err)}
+		return Doc{}, "", 0, &decodeError{cause: errors.New("unmarshal ticket event data: invalid JSON or field type")}
 	}
 
 	return eventToDoc(data, i.log), data.ID, data.Version, nil
@@ -259,8 +261,6 @@ func eventToDoc(d kafka.TicketEventData, log *zap.Logger) Doc {
 	if priceErr != nil {
 		log.Warn("search indexer: failed to parse price; indexing as 0.0",
 			zap.String("ticketId", d.ID),
-			zap.String("rawPrice", d.Price),
-			zap.Error(priceErr),
 		)
 	}
 

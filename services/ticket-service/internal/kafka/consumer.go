@@ -3,6 +3,7 @@ package kafka
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math/rand"
 	"time"
@@ -270,7 +271,8 @@ func (oc *OrderConsumer) handleMessage(ctx context.Context, topic string, payloa
 func (oc *OrderConsumer) handleOrderCreated(ctx context.Context, payload []byte) error {
 	var event orderCreatedEvent
 	if err := json.Unmarshal(payload, &event); err != nil {
-		return fmt.Errorf("unmarshal order.created event: %w", err)
+		// The decoder's error can quote the payload, so it is not passed on.
+		return errors.New("unmarshal order.created event: invalid JSON or field type")
 	}
 
 	ticketID := event.Data.TicketID
@@ -288,7 +290,7 @@ func (oc *OrderConsumer) handleOrderCreated(ctx context.Context, payload []byte)
 
 	// Legacy path: set orderId on the ticket document.
 	if ticketID == "" || orderID == "" {
-		return fmt.Errorf("order.created event missing ticketId or orderId: %s", string(payload))
+		return errors.New("order.created event missing ticketId or orderId")
 	}
 
 	oc.log.Info("order.created: reserving ticket (legacy orderId path)",
@@ -312,7 +314,8 @@ func (oc *OrderConsumer) handleOrderCreated(ctx context.Context, payload []byte)
 func (oc *OrderConsumer) handleOrderCancelled(ctx context.Context, payload []byte) error {
 	var event orderCancelledEvent
 	if err := json.Unmarshal(payload, &event); err != nil {
-		return fmt.Errorf("unmarshal order.cancelled event: %w", err)
+		// The decoder's error can quote the payload, so it is not passed on.
+		return errors.New("unmarshal order.cancelled event: invalid JSON or field type")
 	}
 
 	if isSeated(event.Data.SeatIDs) {
@@ -339,7 +342,7 @@ func (oc *OrderConsumer) handleOrderCancelled(ctx context.Context, payload []byt
 	ticketID := event.Data.TicketID
 	orderID := event.Data.OrderID
 	if ticketID == "" {
-		return fmt.Errorf("order.cancelled event missing ticketId and reservationId: %s", string(payload))
+		return errors.New("order.cancelled event missing ticketId and reservationId")
 	}
 
 	oc.log.Info("order.cancelled: releasing ticket (legacy orderId path)",
@@ -363,7 +366,8 @@ func (oc *OrderConsumer) handleOrderCancelled(ctx context.Context, payload []byt
 func (oc *OrderConsumer) handleOrderCompleted(ctx context.Context, payload []byte) error {
 	var event orderCompletedEvent
 	if err := json.Unmarshal(payload, &event); err != nil {
-		return fmt.Errorf("unmarshal order.completed event: %w", err)
+		// The decoder's error can quote the payload, so it is not passed on.
+		return errors.New("unmarshal order.completed event: invalid JSON or field type")
 	}
 
 	if isSeated(event.Data.SeatIDs) {
@@ -377,10 +381,10 @@ func (oc *OrderConsumer) handleOrderCompleted(ctx context.Context, payload []byt
 	orderID := event.Data.OrderID
 
 	if reservationID == "" {
-		return fmt.Errorf("order.completed event missing reservationId: %s", string(payload))
+		return errors.New("order.completed event missing reservationId")
 	}
 	if orderID == "" {
-		return fmt.Errorf("order.completed event missing orderId: %s", string(payload))
+		return errors.New("order.completed event missing orderId")
 	}
 
 	oc.log.Info("order.completed: finalizing reservation",
