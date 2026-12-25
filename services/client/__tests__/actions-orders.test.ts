@@ -4,6 +4,7 @@ import { ApiError } from "@/lib/api";
 const revalidatePathMock = vi.fn();
 const redirectMock = vi.fn();
 const executeMutationMock = vi.fn();
+const getValidAccessTokenMock = vi.fn();
 
 vi.mock("next/cache", () => ({
   revalidatePath: (...args: unknown[]) => revalidatePathMock(...args),
@@ -19,6 +20,7 @@ vi.mock("@/lib/graphql/execute", () => ({
 
 vi.mock("@/lib/server-utils", () => ({
   base: () => "http://localhost:8080",
+  getValidAccessToken: () => getValidAccessTokenMock(),
   authHeaders: vi.fn().mockResolvedValue({ "Content-Type": "application/json" }),
 }));
 
@@ -35,7 +37,39 @@ import {
 describe("order server actions", () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    getValidAccessTokenMock.mockResolvedValue("token");
     process.env.STRIPE_TEST_TOKEN = "pm_card_visa";
+  });
+
+  it.each([
+    ["createOrder", "/tickets/t1", () => createOrder("t1", {}, new FormData())],
+    [
+      "createManualSeatedOrder",
+      "/tickets/t1/seats",
+      () => {
+        const form = new FormData();
+        form.set("seatIds", '["s1"]');
+        return createManualSeatedOrder("t1", "p1", {}, form);
+      },
+    ],
+    [
+      "createAutoAssignSeatedOrder",
+      "/tickets/t1/seats",
+      () => {
+        const form = new FormData();
+        form.set("sectionId", "sec1");
+        return createAutoAssignSeatedOrder("t1", "p1", {}, form);
+      },
+    ],
+  ])("%s sends a guest to sign in and back to the event", async (_name, returnTo, act) => {
+    getValidAccessTokenMock.mockResolvedValue(undefined);
+    redirectMock.mockImplementationOnce(() => {
+      throw new Error("NEXT_REDIRECT");
+    });
+
+    await expect(act()).rejects.toThrow("NEXT_REDIRECT");
+    expect(redirectMock).toHaveBeenCalledWith(`/auth/signin?next=${encodeURIComponent(returnTo)}`);
+    expect(executeMutationMock).not.toHaveBeenCalled();
   });
 
   it("createOrder returns GraphQL failure message", async () => {

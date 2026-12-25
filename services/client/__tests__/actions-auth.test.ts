@@ -196,4 +196,18 @@ describe("auth server actions", () => {
     const result = await signin({}, makeForm("user@example.com", "password123"));
     expect(result).toEqual({ error: "Gateway exploded" });
   });
+  it.each([
+    ["/tickets/t1", "/tickets/t1"],
+    ["//evil.example", "/"],
+    ["/\\evil.example", "/"],
+  ])("signup with next=%s redirects to %s", async (next, target) => {
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(new Response("{}", { status: 201 })));
+    const form = makeForm("a@b.co", "Password123!");
+    form.set("next", next);
+
+    await signup({}, form);
+
+    expect(redirectMock).toHaveBeenCalledWith(target);
+    vi.unstubAllGlobals();
+  });
 });

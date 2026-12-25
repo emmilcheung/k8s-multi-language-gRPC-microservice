@@ -75,7 +75,8 @@ async function persistAuthCookies(setCookieHeader: string | null): Promise<void>
 function isSafeRedirect(url: string | null | undefined): url is string {
   if (!url) return false;
   // Relative path — same origin, always safe
-  if (url.startsWith("/") && !url.startsWith("//")) return true;
+  // Browsers read "/\\host" like "//host", so a backslash is not a relative path.
+  if (url.startsWith("/") && !url.startsWith("//") && !url.includes("\\")) return true;
   try {
     const parsed = new URL(url);
     if (process.env.NODE_ENV !== "production") {
@@ -104,6 +105,7 @@ export async function signup(
 ): Promise<AuthState> {
   const email = formData.get("email") as string;
   const password = formData.get("password") as string;
+  const next = formData.get("next") as string | null;
 
   if (!email || !password) {
     return { error: "Email and password are required." };
@@ -133,7 +135,7 @@ export async function signup(
     return { error: "An unexpected error occurred." };
   }
 
-  redirect("/");
+  redirect(isSafeRedirect(next) ? next : "/");
 }
 
 // ─── Signin ───────────────────────────────────────────────────────────────────

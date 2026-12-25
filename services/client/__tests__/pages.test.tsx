@@ -313,7 +313,7 @@ describe("AuthPages", () => {
 
   it("renders the signup page inside the same auth shell", async () => {
     const { default: SignupPage } = await import("@/app/auth/signup/page");
-    render(<SignupPage />);
+    render(await SignupPage({ searchParams: Promise.resolve({}) }));
 
     expect(screen.getByText(/the ticketing platform/i)).toBeInTheDocument();
     expect(screen.getByRole("heading", { level: 1, name: /create your account/i })).toBeInTheDocument();

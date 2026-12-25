@@ -4,6 +4,7 @@
 import { redirect } from "next/navigation";
 import { revalidatePath } from "next/cache";
 import { executeMutation } from "@/lib/graphql/execute";
+import { getValidAccessToken } from "@/lib/server-utils";
 import {
   CancelOrderDocument,
   CreateOrderDocument,
@@ -25,6 +26,15 @@ function isRedirectError(error: unknown): error is Error & { digest?: string } {
   return typeof redirectError.digest === "string" && redirectError.digest.startsWith("NEXT_REDIRECT");
 }
 
+/**
+ * A buyer without a session is sent to sign in and brought back afterwards,
+ * instead of being shown the gateway's refusal of an anonymous order.
+ */
+async function requireSession(returnTo: string): Promise<void> {
+  if (await getValidAccessToken()) return;
+  redirect(`/auth/signin?next=${encodeURIComponent(returnTo)}`);
+}
+
 export async function createOrder(
   ticketId: string,
   _prev: OrderState,
@@ -35,6 +45,7 @@ export async function createOrder(
   if (isNaN(quantity) || quantity < 1) {
     return { error: "Quantity must be at least 1." };
   }
+  await requireSession(`/tickets/${ticketId}`);
 
   try {
     const data = await executeMutation(CreateOrderDocument, {
@@ -124,6 +135,7 @@ export async function createManualSeatedOrder(
   if (!Array.isArray(seatIds) || seatIds.length === 0) {
     return { error: "At least one seat must be selected." };
   }
+  await requireSession(`/tickets/${ticketId}/seats`);
 
   try {
     const data = await executeMutation(CreateSeatedOrderDocument, {
@@ -158,6 +170,7 @@ export async function createAutoAssignSeatedOrder(
 
   if (!sectionId) return { error: "Section is required for auto-assign." };
   if (isNaN(quantity) || quantity < 1) return { error: "Quantity must be at least 1." };
+  await requireSession(`/tickets/${ticketId}/seats`);
 
   try {
     const data = await executeMutation(CreateSeatedOrderDocument, {
