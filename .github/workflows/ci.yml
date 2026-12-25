@@ -68,6 +68,10 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      # Runs on every change, so the gate and filter cannot be edited unchecked.
+      - name: CI gate and path filter self-test
+        run: .github/scripts/test-ci-gate.sh
+
       - uses: dorny/paths-filter@v3
         id: filter
         with:
@@ -96,6 +100,7 @@ jobs:
               - 'services/client/lib/graphql/operations/**'
             helm:
               - 'infra/helm/**'
+              - 'infra/queue-system/**'
               - '.github/workflows/ci.yml'
             kong:
               - 'services/kong-gateway/**'
@@ -149,6 +154,7 @@ jobs:
               - 'buf.yaml'
               - 'buf.gen.yaml'
               - 'docker-compose.yml'
+              - '.github/scripts/**'
 
       - name: Set skip-ci output (true if only markdown/docs changed)
         id: set-skip-ci
@@ -1850,27 +1856,12 @@ jobs:
     if: always()
     needs: [changes, attendance, auth, client, expiration, graphql, helm-validate, queue, kong, mcp, mcp-package, order, payment, proto, ticket, user, venue, e2e]
     steps:
-      - name: Check all jobs passed (or skip if only markdown changed)
-        run: |
-          skip_ci='${{ needs.changes.outputs.skip-ci }}'
-          if [ "$skip_ci" = "true" ]; then
-            echo "✓ CI skipped — only markdown/docs files changed"
-            exit 0
-          fi
-          
-          results='${{ toJSON(needs) }}'
-          echo "$results" | python3 -c "
-          import sys, json
-          needs = json.load(sys.stdin)
-          failed = [
-            name for name, job in needs.items()
-            if job['result'] not in ('success', 'skipped')
-          ]
-          if failed:
-            print('Failed or cancelled jobs:', ', '.join(failed))
-            sys.exit(1)
-          print('All jobs passed or were skipped.')
-          "
+      - uses: actions/checkout@v4
+
+      - name: Check no needed job failed or was cancelled
+        run: python3 .github/scripts/ci-gate.py
+        env:
+          NEEDS_JSON: ${{ toJSON(needs) }}
 
   ci-expected:
     name: CIExpected
