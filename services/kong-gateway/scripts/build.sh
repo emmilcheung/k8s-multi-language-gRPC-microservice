@@ -293,6 +293,23 @@ if values.get('QUEUE_GATE_ARMED') == 'true' and not re.fullmatch(r'[A-Za-z0-9_-]
     print('  Set QUEUE_EVENT_ID to the armed event (the same value as the client QUEUE_EVENT_ID).', file=sys.stderr)
     sys.exit(1)
 
+# ── Validate: an armed gate needs to know what is queued ──────────────────────
+# Only purchases of this ticket and its seating plans need a pass. A missing id
+# would leave the queued event open, so both must be stated: QUEUE_PLAN_IDS is
+# "none" for a general-admission ticket rather than blank. Both are substituted
+# into a Lua string literal, hence the strict UUID shape.
+if values.get('QUEUE_GATE_ARMED') == 'true':
+    uuid_re = r'[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}'
+    if not re.fullmatch(uuid_re, values.get('QUEUE_TICKET_ID', '')):
+        print('ERROR: QUEUE_GATE_ARMED is "true" but QUEUE_TICKET_ID is empty or not a UUID.', file=sys.stderr)
+        print('  Set QUEUE_TICKET_ID to the ticket whose sale is queued (the same value as the client QUEUE_TICKET_ID).', file=sys.stderr)
+        sys.exit(1)
+    plan_ids = values.get('QUEUE_PLAN_IDS', '')
+    if plan_ids != 'none' and not re.fullmatch(f'{uuid_re}(,{uuid_re})*', plan_ids):
+        print('ERROR: QUEUE_GATE_ARMED is "true" but QUEUE_PLAN_IDS is not "none" or a comma-separated list of UUIDs.', file=sys.stderr)
+        print('  List every seating plan of the queued ticket, or set "none" if it has no seating plan.', file=sys.stderr)
+        sys.exit(1)
+
 # ── Validate: an armed gate needs the user-id signing key ─────────────────────
 # Buyers get their purchase pass from queue-service through the queue-redeem
 # route, and queue-service only trusts the account in X-User-Id-Sig. Without
@@ -396,7 +413,7 @@ content = re.sub(r'[ \t]*\{\{OAUTH_DENY_LUA\}\}', lambda m: deny_lua_block, cont
 # ── Substitute {{QUEUE_GATE_LUA:<mode>}} ─────────────────────────────────────
 # Modes: graphql-purchase (gate bodies naming a purchase mutation) and always
 # (gate every request). The Lua keeps its {{QUEUE_*}} scalars; the pass below fills them.
-QUEUE_GATE_MODES = ('graphql-purchase', 'always')
+QUEUE_GATE_MODES = ('graphql-purchase', 'rest-purchase')
 
 with open(queue_lua_path) as f:
     queue_lua_content = f.read()

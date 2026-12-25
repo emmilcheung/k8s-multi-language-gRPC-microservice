@@ -37,13 +37,18 @@ chmod 755 "${WORK}"
 
 SECRET="queue-gate-test-secret-0123456789abcdef"
 EVENT="11111111-2222-3333-4444-555555555555"
+# The queued ticket and its two plans; every other id is free to buy.
+QT="aaaaaaaa-0000-4000-8000-000000000001"
+QP="bbbbbbbb-0000-4000-8000-000000000001"
+QP2="bbbbbbbb-0000-4000-8000-000000000002"
 render() { # <mode> <armed> <out>
   sed -e "s|QUEUE_GATE_MODE_PLACEHOLDER|$1|" -e "s|{{QUEUE_GATE_ARMED}}|$2|" \
       -e "s|{{QUEUE_HMAC_SECRET}}|${SECRET}|" -e "s|{{QUEUE_EVENT_ID}}|${EVENT}|" \
+      -e "s|{{QUEUE_TICKET_ID}}|${QT}|" -e "s|{{QUEUE_PLAN_IDS}}|${QP},${QP2}|" \
       "${GATEWAY_DIR}/plugins/queue-gate.lua" > "$3"
 }
 render graphql-purchase true  "${WORK}/graphql.lua"
-render always           true  "${WORK}/always.lua"
+render rest-purchase    true  "${WORK}/rest.lua"
 render graphql-purchase false "${WORK}/disarmed.lua"
 
 cat > "${WORK}/harness.lua" <<'LUAEOF'
@@ -84,7 +89,25 @@ local APQ    = cjson.encode({ operationName = "Hold", variables = {},
 -- S is "S": the router decodes JSON before parsing GraphQL, so must the gate.
 local ESCAPED = '{"query":"mutation { hold\\u0053eats(planId: \\"p\\", seatIds: []) { id } }"}'
 
--- { label, script, method, body, cookie pass, jwt sub, expected status or nil for "passes through" }
+-- Which tickets and plans the gate is about.
+local QT = "aaaaaaaa-0000-4000-8000-000000000001"
+local QP = "bbbbbbbb-0000-4000-8000-000000000001"
+local QP2 = "bbbbbbbb-0000-4000-8000-000000000002"
+local OT = "cccccccc-0000-4000-8000-000000000001"
+local OP = "dddddddd-0000-4000-8000-000000000001"
+local HOLD_DOC = "mutation HoldSeats($planId: ID!, $seatIds: [ID!]!) { holdSeats(planId: $planId, seatIds: $seatIds) { held } }"
+local ORDER_DOC = "mutation CreateOrder($input: CreateOrderInput!) { createOrder(input: $input) { id } }"
+local SEATED_DOC = "mutation S($input: CreateSeatedOrderInput!) { createSeatedOrder(input: $input) { id } }"
+local function op(query, variables) return cjson.encode({ query = query, variables = variables }) end
+local function hold(plan) return op(HOLD_DOC, { planId = plan, seatIds = { "s" } }) end
+local function order(ticket) return op(ORDER_DOC, { input = { ticketId = ticket, quantity = 1 } }) end
+local function seated(ticket, plan) return op(SEATED_DOC, { input = { ticketId = ticket, planId = plan } }) end
+local function literal(args) return op("mutation { createOrder(" .. args .. ") { id } }") end
+local function rest(ticket, plan) return cjson.encode({ ticketId = ticket, planId = plan }) end
+local ORDERS, SEATED = "/api/orders", "/api/orders/seated"
+local function hold_path(plan) return "/api/seating-plans/" .. plan .. "/seats/hold" end
+
+-- { label, script, method, body, cookie pass, jwt sub, expected status or nil for "passes through", path }
 local cases = {
   { "read query, no pass",                         "graphql", "POST", READ, nil, USER, nil },
   { "holdSeats, no pass",                          "graphql", "POST", HOLD, nil, USER, 403 },
@@ -114,18 +137,67 @@ local cases = {
   { "a longer name containing a gated one",        "graphql", "POST",
     gql('query { createOrderPreview { id } }'), nil, USER, nil },
   { "CORS preflight",                              "graphql", "OPTIONS", "", nil, nil, nil },
-  { "REST route, no pass",                         "always",  "POST", "{}", nil, USER, 403 },
-  { "REST route, valid pass",                      "always",  "POST", "{}", good, USER, nil },
-  { "REST route, expired pass",                    "always",  "POST", "{}", expired, USER, 403 },
-  { "REST route, another event's pass",            "always",  "POST", "{}", other_evt, USER, 403 },
-  { "REST route, another user's pass",             "always",  "POST", "{}", other_usr, USER, 403 },
-  { "REST route, pass under a look-alike cookie",  "always",  "POST", "{}", "xqq_pass", USER, 403 },
+  { "REST route, no pass",                         "rest",    "POST", "{}", nil, USER, 403 },
+  { "REST route, valid pass",                      "rest",    "POST", "{}", good, USER, nil },
+  { "REST route, expired pass",                    "rest",    "POST", "{}", expired, USER, 403 },
+  { "REST route, another event's pass",            "rest",    "POST", "{}", other_evt, USER, 403 },
+  { "REST route, another user's pass",             "rest",    "POST", "{}", other_usr, USER, 403 },
+  { "REST route, pass under a look-alike cookie",  "rest",    "POST", "{}", "xqq_pass", USER, 403 },
   { "gate not armed: holdSeats, no pass",          "disarmed", "POST", HOLD, nil, USER, nil },
+  -- Scope: only the queued ticket and its plans need a pass.
+  { "another ticket's order needs no pass",        "graphql", "POST", order(OT), nil, USER, nil },
+  { "queued ticket's order",                       "graphql", "POST", order(QT), nil, USER, 403 },
+  { "queued ticket id in upper case",              "graphql", "POST", order(QT:upper()), nil, USER, 403 },
+  { "queued ticket with a valid pass",             "graphql", "POST", order(QT), good, USER, nil },
+  { "another plan's hold needs no pass",           "graphql", "POST", hold(OP), nil, USER, nil },
+  { "queued plan's hold",                          "graphql", "POST", hold(QP), nil, USER, 403 },
+  { "second queued plan's hold",                   "graphql", "POST", hold(QP2), nil, USER, 403 },
+  { "another event's seated order",                "graphql", "POST", seated(OT, OP), nil, USER, nil },
+  { "queued ticket paired with another plan",      "graphql", "POST", seated(QT, OP), nil, USER, 403 },
+  { "queued plan paired with another ticket",      "graphql", "POST", seated(OT, QP), nil, USER, 403 },
+  { "literal arguments for another ticket",        "graphql", "POST",
+    literal('input: { ticketId: "' .. OT .. '", quantity: 1 }'), nil, USER, nil },
+  { "literal arguments for the queued ticket",     "graphql", "POST",
+    literal('input: { ticketId: "' .. QT .. '", quantity: 1 }'), nil, USER, 403 },
+  { "variable inside a literal input",             "graphql", "POST",
+    op("mutation($t: ID!) { createOrder(input: { ticketId: $t, quantity: 1 }) { id } }", { t = QT }), nil, USER, 403 },
+  { "second call in one operation is queued",      "graphql", "POST",
+    op("mutation($a: CreateOrderInput!, $b: CreateOrderInput!) { x: createOrder(input: $a) { id } y: createOrder(input: $b) { id } }",
+      { a = { ticketId = OT }, b = { ticketId = QT } }), nil, USER, 403 },
+  { "queued call behind a free one in a batch",    "graphql", "POST",
+    cjson.encode({ cjson.decode(order(OT)), cjson.decode(order(QT)) }), nil, USER, 403 },
+  { "purchase inside a fragment",                  "graphql", "POST",
+    op("mutation($input: CreateOrderInput!) { ...F } fragment F on Mutation { createOrder(input: $input) { id } }",
+      { input = { ticketId = QT } }), nil, USER, 403 },
+  { "comment posing as the arguments",             "graphql", "POST",
+    op('mutation { createOrder # (input: {ticketId: "' .. OT .. '"})\n (input: {ticketId: "' .. QT .. '"}) { id } }'),
+    nil, USER, 403 },
+  { "variable left to its default",                "graphql", "POST",
+    op('mutation($t: ID! = "' .. QT .. '") { createOrder(input: { ticketId: $t }) { id } }', {}), nil, USER, 403 },
+  { "missing variables",                           "graphql", "POST", op(ORDER_DOC), nil, USER, 403 },
+  { "escaped string literal",                      "graphql", "POST",
+    literal('input: { ticketId: "\\u0061' .. QT:sub(2) .. '" }'), nil, USER, 403 },
+  { "block string literal",                        "graphql", "POST",
+    literal('input: { ticketId: """' .. OT .. '""" }'), nil, USER, 403 },
+  { "duplicate argument",                          "graphql", "POST",
+    literal('input: { ticketId: "' .. OT .. '", ticketId: "' .. QT .. '" }'), nil, USER, 403 },
+  { "ticket id in a looser UUID form",             "graphql", "POST", order((QT:gsub("-", ""))), nil, USER, 403 },
+  { "plan id that is not a string",                "graphql", "POST", seated(OT, 7), nil, USER, 403 },
+  { "unterminated string",                         "graphql", "POST",
+    op('mutation { createOrder(input: {ticketId: "' .. OT, {}), nil, USER, 403 },
+  { "REST order for another ticket",               "rest",    "POST", rest(OT), nil, USER, nil, ORDERS },
+  { "REST order for the queued ticket",            "rest",    "POST", rest(QT), nil, USER, 403, ORDERS },
+  { "REST seated order on a queued plan",          "rest",    "POST", rest(OT, QP), nil, USER, 403, SEATED },
+  { "REST seated order for another event",         "rest",    "POST", rest(OT, OP), nil, USER, nil, SEATED },
+  { "REST order that is not JSON",                 "rest",    "POST", "ticketId=" .. OT, nil, USER, 403, ORDERS },
+  { "REST hold on another plan",                   "rest",    "POST", "{}", nil, USER, nil, hold_path(OP) },
+  { "REST hold on a queued plan",                  "rest",    "POST", "{}", nil, USER, 403, hold_path(QP) },
+  { "REST hold with an encoded plan id",           "rest",    "POST", "{}", nil, USER, 403, hold_path("%62" .. QP:sub(2)) },
 }
 
 local failed = 0
 for _, c in ipairs(cases) do
-  local label, script, method, body, cookie_pass, sub, want = c[1], c[2], c[3], c[4], c[5], c[6], c[7]
+  local label, script, method, body, cookie_pass, sub, want, path = c[1], c[2], c[3], c[4], c[5], c[6], c[7], c[8]
   local cookie = "other=1"
   if cookie_pass == "xqq_pass" then
     cookie = "xqq_pass=" .. good
@@ -139,6 +211,7 @@ for _, c in ipairs(cases) do
     ctx = { shared = { authenticated_jwt_token = jwt(sub) } },
     request = {
       get_method = function() return method end,
+      get_path = function() return path or ORDERS end,
       get_header = function(name) if name:lower() == "cookie" then return cookie end end,
       -- Same contract as the PDK: a decoded table, or nil plus an error.
       get_body = function(mime)
@@ -177,7 +250,7 @@ else
 fi
 echo "${out}" | grep -E '^(PASS|FAIL):' || true
 total="$(grep -cE '^(PASS|FAIL):' <<<"${out}" || true)"
-if [[ "${rc}" -ne 0 || "${total}" -lt 27 ]]; then
+if [[ "${rc}" -ne 0 || "${total}" -lt 60 ]]; then
   [[ "${total}" -eq 0 ]] && echo "${out}" >&2
   echo "FAIL: queue gate behavioural test (resty exit ${rc}, ${total} cases reported)" >&2
   exit 1
