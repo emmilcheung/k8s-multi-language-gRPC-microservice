@@ -1,0 +1,27 @@
+package com.ticketing.orders.graphql;
+
+import com.ticketing.orders.exception.BadRequestException;
+import graphql.GraphQLError;
+import org.springframework.graphql.data.method.annotation.GraphQlExceptionHandler;
+import org.springframework.graphql.execution.ErrorType;
+import org.springframework.web.bind.annotation.ControllerAdvice;
+
+import java.util.Map;
+
+/**
+ * GraphQL counterpart of the REST {@code GlobalExceptionHandler}: a request the
+ * service rejects is reported as a client error carrying the same code and
+ * message as the REST response, not as {@code INTERNAL_ERROR}.
+ */
+@ControllerAdvice
+public class GraphQlExceptionAdvice {
+
+    @GraphQlExceptionHandler
+    public GraphQLError handleBadRequest(BadRequestException ex) {
+        return GraphQLError.newError()
+                .errorType(ErrorType.BAD_REQUEST)
+                .message(ex.getMessage())
+                .extensions(Map.of("code", "BAD_REQUEST"))
+                .build();
+    }
+}
