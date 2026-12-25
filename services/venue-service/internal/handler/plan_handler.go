@@ -83,12 +83,29 @@ type createPlanRequest struct {
 	PricingMode      string `json:"pricingMode"`
 }
 
-// updatePlanRequest is the request body for updating a seating plan.
+// updatePlanRequest is the request body for updating a seating plan. Name is
+// required; every other field keeps its stored value when omitted.
 type updatePlanRequest struct {
 	Name             string `json:"name"`
-	MaxSeatsPerOrder int    `json:"maxSeatsPerOrder"`
+	MaxSeatsPerOrder *int   `json:"maxSeatsPerOrder"`
 	AssignmentMode   string `json:"assignmentMode"`
 	PricingMode      string `json:"pricingMode"`
+}
+
+// validatePlanModes returns the message for a mode the database would refuse,
+// or "" when both are acceptable. An empty mode means "not supplied".
+func validatePlanModes(assignmentMode, pricingMode string) string {
+	switch assignmentMode {
+	case "", "manual", "auto":
+	default:
+		return `assignmentMode must be "manual" or "auto"`
+	}
+	switch pricingMode {
+	case "", "single", "section", "seat":
+	default:
+		return `pricingMode must be "single", "section" or "seat"`
+	}
+	return ""
 }
 
 // activatePlanRequest is the request body for activating a plan.
@@ -168,6 +185,9 @@ func (h *PlanHandler) Create(c echo.Context) error {
 	}
 	if req.Name == "" {
 		return c.JSON(http.StatusUnprocessableEntity, errorResponse("name is required"))
+	}
+	if msg := validatePlanModes(req.AssignmentMode, req.PricingMode); msg != "" {
+		return c.JSON(http.StatusBadRequest, errorResponse(msg))
 	}
 
 	ctx := c.Request().Context()
@@ -282,19 +302,30 @@ func (h *PlanHandler) Update(c echo.Context) error {
 	if req.Name == "" {
 		return c.JSON(http.StatusUnprocessableEntity, errorResponse("name is required"))
 	}
+	if msg := validatePlanModes(req.AssignmentMode, req.PricingMode); msg != "" {
+		return c.JSON(http.StatusBadRequest, errorResponse(msg))
+	}
+	if req.MaxSeatsPerOrder != nil && *req.MaxSeatsPerOrder <= 0 {
+		return c.JSON(http.StatusBadRequest, errorResponse("maxSeatsPerOrder must be greater than 0"))
+	}
 
 	existing, actorUser, actorAccount, handled, err := h.authorizeEdit(c, organizerID, id, http.StatusNotFound, "seating plan not found")
 	if handled {
 		return err
 	}
 
-	p := &repository.SeatingPlan{
-		ID:               id,
-		OrganizerID:      existing.OrganizerID,
-		Name:             req.Name,
-		MaxSeatsPerOrder: req.MaxSeatsPerOrder,
-		AssignmentMode:   req.AssignmentMode,
-		PricingMode:      req.PricingMode,
+	// Start from the stored plan so that omitted fields are not reset.
+	updated := *existing
+	p := &updated
+	p.Name = req.Name
+	if req.MaxSeatsPerOrder != nil {
+		p.MaxSeatsPerOrder = *req.MaxSeatsPerOrder
+	}
+	if req.AssignmentMode != "" {
+		p.AssignmentMode = req.AssignmentMode
+	}
+	if req.PricingMode != "" {
+		p.PricingMode = req.PricingMode
 	}
 
 	ctx := c.Request().Context()
