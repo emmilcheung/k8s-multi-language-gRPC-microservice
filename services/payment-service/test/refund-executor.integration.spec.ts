@@ -15,6 +15,7 @@ import { eq } from 'drizzle-orm';
 import * as fs from 'fs';
 import * as path from 'path';
 import * as schema from '../src/database/schema';
+import { endPool } from './end-pool';
 import {
   MAX_REFUND_ATTEMPTS,
   RefundExecutorService,
@@ -146,7 +147,7 @@ beforeAll(async () => {
 });
 
 afterAll(async () => {
-  await pool.end();
+  await endPool(pool);
   await pgContainer.stop();
 });
 

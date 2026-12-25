@@ -31,13 +31,20 @@ import (
 //
 // Every attempt has its own token. An entry whose attempt has not ended the row
 // is resolved against the ledger without any clock: if the row is still
-// RESERVED the attempt is fenced (token added to the row's endAborted, which the
-// transition's filter excludes, so a write that is still in flight can never end
-// the row) and the entry is dropped; if the row was ended by this token the
-// counters are applied; if another attempt (or an older replica) ended it the
-// entry is dropped. A pushed entry never reappears after its end is complete,
+// RESERVED the attempt is fenced (see below, so a write that is still in flight
+// can never end the row) and the entry is dropped; if the row was ended by this
+// token the counters are applied; if another attempt (or an older replica) ended
+// it the entry is dropped. A pushed entry never reappears after its end is complete,
 // because an attempt only continues to step 2 once step 1 was acknowledged. Time
 // only decides when recovery looks (pendingEndRetryAfter).
+//
+// The fence has a fixed size. An entry records the row's endEpoch as its attempt
+// read it, and the transition matches only while endEpoch has not passed that
+// value. Rejecting the attempt raises endEpoch above it, which also rejects
+// every other attempt that read the same value; those fail and can be retried.
+// Older replicas know only endAborted, a list of rejected tokens: their entries
+// (no epoch) are still rejected by adding the token there, and the transition
+// still excludes listed tokens, so their rejections bind this version too.
 
 // pendingEndRetryAfter is how old a pending end must be before the reconciler
 // looks at it. It is a politeness delay: fencing an attempt that is merely slow
@@ -58,6 +65,9 @@ type pendingEnd struct {
 	Quantity      int       `bson:"quantity"`
 	Sold          bool      `bson:"sold"` // true: the units become sold, false: they are released
 	At            time.Time `bson:"at"`
+	// Epoch is the row's endEpoch as the attempt read it; nil on entries written
+	// by older replicas.
+	Epoch *int64 `bson:"epoch,omitempty"`
 }
 
 // endOutcome is what resolveEnd learned about one pending end.
@@ -98,13 +108,18 @@ func (r *MongoTicketRepository) endReservation(ctx context.Context, reservationI
 	// Step 1.
 	token := uuid.NewString()
 	entry := pendingEnd{ID: token, ReservationID: row.ID, Quantity: row.Quantity,
-		Sold: target == ReservationStatusSold, At: time.Now().UTC()}
+		Sold: target == ReservationStatusSold, At: time.Now().UTC(), Epoch: &row.EndEpoch}
 	if _, pushErr := r.collection.UpdateOne(ctx, bson.M{"_id": row.TicketID},
 		bson.M{"$push": bson.M{"pendingEnds": entry}}); pushErr != nil {
-		// The entry may exist. Nothing has changed on the row, so fence and drop it.
+		// The entry may exist. This attempt stops here and never writes the row,
+		// so it needs no fence: drop it. If the push lands later, recovery
+		// resolves it.
 		postCtx, postCancel := r.followUpContext(ctx)
 		defer postCancel()
-		r.cleanUpEnd(postCtx, row.TicketID, row.ID, token)
+		if err := r.dropEnd(postCtx, row.TicketID, token); err != nil {
+			r.log.Error("could not drop pending end; recovery will settle it",
+				zap.String("ticketId", row.TicketID), zap.String("reservationId", row.ID), zap.Error(err))
+		}
 		return fmt.Errorf("record pending end: %w", pushErr)
 	}
 
@@ -115,14 +130,18 @@ func (r *MongoTicketRepository) endReservation(ctx context.Context, reservationI
 	}
 	var ended TicketReservation
 	err = r.reservations.FindOneAndUpdate(ctx,
-		bson.M{"_id": reservationID, "status": ReservationStatusReserved, "endAborted": bson.M{"$ne": token}},
-		bson.M{"$set": set}, options.FindOneAndUpdate().SetReturnDocument(options.After)).Decode(&ended)
+		bson.M{"_id": reservationID, "status": ReservationStatusReserved,
+			"endEpoch": bson.M{"$not": bson.M{"$gt": row.EndEpoch}}, "endAborted": bson.M{"$ne": token}},
+		// A row never returns to RESERVED, so an ended one needs no token list.
+		bson.M{"$set": set, "$unset": bson.M{"endAborted": ""}}, options.FindOneAndUpdate().SetReturnDocument(options.After)).Decode(&ended)
 	if errors.Is(err, mongo.ErrNoDocuments) {
-		// Not RESERVED any more: someone else ended it. Our entry is dropped
-		// (their token owns the end) and the answer follows the row's state.
+		// No match has two causes: another call ended the row, or this attempt
+		// was fenced (endEpoch raised past the value it read, or its token in
+		// endAborted) and the row may still be RESERVED. Our entry is settled
+		// and the answer follows the row's state.
 		postCtx, postCancel := r.followUpContext(ctx)
 		defer postCancel()
-		r.cleanUpEnd(postCtx, row.TicketID, row.ID, token)
+		r.cleanUpEnd(postCtx, row.TicketID, entry)
 		var now TicketReservation
 		if findErr := r.reservations.FindOne(postCtx, bson.M{"_id": reservationID}).Decode(&now); findErr != nil {
 			return fmt.Errorf("find reservation: %w", findErr)
@@ -137,7 +156,7 @@ func (r *MongoTicketRepository) endReservation(ctx context.Context, reservationI
 		// now: it either fences the attempt or finds the row ended by it.
 		postCtx, postCancel := r.followUpContext(ctx)
 		defer postCancel()
-		out, resErr := r.resolveEnd(postCtx, row.TicketID, row.ID, token)
+		out, resErr := r.resolveEnd(postCtx, row.TicketID, entry)
 		if resErr == nil && out != endDropped {
 			r.dropHold(ctx, ledgerHold(&row))
 			return nil // it did end, and the counters follow it
@@ -226,18 +245,23 @@ func (r *MongoTicketRepository) dropEnd(ctx context.Context, ticketID, token str
 
 // cleanUpEnd resolves an entry after a failed step, logging instead of failing:
 // the entry stays on the ticket and recovery resolves it.
-func (r *MongoTicketRepository) cleanUpEnd(ctx context.Context, ticketID, reservationID, token string) {
-	if _, err := r.resolveEnd(ctx, ticketID, reservationID, token); err != nil {
+func (r *MongoTicketRepository) cleanUpEnd(ctx context.Context, ticketID string, e pendingEnd) {
+	if _, err := r.resolveEnd(ctx, ticketID, e); err != nil {
 		r.log.Error("could not resolve pending end; recovery will settle it",
-			zap.String("ticketId", ticketID), zap.String("reservationId", reservationID), zap.Error(err))
+			zap.String("ticketId", ticketID), zap.String("reservationId", e.ReservationID), zap.Error(err))
 	}
 }
 
-// resolveEnd settles the pending end `token` against the ledger, without relying
+// resolveEnd settles the pending end e against the ledger, without relying
 // on time or on knowing whether its creator is alive (see the comment at the top
 // of this file). Every outcome removes the entry; the counters change only when
 // the row was ended by this token, and then at most once.
-func (r *MongoTicketRepository) resolveEnd(ctx context.Context, ticketID, reservationID, token string) (endOutcome, error) {
+func (r *MongoTicketRepository) resolveEnd(ctx context.Context, ticketID string, e pendingEnd) (endOutcome, error) {
+	reservationID, token := e.ReservationID, e.ID
+	fence := bson.M{"$addToSet": bson.M{"endAborted": token}}
+	if e.Epoch != nil {
+		fence = bson.M{"$max": bson.M{"endEpoch": *e.Epoch + 1}}
+	}
 	for attempt := 0; attempt < 3; attempt++ {
 		var row TicketReservation
 		err := r.reservations.FindOne(ctx, bson.M{"_id": reservationID}).Decode(&row)
@@ -251,8 +275,7 @@ func (r *MongoTicketRepository) resolveEnd(ctx context.Context, ticketID, reserv
 		case row.Status == ReservationStatusReserved:
 			// Fence: after this the attempt can never end the row.
 			res, fenceErr := r.reservations.UpdateOne(ctx,
-				bson.M{"_id": reservationID, "status": ReservationStatusReserved},
-				bson.M{"$addToSet": bson.M{"endAborted": token}})
+				bson.M{"_id": reservationID, "status": ReservationStatusReserved}, fence)
 			if fenceErr != nil {
 				return endDropped, fmt.Errorf("fence pending end: %w", fenceErr)
 			}
@@ -319,7 +342,7 @@ func (r *MongoTicketRepository) RecoverPendingEnds(ctx context.Context, after st
 				continue
 			}
 			n++
-			if _, err := r.resolveEnd(ctx, d.ID, e.ReservationID, e.ID); err != nil {
+			if _, err := r.resolveEnd(ctx, d.ID, e); err != nil {
 				r.log.Error("resolve pending end failed", zap.String("ticketId", d.ID),
 					zap.String("reservationId", e.ReservationID), zap.Error(err))
 				if firstErr == nil {

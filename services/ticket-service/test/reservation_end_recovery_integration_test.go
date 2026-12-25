@@ -298,6 +298,8 @@ func TestReservationEnd_ShouldNotEndTwice_WhenTransitionArrivesAfterRecovery(t *
 	assert.Equal(t, 0, e.state(t, "tk").Ends)
 	close(g.release)
 	require.Error(t, <-errCh, "the fenced call must not report success")
+	row, _ := e.row(t, "r1")
+	assert.Equal(t, int64(1), row.EndEpoch)
 
 	assert.Equal(t, repository.ReservationStatusReserved, e.rowStatus(t, "r1"), "the late write did not end the row")
 	assert.Equal(t, 2, e.state(t, "tk").Reserved)

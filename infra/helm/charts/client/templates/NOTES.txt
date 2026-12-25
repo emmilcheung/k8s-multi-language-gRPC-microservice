@@ -11,5 +11,11 @@ External access via Kong proxy:
   http://<kong-proxy-ip>/ (all routes proxied through Kong)
 
 Health checks:
-  Liveness:  GET /healthz/live
-  Readiness: GET /healthz/ready
+{{- range $name, $probe := dict "Liveness" .Values.livenessProbe "Readiness" .Values.readinessProbe "Startup" .Values.startupProbe }}
+{{- /* A probe can be removed or use another handler; only an httpGet probe has a path. */}}
+{{- if kindIs "map" $probe }}
+{{- with $probe.httpGet }}
+  {{ printf "%-10s" (print $name ":") }} GET {{ .path | default "/" }}
+{{- end }}
+{{- end }}
+{{- end }}

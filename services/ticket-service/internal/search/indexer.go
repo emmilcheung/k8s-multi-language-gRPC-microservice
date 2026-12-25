@@ -3,6 +3,7 @@ package search
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math/rand"
 	"strconv"
@@ -90,6 +91,7 @@ func (i *Indexer) Run(ctx context.Context) error {
 		i.consumer.Close() //nolint:errcheck
 	}()
 
+	held := kafka.HeldPartitions{}
 	for {
 		select {
 		case <-ctx.Done():
@@ -97,6 +99,7 @@ func (i *Indexer) Run(ctx context.Context) error {
 		default:
 		}
 
+		held.Release(i.consumer, i.log)
 		msg, err := i.consumer.ReadMessage(500 * time.Millisecond)
 		if err != nil {
 			if kerr, ok := err.(confluentkafka.Error); ok && kerr.Code() == confluentkafka.ErrTimedOut {
@@ -108,15 +111,20 @@ func (i *Indexer) Run(ctx context.Context) error {
 
 		topic := *msg.TopicPartition.Topic
 		if err := i.processWithRetry(ctx, topic, msg); err != nil {
-			// processWithRetry only returns an error when DLQ routing itself
-			// fails. In that case we must NOT commit — the offset will be
-			// re-delivered on the next consumer start.
-			i.log.Error("search indexer: message not handled and DLQ write failed — offset NOT committed",
+			// A shutdown cut the processing short: leave the record for the next run.
+			if ctx.Err() != nil {
+				continue
+			}
+			// Otherwise the .dlq did not accept the record. Committing any later
+			// record of this partition would lose it.
+			i.log.Error("search indexer: message not dead-lettered, it will be read again",
 				zap.String("topic", topic),
 				zap.Error(err),
 			)
+			held.Hold(i.consumer, msg, i.log)
 			continue
 		}
+		held.Forget(msg.TopicPartition)
 
 		// Commit offset only after successful processing or successful DLQ routing.
 		if _, commitErr := i.consumer.CommitMessage(msg); commitErr != nil {
@@ -126,12 +134,13 @@ func (i *Indexer) Run(ctx context.Context) error {
 }
 
 // processWithRetry classifies the message and handles it:
-//   - Decode failures are non-retriable: routed directly to DLQ, then committed.
+//   - Decode failures and malformed ids are non-retriable: routed directly to DLQ, then committed.
 //   - Upsert (OpenSearch) failures are transient: retried up to maxRetries times
 //     with exponential back-off; if exhausted, routed to DLQ, then committed.
 //   - Success: committed by the caller.
 //
-// Returns non-nil only when DLQ routing itself fails (offset must NOT be committed).
+// Returns non-nil when DLQ routing fails or ctx is cancelled; the offset must
+// not be committed then.
 func (i *Indexer) processWithRetry(ctx context.Context, topic string, msg *confluentkafka.Message) error {
 	// Extract W3C trace context from Kafka headers so this span is a child of
 	// the producer span (docs/08: every Kafka consumer must propagate trace context).
@@ -202,8 +211,12 @@ func (i *Indexer) processWithRetry(ctx context.Context, topic string, msg *confl
 
 // publishToDLQ routes the raw message to the DLQ topic. Returns nil if the DLQ
 // write succeeded (offset can be committed). Returns an error if DLQ routing
-// itself failed (offset must NOT be committed).
+// itself failed or ctx is cancelled (offset must NOT be committed). A failure
+// seen while shutting down says nothing about the record, so nothing is published.
 func (i *Indexer) publishToDLQ(ctx context.Context, topic string, msg *confluentkafka.Message, processingErr error) error {
+	if ctx.Err() != nil {
+		return fmt.Errorf("context cancelled while processing: %w", ctx.Err())
+	}
 	if i.producer == nil {
 		i.log.Error("search indexer: no DLQ producer configured; message will be lost",
 			zap.String("topic", topic),
@@ -222,18 +235,24 @@ func (i *Indexer) publishToDLQ(ctx context.Context, topic string, msg *confluent
 }
 
 // decodeMessage parses the raw CloudEvent payload into a Doc ready for indexing.
-// Returns a *decodeError on any JSON failure so the caller can route to DLQ without retry.
+// Returns a *decodeError on a JSON failure or a malformed id so the caller can route to DLQ without retry.
 func (i *Indexer) decodeMessage(payload []byte) (Doc, string, int, error) {
 	var envelope struct {
 		Data json.RawMessage `json:"data"`
 	}
 	if err := json.Unmarshal(payload, &envelope); err != nil {
-		return Doc{}, "", 0, &decodeError{cause: fmt.Errorf("unmarshal cloud event envelope: %w", err)}
+		// The decoder's error can quote the payload, so it is not passed on.
+		return Doc{}, "", 0, &decodeError{cause: errors.New("unmarshal cloud event envelope: invalid JSON")}
 	}
 
 	var data kafka.TicketEventData
 	if err := json.Unmarshal(envelope.Data, &data); err != nil {
-		return Doc{}, "", 0, &decodeError{cause: fmt.Errorf("unmarshal ticket event data: %w", err)}
+		return Doc{}, "", 0, &decodeError{cause: errors.New("unmarshal ticket event data: invalid JSON or field type")}
+	}
+
+	// The id is logged and becomes the document id.
+	if !kafka.IsUUID(data.ID) {
+		return Doc{}, "", 0, &decodeError{cause: fmt.Errorf("id: %w", kafka.ErrMalformedID)}
 	}
 
 	return eventToDoc(data, i.log), data.ID, data.Version, nil
@@ -259,8 +278,6 @@ func eventToDoc(d kafka.TicketEventData, log *zap.Logger) Doc {
 	if priceErr != nil {
 		log.Warn("search indexer: failed to parse price; indexing as 0.0",
 			zap.String("ticketId", d.ID),
-			zap.String("rawPrice", d.Price),
-			zap.Error(priceErr),
 		)
 	}
 

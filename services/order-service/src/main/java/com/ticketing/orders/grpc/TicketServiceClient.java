@@ -35,6 +35,7 @@ public class TicketServiceClient {
     private static final Logger log = LoggerFactory.getLogger(TicketServiceClient.class);
     private static final int READ_DEADLINE_SECONDS = 5;
     private static final int WRITE_DEADLINE_SECONDS = 10;
+    private static final int SNAPSHOT_DEADLINE_SECONDS = 2;
 
     /**
      * Start of the FAILED_PRECONDITION description ticket-service returns when a duplicate
@@ -75,6 +76,19 @@ public class TicketServiceClient {
         } catch (StatusRuntimeException e) {
             throw mapGrpcStatus(e, ticketId);
         }
+    }
+
+    // ── Snapshot ────────────────────────────────────────────────────────────────
+
+    /**
+     * Reads the ticket's current state, to fill the local copy. Best-effort: it is not
+     * behind the circuit breaker and has a short deadline, so it never blocks ordering long.
+     *
+     * @throws StatusRuntimeException if ticket-service cannot answer
+     */
+    public GetTicketResponse getTicket(UUID ticketId) {
+        return stub.withDeadlineAfter(SNAPSHOT_DEADLINE_SECONDS, TimeUnit.SECONDS)
+                .getTicket(GetTicketRequest.newBuilder().setTicketId(ticketId.toString()).build());
     }
 
     // ── GA reservation path ────────────────────────────────────────────────────
