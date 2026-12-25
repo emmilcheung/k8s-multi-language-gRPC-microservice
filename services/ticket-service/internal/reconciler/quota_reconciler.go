@@ -18,7 +18,9 @@
 // passes can be two intervals apart, and a crashed leader's pass waits for the
 // lease; a stranded entry is therefore removed within one interval plus 2
 // minutes normally and within two intervals plus 2 minutes after a missed tick
-// or a change of leader.
+// or a change of leader. A ticket needing k turns of 1,000 reads while every
+// ticket stays busy adds k·(floor((N-2)/9)+1) passes for N tickets (see the
+// design document, section 5.4, for the derivation and its assumptions).
 package reconciler
 
 import (
@@ -257,10 +259,18 @@ func (r *Reconciler) Run(ctx context.Context) error {
 }
 
 // recoverAllBuyerHolds checks due entries ticket by ticket within the pass
-// budget. It starts at the ticket where the previous pass ran out of budget (or
-// at the first ticket if that one no longer exists), so a ticket with a lot of
-// due entries cannot starve the ones behind it.
+// budget. It starts at the ticket where the previous pass stopped (or at the
+// first ticket if that one no longer exists). A pass stops either because the
+// budget ran out before a ticket was reached (that ticket is next), or inside a
+// ticket the budget cut short while it may still have due entries (that same
+// ticket is next, with a full allowance). A ticket that used its whole
+// allowance does not hold the position, so one busy ticket cannot starve the
+// others. The position is written only once the pass's outcome is known: a pass
+// interrupted by cancellation leaves the position it started from.
 func (r *Reconciler) recoverAllBuyerHolds(ctx context.Context, holds BuyerHoldRecoverer, tickets []string) {
+	if len(tickets) == 0 {
+		return
+	}
 	resume := r.loadHoldResume(ctx)
 	start := 0
 	for i, id := range tickets {
@@ -269,7 +279,6 @@ func (r *Reconciler) recoverAllBuyerHolds(ctx context.Context, holds BuyerHoldRe
 			break
 		}
 	}
-	r.storeHoldResume(ctx, "")
 	budget := holdsPerPass
 	for n := 0; n < len(tickets); n++ {
 		if ctx.Err() != nil {
@@ -280,8 +289,17 @@ func (r *Reconciler) recoverAllBuyerHolds(ctx context.Context, holds BuyerHoldRe
 			r.storeHoldResume(ctx, id)
 			return
 		}
-		budget -= r.recoverBuyerHolds(ctx, holds, id, budget)
+		used, cut := r.recoverBuyerHolds(ctx, holds, id, budget)
+		budget -= used
+		if ctx.Err() != nil {
+			return
+		}
+		if cut {
+			r.storeHoldResume(ctx, id)
+			return
+		}
 	}
+	r.storeHoldResume(ctx, "")
 }
 
 // loadHoldResume returns the ticket the previous pass stopped at, wherever that
@@ -321,17 +339,20 @@ func (r *Reconciler) storeHoldResume(ctx context.Context, id string) {
 }
 
 // recoverBuyerHolds reads one ticket's due index members, up to the ticket and
-// pass limits, and returns how many it read. Whether to read another batch
+// pass limits, and returns how many it read. cut is true when the pass budget,
+// not the ticket's own allowance, ended the turn while the ticket may still
+// have due entries. Whether to read another batch
 // depends on how many members the last batch read, not on how many were still
 // valid: members whose entry is already gone leave the index but may hide more
 // due members behind them. Members read count against the limits, so a run of
 // stale members is bounded too.
-func (r *Reconciler) recoverBuyerHolds(ctx context.Context, holds BuyerHoldRecoverer, ticketID string, budget int) (used int) {
+func (r *Reconciler) recoverBuyerHolds(ctx context.Context, holds BuyerHoldRecoverer, ticketID string, budget int) (used int, cut bool) {
 	limit := holdsPerTicket
 	if budget < limit {
 		limit = budget
 	}
 	removed := 0
+	drained := false
 	for used < limit {
 		batch := holdBatch
 		if limit-used < batch {
@@ -342,17 +363,19 @@ func (r *Reconciler) recoverBuyerHolds(ctx context.Context, holds BuyerHoldRecov
 		removed += st.Removed
 		if err != nil {
 			r.log.Error("reconciler: recover buyer holds failed", zap.String("ticketID", ticketID), zap.Error(err))
+			drained = true // do not retry a failing ticket first next pass
 			break
 		}
 		if st.Checked < batch {
-			break // fewer members than asked for were read: nothing else is due
+			drained = true // fewer members than asked for were read: nothing else is due
+			break
 		}
 	}
 	if removed > 0 {
 		r.log.Warn("reconciler: removed stranded per-buyer holds",
 			zap.String("ticketID", ticketID), zap.Int("holds", removed))
 	}
-	return used
+	return used, !drained && limit < holdsPerTicket
 }
 
 // reconcileTicket checks the Redis availability for a single ticket and

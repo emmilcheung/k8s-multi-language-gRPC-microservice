@@ -306,12 +306,37 @@ Work per pass is bounded: the index members read (including ones whose entry is
 already gone, which are dropped as they are found) count against 1,000 per
 ticket and 10,000 per pass. Whether another batch is read depends on how many
 members the last batch read, not on how many still had an entry. If a ticket has
-more live entries than that, each pass checks the entries that were checked
-longest ago, so a stranded entry is found within `ceil(live entries of the
-ticket / 1,000)` passes (and the same with 10,000 across all tickets). A pass
-that runs out of budget stores the ticket it stopped at in Redis, so the next
-pass continues there whichever replica leads it; if that ticket no longer exists
-it starts again from the first one.
+more due entries than one turn reads, each turn reads the ones that have been
+due longest. Let `A` = 1,000 (reads per ticket turn), `B` = 10,000 (reads per
+pass), `N` = the number of tickets and `k` = the number of turns a ticket needs
+to reach its stranded entry (`ceil((due entries ahead of it + 1) / A)`).
+
+A pass stops in one of two ways: it completes the whole ticket list, or it
+spends its budget. It stores where the next pass continues: the first ticket it
+did not reach, or, if the budget cut a ticket's turn short, that same ticket,
+which then gets a full allowance. A ticket that used its full `A` does not hold
+the position. The position is written only when the pass ends with a known
+outcome, so a pass that is cancelled keeps the position it started from.
+
+Bound, in the worst case where every ticket always has due entries (live
+entries become due again before each pass). Between two turns of a ticket X,
+every other ticket reads at most `A`, plus at most one cut ticket per pass
+boundary that is read again for up to another `A`. If X is passed over for `p`
+whole passes, those passes read `p·B` in total, so
+`p·B <= (N-1)·A + (p-1)·A`, i.e. `p <= (N-2)·A / (B-A)`. With the defaults
+that is `p <= floor((N-2)/9)`. X therefore gets a turn at least every
+`floor((N-2)/9) + 1` passes (1 pass for up to 10 tickets, 2 for 11 to 19) and
+its stranded entry is checked within `k · (floor((N-2)/9) + 1)` passes. Add the
+latency bound above for the tick and leader-change cost of each pass. When the
+tickets are not all busy a pass finishes the list early, so this is an upper
+bound. Assumptions: the ticket list stays the same between the passes
+concerned, no pass is interrupted, and the position write succeeds (a failed
+write restarts from the first ticket or this replica's own position, which can
+delay a ticket by one more cycle). The position lives in Redis, so it survives a
+change of leader; if its ticket no longer exists the next pass starts from the
+first one. Example: 11 tickets of which the first ten stay busy and the last
+has a stranded entry behind three live ones: pass 1 gives the last ticket the
+rest of the budget, pass 2 starts there with a full allowance and removes it.
 
 Losing one Redis key (the keys have no TTL, but Redis can lose data on a
 failover or a flush) is handled without manual action:
