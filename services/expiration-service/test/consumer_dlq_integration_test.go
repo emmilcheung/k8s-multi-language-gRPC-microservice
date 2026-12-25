@@ -87,7 +87,7 @@ func TestConsumer_FailedMessageRoutedToDLQ(t *testing.T) {
 	require.NoError(t, err)
 	defer rawProducer.Close()
 
-	orderID := "exp-dlq-test-order-001"
+	orderID := "00000000-0000-4000-8000-000000000101"
 	expiresAt := time.Now().Add(10 * time.Minute).UTC().Format(time.RFC3339)
 
 	innerData, err := json.Marshal(map[string]interface{}{

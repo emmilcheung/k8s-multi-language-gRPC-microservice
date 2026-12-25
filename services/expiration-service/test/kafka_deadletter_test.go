@@ -3,6 +3,7 @@ package integration_test
 import (
 	"context"
 	"fmt"
+	"strings"
 	"testing"
 	"time"
 
@@ -27,9 +28,10 @@ func TestOrderConsumerDeadLetters(t *testing.T) {
 			`{"` + payloadMarker,
 			`{"specversion":"1.0","data":"` + payloadMarker + `"}`,
 			`{"specversion":"1.0","data":null}`,
-			`{"specversion":"1.0","data":{"orderId":"o1","expiresAt":"` + payloadMarker + `"}}`,
+			`{"specversion":"1.0","data":{"orderId":"` + idBad + `","expiresAt":"` + payloadMarker + `"}}`,
+			string(record(payloadMarker)),
 		},
-		valid: []string{"good"},
+		valid: []string{idGood},
 		start: func(t *testing.T, brokers, group string, log *zap.Logger, handle func(string) error) func(context.Context) {
 			t.Helper()
 			producer, err := appkafka.NewProducer([]string{brokers}, log)
@@ -43,6 +45,10 @@ func TestOrderConsumerDeadLetters(t *testing.T) {
 					// As in cmd/server: an unparsable expiry fails the record.
 					if _, err := time.Parse(time.RFC3339, data.ExpiresAt); err != nil {
 						return fmt.Errorf("parse expiresAt: not an RFC 3339 time")
+					}
+					// As a scheduler or database error would, quote the id.
+					if strings.Contains(data.OrderID, payloadMarker) {
+						return fmt.Errorf("enqueue expiration task %q", data.OrderID)
 					}
 					return handle(data.OrderID)
 				})

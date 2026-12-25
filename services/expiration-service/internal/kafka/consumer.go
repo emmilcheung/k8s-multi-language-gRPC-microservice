@@ -10,6 +10,7 @@ import (
 	"time"
 
 	confluent "github.com/confluentinc/confluent-kafka-go/v2/kafka"
+	"github.com/google/uuid"
 	"go.uber.org/zap"
 )
 
@@ -96,7 +97,7 @@ func (c *Consumer) Start(ctx context.Context, handler OrderCreatedHandler) {
 			}
 			c.log.Error("message not dead-lettered, it will be read again",
 				zap.String("topic", TopicOrderCreated),
-				zap.String("key", string(msg.Key)),
+				keyField(msg.Key),
 				zap.Error(err),
 			)
 			held.hold(c.c, msg, c.log)
@@ -142,7 +143,8 @@ func (c *Consumer) processMessage(ctx context.Context, msg *confluent.Message, h
 }
 
 // handle deserialises a record and runs the handler with up to maxRetries attempts,
-// with exponential back-off and full jitter. A malformed record is not retried.
+// with exponential back-off and full jitter. A malformed record is not retried, and
+// none of its values are put in the error.
 func (c *Consumer) handle(ctx, processCtx context.Context, msg *confluent.Message, handler OrderCreatedHandler) error {
 	// The decoder's errors can quote the payload, so they are not passed on.
 	var envelope CloudEvent
@@ -153,6 +155,10 @@ func (c *Consumer) handle(ctx, processCtx context.Context, msg *confluent.Messag
 	var data OrderCreatedData
 	if err := json.Unmarshal(envelope.Data, &data); err != nil {
 		return errors.New("unmarshal order created data: invalid JSON or field type")
+	}
+	// The order id is logged and becomes the scheduler's task id.
+	if !isUUID(data.OrderID) {
+		return errors.New("malformed event: orderId is not a UUID")
 	}
 
 	var lastErr error
@@ -180,6 +186,22 @@ func (c *Consumer) handle(ctx, processCtx context.Context, msg *confluent.Messag
 		return nil // success
 	}
 	return fmt.Errorf("handler failed after %d attempts: %w", maxRetries, lastErr)
+}
+
+// isUUID reports whether s is a UUID in the 36-character form order-service
+// writes. uuid.Parse alone also accepts wrappers it does not check.
+func isUUID(s string) bool {
+	_, err := uuid.Parse(s)
+	return len(s) == 36 && err == nil
+}
+
+// keyField logs a record key only when it is an order id: any other key is
+// unvalidated data.
+func keyField(key []byte) zap.Field {
+	if !isUUID(string(key)) {
+		return zap.Skip()
+	}
+	return zap.String("key", string(key))
 }
 
 // exponentialBackoffWithJitter returns a duration using full-jitter exponential back-off.

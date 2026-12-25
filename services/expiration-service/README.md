@@ -21,7 +21,8 @@ time, and then publishes an `expiration.order.expiration_complete` event so
 | DLQ | `orders.order.created.dlq` | as consumed |
 
 A record that cannot be processed, malformed ones included, is published to the
-DLQ before its offset is committed. If the DLQ rejects it, its partition waits
+DLQ before its offset is committed. An `orderId` that is not a UUID is not
+retried, and neither it nor a non-UUID record key is logged. If the DLQ rejects it, its partition waits
 and the record is tried again (see
 [§04](../../docs/04-asynchronous-messaging.md#consumer-rules)). Versions before
 this behaviour dead-lettered to `expiration.order.expiration_complete.dlq`;
