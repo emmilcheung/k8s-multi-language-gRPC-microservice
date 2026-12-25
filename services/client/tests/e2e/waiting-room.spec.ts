@@ -1,9 +1,10 @@
-import { test, expect } from "@playwright/test";
+import { test, expect, type BrowserContext, type Page } from "@playwright/test";
 import { KONG_URL, signupViaApi } from "./_helpers/oauth";
 import { PASSWORD, uniqueEmail } from "./_helpers/flows";
 
-// Requires the full stack + queue group, and the client started with the gate
-// armed against a seeded, already-open, high-rate event. See the run recipe in
+// Requires the full stack + queue group, with the client and Kong both armed
+// against a seeded, already-open, high-rate event. E2E_TICKET_ID is the queued
+// ticket (general admission with stock), the same id as their QUEUE_TICKET_ID. See the run recipe in
 // docs/superpowers/plans/2026-06-16-virtual-waiting-room-connector.md (Task 4).
 // Skipped unless E2E_QUEUE_ARMED=1 so it never runs in the normal E2E pass.
 
@@ -61,4 +62,91 @@ test.describe("virtual waiting room", () => {
     const claims = (jwt: string, i: number) => JSON.parse(Buffer.from(jwt.split(".")[i], "base64url").toString());
     expect(claims(pass!.value, 0).Sub).toBe(claims(accessToken, 1).sub);
   });
+
+  test("other events, existing passes and the door scanner stay open", async ({ page, context, baseURL }) => {
+    const token = await signIn(context, baseURL!);
+    const created = await fetch(`${KONG_URL}/api/tickets`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Cookie: `token=${token}` },
+      body: JSON.stringify({ title: `Not queued ${Date.now()}`, price: "5.00", quota: 10, maxPerUser: 4 }),
+    });
+    expect(created.status).toBe(201);
+    const { id } = (await created.json()) as { id: string };
+    await holdWaitingPage(page);
+
+    for (const path of ["/scan", "/orders", "/settings", `/tickets/${TICKET}/admission`, `/tickets/${id}`]) {
+      await page.goto(path);
+      expect(new URL(page.url()).pathname, path).not.toBe("/wait");
+    }
+    // Buying the other event needs no pass, at the page or at the gateway.
+    await purchaseButton(page).click();
+    await page.waitForURL(/\/orders\/.+/, { timeout: 15000 });
+  });
+
+  test("moving to the queued event inside the app also lands in the waiting room", async ({ page, context, baseURL }) => {
+    await signIn(context, baseURL!);
+    await holdWaitingPage(page);
+    await page.goto("/orders");
+    await page.waitForLoadState("networkidle");
+    await page.evaluate((path) => {
+      (window as unknown as { next: { router: { push(p: string): void } } }).next.router.push(path);
+    }, `/tickets/${TICKET}`);
+    await expect(page).toHaveURL(/\/wait\?e=/);
+  });
+
+  test("an admitted buyer can purchase the queued event", async ({ page, context, baseURL }) => {
+    await signIn(context, baseURL!);
+    await enterThroughQueue(page);
+    await purchaseButton(page).click();
+    await page.waitForURL(/\/orders\/.+/, { timeout: 15000 });
+  });
+
+  // The page redirect alone is not the protection: a server action can be posted
+  // to any open page. Replay the real purchase to /scan, with and without a pass.
+  test("the queued event cannot be bought without a pass through an open page", async ({ page, context, baseURL }) => {
+    const token = await signIn(context, baseURL!);
+    await enterThroughQueue(page);
+    const pass = (await context.cookies()).find((c) => c.name === "qq_pass")!;
+    await page.route(`**/tickets/${TICKET}`, (route) =>
+      route.request().headers()["next-action"]
+        ? route.continue({ url: `${baseURL}/scan` })
+        : route.continue());
+    const press = async () => {
+      const done = page.waitForResponse((r) => Boolean(r.request().headers()["next-action"]));
+      await purchaseButton(page).click();
+      await done;
+    };
+    const orderCount = async () => {
+      const res = await fetch(`${KONG_URL}/api/orders`, { headers: { Cookie: `token=${token}` } });
+      const body = await res.json();
+      return (Array.isArray(body) ? body : body.data).length as number;
+    };
+
+    await context.clearCookies({ name: "qq_pass" });
+    await press();
+    await expect(purchaseButton(page)).toBeEnabled();
+    expect(await orderCount()).toBe(0);
+
+    // The same replay with the pass does buy, so the refusal above was the gate.
+    await context.addCookies([pass]);
+    await page.reload();
+    await press();
+    await expect.poll(orderCount).toBe(1);
+  });
 });
+
+async function signIn(context: BrowserContext, url: string): Promise<string> {
+  const { accessToken } = await signupViaApi();
+  await context.addCookies([{ name: "token", value: accessToken, url }]);
+  return accessToken;
+}
+
+// Keeps a redirected visitor on the waiting page instead of letting it claim.
+const holdWaitingPage = (page: Page) => page.route("**/api/claim**", (r) => r.abort());
+
+const purchaseButton = (page: Page) => page.getByRole("button", { name: /purchase ticket/i });
+
+async function enterThroughQueue(page: Page) {
+  await page.goto(`/tickets/${TICKET}`);
+  await page.waitForURL((u) => u.pathname === `/tickets/${TICKET}` && !u.searchParams.has("qpass"), { timeout: 15000 });
+}

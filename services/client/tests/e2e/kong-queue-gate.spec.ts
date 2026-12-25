@@ -7,7 +7,9 @@
  * redeemed by, so one buyer's pass cannot be handed to another. When disarmed,
  * the gate must be inert.
  * The armed block runs only with E2E_KONG_QUEUE_ARMED=1 against a gateway
- * rendered with QUEUE_GATE_ARMED: "true".
+ * rendered with QUEUE_GATE_ARMED: "true", with E2E_TICKET_ID set to its
+ * QUEUE_TICKET_ID and E2E_PLAN_ID to one of its QUEUE_PLAN_IDS (neither has to
+ * exist).
  */
 import { test, expect } from "@playwright/test";
 import { createHmac } from "node:crypto";
@@ -16,6 +18,10 @@ import { KONG_URL, signupViaApi } from "./_helpers/oauth";
 const ARMED = process.env.E2E_KONG_QUEUE_ARMED === "1";
 const SECRET = process.env.E2E_QUEUE_HMAC_SECRET ?? "dev-secret-change-me-32-chars-minimum";
 const EVENT = process.env.E2E_QUEUE_EVENT_ID ?? "E2E";
+
+const TICKET = process.env.E2E_TICKET_ID ?? "00000000-0000-4000-8000-00000000000a";
+const PLAN = process.env.E2E_PLAN_ID ?? "00000000-0000-4000-8000-00000000000b";
+const OTHER = "00000000-0000-4000-8000-0000000000ff";
 
 const subOf = (jwt: string): string =>
   JSON.parse(Buffer.from(jwt.split(".")[1], "base64url").toString()).sub;
@@ -35,19 +41,19 @@ test.beforeAll(async () => {
   sub = subOf(session);
 });
 
-const createOrder = (qqPass?: string) =>
+const createOrder = (qqPass?: string, ticketId = TICKET) =>
   fetch(`${KONG_URL}/api/orders`, {
     method: "POST",
     headers: {
       "Content-Type": "application/json",
       Cookie: `token=${session}` + (qqPass ? `; qq_pass=${qqPass}` : ""),
     },
-    body: "{}",
+    body: JSON.stringify({ ticketId }),
   });
 
 // The plan does not need to exist: the gate answers before venue-service does.
-const seats = (action: "hold" | "release", qqPass?: string) =>
-  fetch(`${KONG_URL}/api/seating-plans/00000000-0000-0000-0000-000000000000/seats/${action}`, {
+const seats = (action: "hold" | "release", qqPass?: string, planId = PLAN) =>
+  fetch(`${KONG_URL}/api/seating-plans/${planId}/seats/${action}`, {
     method: "POST",
     headers: {
       "Content-Type": "application/json",
@@ -103,7 +109,7 @@ test.describe("armed gate", () => {
     const res = await fetch(`${KONG_URL}/graphql`, {
       method: "POST",
       headers: { "Content-Type": "application/json", Cookie: `token=${session}` },
-      body: JSON.stringify({ query: 'mutation { createOrder(ticketId: "x") { id } }' }),
+      body: JSON.stringify({ query: `mutation { createOrder(input: { ticketId: "${TICKET}" }) { id } }` }),
     });
     expect(res.status).toBe(403);
   });
@@ -112,7 +118,7 @@ test.describe("armed gate", () => {
     const res = await fetch(`${KONG_URL}/graphql`, {
       method: "POST",
       headers: { "Content-Type": "application/json", Cookie: `token=${session}; qq_pass=${pass(sub)}` },
-      body: JSON.stringify({ query: 'mutation { createOrder(ticketId: "x") { id } }' }),
+      body: JSON.stringify({ query: `mutation { createOrder(input: { ticketId: "${TICKET}" }) { id } }` }),
     });
     expect(res.status).toBeLessThan(500);
     expect(res.status).not.toBe(403);
@@ -137,6 +143,18 @@ test.describe("armed gate", () => {
     const res = await seats("release");
     expect(res.status).not.toBe(403);
     expect(res.status).toBeLessThan(500);
+  });
+
+  test("buying another event needs no pass, over REST or GraphQL", async () => {
+    const graphql = await fetch(`${KONG_URL}/graphql`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Cookie: `token=${session}` },
+      body: JSON.stringify({ query: `mutation { createOrder(input: { ticketId: "${OTHER}" }) { id } }` }),
+    });
+    for (const res of [graphql, await createOrder(undefined, OTHER), await seats("hold", undefined, OTHER)]) {
+      expect(res.status).not.toBe(403);
+      expect(res.status).toBeLessThan(500);
+    }
   });
 
   test("REST order reads stay open while armed", async () => {
