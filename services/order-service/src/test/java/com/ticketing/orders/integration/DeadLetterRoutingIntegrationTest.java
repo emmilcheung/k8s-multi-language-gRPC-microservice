@@ -44,7 +44,9 @@ import static org.assertj.core.api.Assertions.assertThat;
  * topic with 3 (read from {@code infra/helm/files/topics.yaml}).
  *
  * <p>Uses the production error handler ({@link KafkaConfig#deadLetterErrorHandler}) with a
- * short back-off and the same retry count (3); the full application context is not needed.
+ * short back-off and the same three retries after the first delivery; the full application
+ * context is not needed. Committed offsets and the production retry timing are covered by
+ * {@code DeadLetterOffsetIntegrationTest}.
  */
 @Testcontainers
 class DeadLetterRoutingIntegrationTest {

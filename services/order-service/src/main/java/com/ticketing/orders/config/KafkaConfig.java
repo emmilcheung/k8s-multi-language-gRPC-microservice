@@ -22,8 +22,10 @@ import java.util.Map;
  * Kafka consumer error handling and dead-letter topic configuration.
  *
  * Policy (AGENTS.md §3.5):
- * - On processing failure: retry with exponential back-off (max 3 attempts).
- * - After retries exhausted: route to the Dead Letter Topic (<original-topic>.dlq).
+ * - On processing failure: three retries after the first delivery, with exponential
+ *   back-off (1 s, 2 s, 4 s).
+ * - After retries exhausted: route to the Dead Letter Topic (<original-topic>.dlq), then
+ *   commit the record's offset.
  * - Never silently discard a message.
  *
  * Note: NewTopic @Beans are intentionally omitted — they trigger KafkaAdmin
@@ -72,8 +74,8 @@ public class KafkaConfig {
     /**
      * Global error handler applied to all @KafkaListener containers.
      *
-     * Retries up to 3 times with exponential back-off starting at 1 s, multiplied by 2
-     * each attempt. After exhausting retries the message is forwarded to
+     * Three retries after the first delivery, with exponential back-off starting at 1 s and
+     * doubling each time (1 s, 2 s, 4 s). After the last retry the message is forwarded to
      * "<original-topic>.dlq".
      */
     @Bean
@@ -95,6 +97,14 @@ public class KafkaConfig {
      * stay together, with no lookup. The original topic, partition and offset travel in the
      * {@code kafka_dlt-original-*} headers, next to the exception headers.
      *
+     * <p>Once the .dlq topic has acknowledged the record, its offset is committed, so a
+     * restart or rebalance does not dead-letter it again. Without this the offset moves only
+     * when a later record on the same partition is processed. Spring applies it only with
+     * ack mode {@code MANUAL_IMMEDIATE} (set in {@code application.yml}) and ignores it
+     * otherwise. A .dlq can still hold duplicates, for example when an acknowledgement is
+     * lost or the service stops between the publish and the commit; deduplicate by the
+     * original topic, partition and offset.
+     *
      * <p>If publishing to the .dlq topic fails (broker down, topic missing, no acknowledgement
      * within {@link #DLQ_SEND_TIMEOUT}), the recoverer throws. The error handler then does not
      * commit the record: it seeks back to it and runs the retry cycle again, logging the
@@ -110,6 +120,8 @@ public class KafkaConfig {
         recoverer.setFailIfSendResultIsError(true);
         recoverer.setWaitForSendResultTimeout(DLQ_SEND_TIMEOUT);
 
-        return new DefaultErrorHandler(recoverer, backOff);
+        DefaultErrorHandler errorHandler = new DefaultErrorHandler(recoverer, backOff);
+        errorHandler.setCommitRecovered(true);
+        return errorHandler;
     }
 }
