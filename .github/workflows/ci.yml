@@ -61,6 +61,7 @@ jobs:
       ticket:     ${{ steps.filter.outputs.ticket }}
       user:       ${{ steps.filter.outputs.user }}
       mcp:        ${{ steps.filter.outputs.mcp }}
+      mcp-package: ${{ steps.filter.outputs.mcp-package }}
       venue:      ${{ steps.filter.outputs.venue }}
       queue:      ${{ steps.filter.outputs.queue }}
       skip-ci:    ${{ steps.set-skip-ci.outputs.skip-ci }}
@@ -74,6 +75,7 @@ jobs:
             attendance:
               - 'services/attendance-service/**'
               - 'proto/**'
+              - 'libs/grpc-stubs/**'
               - '.github/workflows/ci.yml'
             auth:
               - 'services/auth-service/**'
@@ -114,6 +116,7 @@ jobs:
             ticket:
               - 'services/ticket-service/**'
               - 'proto/**'
+              - 'libs/grpc-stubs/**'
               - '.github/workflows/ci.yml'
             user:
               - 'services/user-service/**'
@@ -123,9 +126,13 @@ jobs:
             mcp:
               - 'services/mcp-service/**'
               - '.github/workflows/ci.yml'
+            mcp-package:
+              - 'packages/ticketing-mcp-server/**'
+              - '.github/workflows/ci.yml'
             venue:
               - 'services/venue-service/**'
               - 'proto/**'
+              - 'libs/grpc-stubs/**'
               - '.github/workflows/ci.yml'
             queue:
               - 'services/queue-service/**'
@@ -134,6 +141,8 @@ jobs:
             # skip-ci: true if ONLY markdown/docs files changed (no code/config changes)
             ci-required:
               - 'services/**'
+              - 'packages/**'
+              - 'libs/**'
               - 'proto/**'
               - 'infra/**'
               - '.github/workflows/ci.yml'
@@ -903,6 +912,41 @@ jobs:
         uses: github/codeql-action/upload-sarif@v4
         with:
           sarif_file: trivy-results.sarif
+
+  # ── ticketing-mcp-server package (TypeScript / pnpm / Vitest) ──────────────
+  # Published to npm, so there is no image to build or scan.
+  mcp-package:
+    name: ticketing-mcp-server
+    runs-on: ubuntu-24.04
+    needs: changes
+    if: needs.changes.outputs.mcp-package == 'true'
+    permissions:
+      contents: read
+    defaults:
+      run:
+        working-directory: packages/ticketing-mcp-server
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: pnpm
+          cache-dependency-path: packages/ticketing-mcp-server/pnpm-lock.yaml
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile --silent
+
+      # tsconfig.json includes the specs, so this also type-checks them.
+      - name: Build
+        run: pnpm build
+
+      - name: Unit tests
+        run: pnpm test
 
   # ── proto (buf lint + breaking change detection) ────────────────────────────
   proto:
@@ -1801,7 +1845,7 @@ jobs:
     name: CI
     runs-on: ubuntu-24.04
     if: always()
-    needs: [changes, attendance, auth, client, expiration, graphql, helm-validate, queue, kong, mcp, order, payment, proto, ticket, user, venue, e2e]
+    needs: [changes, attendance, auth, client, expiration, graphql, helm-validate, queue, kong, mcp, mcp-package, order, payment, proto, ticket, user, venue, e2e]
     steps:
       - name: Check all jobs passed (or skip if only markdown changed)
         run: |

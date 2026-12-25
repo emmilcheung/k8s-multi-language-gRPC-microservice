@@ -21,6 +21,7 @@ Production-style e-commerce ticketing platform: polyglot microservices (Go, Java
 | client | `pnpm codegen`, then `pnpm lint` |
 | mcp-service | `pnpm lint` and `pnpm typecheck` |
 | ticket, expiration, venue, attendance | `go vet ./...` and `golangci-lint run` (may not be installed locally; say so if skipped) |
+| packages/ticketing-mcp-server | `pnpm build` |
 | queue | `dotnet build -c Release` |
 | `proto/` | `buf lint`; on PRs also `buf breaking` against main |
 | kong-gateway | in `services/kong-gateway`: `scripts/build.sh` + `scripts/validate.sh` per env, plus the `scripts/test-*.sh` suites |
@@ -28,6 +29,6 @@ Production-style e-commerce ticketing platform: polyglot microservices (Go, Java
 | `infra/helm` | `helm template` piped to `kubeconform`; `tag: latest` is rejected |
 | `infra/terraform` | `terraform fmt -check -recursive`, `init -backend=false` + `validate` per environment |
 
-Not gated by CI: order-service `mvn -q checkstyle:check` (configured in its `pom.xml`; CI runs compile and tests only), and `packages/ticketing-mcp-server` and `libs/grpc-stubs` (no CI job).
+Not gated by CI: order-service `mvn -q checkstyle:check` (configured in its `pom.xml`; CI runs compile and tests only), and `libs/grpc-stubs` on its own (CI only compiles it as part of ticket, venue and attendance).
 
 Client E2E (`cd services/client && pnpm test:e2e`) needs the root `docker-compose.yml` stack up. On macOS the Docker daemon is often stopped: `open -a Docker`, then `docker compose up -d`.
