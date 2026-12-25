@@ -635,8 +635,8 @@ type GetSeatingPlanResponse struct {
 	PlanId         string                 `protobuf:"bytes,1,opt,name=plan_id,json=planId,proto3" json:"plan_id,omitempty"`
 	TicketId       string                 `protobuf:"bytes,2,opt,name=ticket_id,json=ticketId,proto3" json:"ticket_id,omitempty"`
 	Status         string                 `protobuf:"bytes,3,opt,name=status,proto3" json:"status,omitempty"`
-	AssignmentMode string                 `protobuf:"bytes,4,opt,name=assignment_mode,json=assignmentMode,proto3" json:"assignment_mode,omitempty"`
-	PricingMode    string                 `protobuf:"bytes,5,opt,name=pricing_mode,json=pricingMode,proto3" json:"pricing_mode,omitempty"`
+	AssignmentMode string                 `protobuf:"bytes,4,opt,name=assignment_mode,json=assignmentMode,proto3" json:"assignment_mode,omitempty"` // "manual" or "auto"
+	PricingMode    string                 `protobuf:"bytes,5,opt,name=pricing_mode,json=pricingMode,proto3" json:"pricing_mode,omitempty"`          // "single", "section" or "seat"
 	unknownFields  protoimpl.UnknownFields
 	sizeCache      protoimpl.SizeCache
 }
@@ -757,11 +757,13 @@ const file_venue_v1_venue_proto_rawDesc = "" +
 	"\x1fFinalizeSeatReservationResponse\x12\x18\n" +
 	"\asuccess\x18\x01 \x01(\bR\asuccess\"0\n" +
 	"\x15GetSeatingPlanRequest\x12\x17\n" +
-	"\aplan_id\x18\x01 \x01(\tR\x06planId\"f\n" +
+	"\aplan_id\x18\x01 \x01(\tR\x06planId\"\xb2\x01\n" +
 	"\x16GetSeatingPlanResponse\x12\x17\n" +
 	"\aplan_id\x18\x01 \x01(\tR\x06planId\x12\x1b\n" +
 	"\tticket_id\x18\x02 \x01(\tR\bticketId\x12\x16\n" +
-	"\x06status\x18\x03 \x01(\tR\x06status2\xb4\x04\n" +
+	"\x06status\x18\x03 \x01(\tR\x06status\x12'\n" +
+	"\x0fassignment_mode\x18\x04 \x01(\tR\x0eassignmentMode\x12!\n" +
+	"\fpricing_mode\x18\x05 \x01(\tR\vpricingMode2\xb4\x04\n" +
 	"\fVenueService\x12c\n" +
 	"\x10ReserveHeldSeats\x12&.acme.venue.v1.ReserveHeldSeatsRequest\x1a'.acme.venue.v1.ReserveHeldSeatsResponse\x12o\n" +
 	"\x14AutoAssignAndReserve\x12*.acme.venue.v1.AutoAssignAndReserveRequest\x1a+.acme.venue.v1.AutoAssignAndReserveResponse\x12u\n" +
