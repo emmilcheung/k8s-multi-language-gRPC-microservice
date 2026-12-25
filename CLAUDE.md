@@ -17,7 +17,7 @@ Production-style e-commerce ticketing platform: polyglot microservices (Go, Java
 
 | Area | Command |
 |---|---|
-| auth, payment, user | `pnpm lint` |
+| auth, payment, user | `pnpm lint` and `pnpm typecheck` |
 | client | `pnpm codegen`, then `pnpm lint` |
 | mcp-service | `pnpm lint` and `pnpm typecheck` |
 | ticket, expiration, venue, attendance | `go vet ./...` and `golangci-lint run` (may not be installed locally; say so if skipped) |
@@ -28,6 +28,6 @@ Production-style e-commerce ticketing platform: polyglot microservices (Go, Java
 | `infra/helm` | `helm template` piped to `kubeconform`; `tag: latest` is rejected |
 | `infra/terraform` | `terraform fmt -check -recursive`, `init -backend=false` + `validate` per environment |
 
-Not gated by CI: order-service `mvn -q checkstyle:check` (configured in its `pom.xml`; CI runs compile and tests only), `tsc --noEmit` on the NestJS services, and `packages/ticketing-mcp-server` and `libs/grpc-stubs` (no CI job).
+Not gated by CI: order-service `mvn -q checkstyle:check` (configured in its `pom.xml`; CI runs compile and tests only), and `packages/ticketing-mcp-server` and `libs/grpc-stubs` (no CI job).
 
 Client E2E (`cd services/client && pnpm test:e2e`) needs the root `docker-compose.yml` stack up. On macOS the Docker daemon is often stopped: `open -a Docker`, then `docker compose up -d`.
