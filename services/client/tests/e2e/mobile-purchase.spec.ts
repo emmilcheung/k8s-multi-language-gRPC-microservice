@@ -90,9 +90,10 @@ async function seedSeatedTicket(browser: Browser): Promise<string> {
 
 /** Scrolled to the end, the footer must finish above both fixed bars. */
 async function expectNothingBehindBars(page: Page) {
-  await page.evaluate(() => window.scrollTo(0, document.body.scrollHeight));
   await expect
     .poll(async () => {
+      // Again on every attempt: the page grows when the bar reports a new height.
+      await page.evaluate(() => window.scrollTo(0, document.body.scrollHeight));
       const bar = await page.getByTestId("mobile-action-bar").boundingBox();
       const footer = await page.locator("footer").boundingBox();
       return footer!.y + footer!.height - bar!.y;
@@ -111,10 +112,83 @@ async function submitAuthForm(page: Page, email: string, button: RegExp) {
 
 const purchase = (page: Page): Locator => page.getByRole("button", { name: /purchase ticket/i });
 
+/**
+ * The words and the icon must be drawn inside their button and clear of the
+ * quantity field. A tap test cannot see this: a squeezed button is still
+ * tappable while its contents spill over its neighbour and off the screen.
+ */
+async function expectButtonHoldsContents(page: Page, button: Locator) {
+  const problems = () =>
+    button.evaluate((el) => {
+      const bar = el.closest('[data-testid="mobile-action-bar"]')!;
+      const own = el.getBoundingClientRect();
+      const field = bar.querySelector('input[type="number"]')!.getBoundingClientRect();
+      const label = bar.querySelector("label")!.getBoundingClientRect();
+      const parts = [...el.childNodes].map((node) => {
+        const range = document.createRange();
+        range.selectNode(node);
+        return range.getBoundingClientRect();
+      });
+      const found: string[] = [];
+      if (own.right > window.innerWidth + 0.5) found.push("button off screen");
+      for (const part of parts) {
+        if (part.left < own.left - 0.5 || part.right > own.right + 0.5) {
+          found.push(`contents ${part.left}..${part.right} outside ${own.left}..${own.right}`);
+        }
+      }
+      for (const other of [field, label]) {
+        const apart =
+          own.right <= other.left || own.left >= other.right ||
+          own.bottom <= other.top || own.top >= other.bottom;
+        if (!apart) found.push("button over the quantity field");
+      }
+      return found;
+    });
+  await expect.poll(problems).toEqual([]);
+}
+
 test.describe("buying on a phone", () => {
   test.describe.configure({ timeout: 120_000 });
 
   for (const width of WIDTHS) {
+    test(`the purchase bar holds its button with large text at ${width}px`, async ({ browser }) => {
+      const ticket = await seedTicket(browser);
+      const page = await phone(browser, width);
+      await signup(page, uniqueEmail("mobile-large-text"));
+      await page.goto(ticket);
+      await page.addStyleTag({ content: "html { font-size: 24px }" });
+      const bar = page.getByTestId("mobile-action-bar");
+
+      await expectButtonHoldsContents(page, purchase(page));
+      await expectNothingBehindBars(page);
+
+      // Refused order: more than the event allows, past the field's own limit.
+      const quantity = page.getByRole("spinbutton", { name: "Quantity" });
+      await quantity.evaluate((el) => el.removeAttribute("max"));
+      await quantity.fill("5");
+      await purchase(page).tap();
+      await expect(bar.getByRole("alert")).toBeVisible();
+      await expectButtonHoldsContents(page, purchase(page));
+      await expectNothingBehindBars(page);
+
+      // Pending: hold the order request back.
+      let release = () => {};
+      const held = new Promise<void>((resolve) => (release = resolve));
+      await page.route("**/*", async (route) => {
+        if (route.request().method() === "POST") await held;
+        await route.continue();
+      });
+      await quantity.fill("1");
+      await purchase(page).tap();
+      const pending = bar.getByRole("button", { name: /processing/i });
+      await expect(pending).toBeVisible();
+      await expectButtonHoldsContents(page, pending);
+      await expectNothingBehindBars(page);
+      release();
+      await page.waitForURL(/\/orders\/.+/);
+      await page.context().close();
+    });
+
     test(`a guest taps Purchase, signs up and buys at ${width}px`, async ({ browser }) => {
       const ticket = await seedTicket(browser);
       const page = await phone(browser, width);

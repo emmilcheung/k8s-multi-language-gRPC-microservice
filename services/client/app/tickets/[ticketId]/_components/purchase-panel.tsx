@@ -129,14 +129,15 @@ export function PurchasePanel({
       </aside>
 
       <MobileActionBar>
-        <div className="mx-auto flex max-w-6xl items-end gap-3">
+        {/* Wraps, so with large text the action drops below the price instead of being squeezed. */}
+        <div className="mx-auto flex max-w-6xl flex-wrap items-end gap-3">
           <div className="shrink-0">
             <div className="text-[11px] uppercase tracking-wider text-mute">From</div>
             <div className="font-mono text-lg font-semibold text-ink tabular-nums">
               ${(priceCents / 100).toFixed(2)}
             </div>
           </div>
-          <div className="min-w-0 flex-1">{renderPrimaryAction(true)}</div>
+          <div className="flex-1">{renderPrimaryAction(true)}</div>
         </div>
       </MobileActionBar>
     </>

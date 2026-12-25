@@ -44,13 +44,13 @@ export function PurchaseButton({ ticketId, maxQuantity = 1, compact = false }: P
           className="flex w-full items-start gap-2 text-sm text-destructive bg-destructive/10 border border-destructive/20 rounded-xl px-3 py-2.5"
         >
           <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
-          <span>{state.error}</span>
+          <span className="min-w-0 wrap-anywhere">{state.error}</span>
         </div>
       )}
 
       {/* Quantity stepper — only shown when quota > 1 */}
       {maxQuantity > 1 && (
-        <div className={cn("flex flex-col gap-1.5", compact && "w-16 shrink-0 gap-0.5")}>
+        <div className={cn("flex flex-col gap-1.5", compact && "w-min min-w-16 shrink-0 gap-0.5")}>
           <Label htmlFor={quantityId} className="text-xs font-medium text-mute uppercase tracking-wider">
             Quantity
           </Label>
@@ -79,7 +79,8 @@ export function PurchaseButton({ ticketId, maxQuantity = 1, compact = false }: P
         type="submit"
         className={cn(
           "gap-2 bg-accent hover:bg-accent/90 text-on-accent",
-          compact ? "min-w-0 flex-1" : "w-full",
+          // No min-w-0 here: the button keeps its label width and takes a new row.
+          compact ? "flex-1" : "w-full",
         )}
         disabled={pending}
       >
