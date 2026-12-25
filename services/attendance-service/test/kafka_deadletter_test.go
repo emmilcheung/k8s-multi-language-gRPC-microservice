@@ -3,12 +3,15 @@ package test
 import (
 	"context"
 	"fmt"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
 	"go.uber.org/zap"
 
 	appkafka "github.com/acme/attendance-service/internal/kafka"
+	"github.com/acme/attendance-service/internal/repository"
+	"github.com/acme/attendance-service/internal/service"
 )
 
 type completedHandler func(ctx context.Context, data appkafka.OrderCompletedData) error
@@ -17,28 +20,57 @@ func (h completedHandler) OnOrderCompleted(ctx context.Context, data appkafka.Or
 	return h(ctx, data)
 }
 
+// quotingCredentials fails as a database does on a malformed value: the error
+// repeats it.
+type quotingCredentials struct {
+	repository.CredentialRepository
+}
+
+func (quotingCredentials) FindByIssuanceKey(_ context.Context, key string) (*repository.AdmissionCredential, error) {
+	return nil, fmt.Errorf("invalid input syntax for type uuid: %q", key)
+}
+
 func TestOrderConsumerDeadLetters(t *testing.T) {
+	const id = "00000000-0000-4000-8000-0000000000aa"
+	completed := func(orderID, ticketID, userID, rest string) string {
+		return fmt.Sprintf(`{"specversion":"1.0","time":"2026-01-01T00:00:00Z","data":{"orderId":%q,"ticketId":%q,"userId":%q,%s}}`,
+			orderID, ticketID, userID, rest)
+	}
 	runDeadLetterTests(t, consumerUnderTest{
 		source:      appkafka.TopicOrderCompleted,
 		deadLetters: []string{appkafka.TopicOrderCompletedDLQ},
 		attempts:    4,
-		record: func(id string) []byte {
-			return fmt.Appendf(nil, `{"specversion":"1.0","time":"2026-01-01T00:00:00Z","data":{"orderId":%q}}`, id)
+		record: func(orderID string) []byte {
+			return []byte(completed(orderID, idGood, idGood, `"quantity":1`))
 		},
 		malformed: []string{
 			`{"` + payloadMarker,
 			`{"specversion":"1.0","time":"` + payloadMarker + `","data":{}}`,
 			`{"specversion":"1.0","data":"` + payloadMarker + `"}`,
 			`{"specversion":"1.0","data":null}`,
+			completed(payloadMarker, id, id, `"quantity":1`),
+			completed(id, payloadMarker, id, `"quantity":1`),
+			completed(id, id, payloadMarker, `"quantity":1`),
+			completed(id, id, id, `"seatIds":["`+payloadMarker+`"]`),
+			completed(id, id, id, `"seatIds":["`+payloadMarker+`","`+payloadMarker+`"]`),
 		},
-		valid: []string{"good"},
+		valid: []string{idGood},
+		validValues: []string{
+			// Seated, and general admission with neither seats nor a reservation.
+			completed(idGood, id, id, `"reservationId":"`+id+`","seatIds":["`+id+`"],"quantity":1`),
+			completed(idGood, id, id, `"reservationId":null,"seatIds":null,"quantity":2`),
+		},
 		start: func(t *testing.T, brokers, group string, log *zap.Logger, handle func(string) error) func(context.Context) {
 			t.Helper()
 			producer, err := appkafka.NewProducer([]string{brokers}, log)
 			require.NoError(t, err)
 			t.Cleanup(producer.Close)
+			issuance := service.NewIssuanceService(quotingCredentials{}, nil, 0, log)
 			consumer, err := appkafka.NewOrderConsumer([]string{brokers}, group,
-				completedHandler(func(_ context.Context, data appkafka.OrderCompletedData) error {
+				completedHandler(func(ctx context.Context, data appkafka.OrderCompletedData) error {
+					if strings.Contains(fmt.Sprint(data), payloadMarker) {
+						return issuance.OnOrderCompleted(ctx, data)
+					}
 					return handle(data.OrderID)
 				}), producer, log)
 			require.NoError(t, err)

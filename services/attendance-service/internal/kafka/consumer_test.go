@@ -105,9 +105,9 @@ func (h *validatingFakeHandler) OnOrderCompleted(_ context.Context, data OrderCo
 func buildMessage(t *testing.T) *confluent.Message {
 	t.Helper()
 	return buildMessageWithData(t, OrderCompletedData{
-		OrderID:  "order-1",
-		UserID:   "user-1",
-		TicketID: "ticket-1",
+		OrderID:  "00000000-0000-4000-8000-000000000001",
+		UserID:   "00000000-0000-4000-8000-000000000002",
+		TicketID: "00000000-0000-4000-8000-000000000003",
 	})
 }
 
@@ -283,7 +283,7 @@ func TestLoop_CommitsOffset_WhenDataIsIncompleteButValidJSON(t *testing.T) {
 
 	assert.Equal(t, 1, pub.published, "incomplete payload must be published to DLQ once")
 	assert.Equal(t, 1, reader.committed, "offset must be committed after DLQ forward")
-	assert.Equal(t, maxRetries+1, h.calls, "valid data the handler rejects is retried in full")
+	assert.Equal(t, 0, h.calls, "a record without its identifiers can never succeed, so it is not retried")
 }
 
 // ---------------------------------------------------------------------------

@@ -127,8 +127,8 @@ func (s *IssuanceService) OnOrderCompleted(ctx context.Context, data kafka.Order
 		}
 	}
 	if len(data.SeatIDs) == 0 && data.Quantity < 1 {
-		return fmt.Errorf("issuance: malformed event: GA orders require quantity >= 1 when seatIds are empty (orderID=%q ticketID=%q quantity=%d)",
-			data.OrderID, data.TicketID, data.Quantity)
+		return fmt.Errorf("issuance: malformed event: GA orders require quantity >= 1 when seatIds are empty (orderID=%q ticketID=%q)",
+			data.OrderID, data.TicketID)
 	}
 
 	// eventId derivation: see struct-level NOTE above.

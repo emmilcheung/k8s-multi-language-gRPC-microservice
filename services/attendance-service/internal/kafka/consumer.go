@@ -10,6 +10,7 @@ import (
 	"time"
 
 	confluent "github.com/confluentinc/confluent-kafka-go/v2/kafka"
+	"github.com/google/uuid"
 	"go.uber.org/zap"
 )
 
@@ -54,6 +55,32 @@ type OrderCompletedData struct {
 	// SeatIDs is non-empty for seated orders; one credential is issued per seat.
 	// For GA orders SeatIDs is empty and one credential is issued per Quantity unit.
 	SeatIDs []string `json:"seatIds"`
+}
+
+// validateIDs rejects a record that no retry can fix. reservationId is not
+// checked because this service does not use it. The error names the field only,
+// never the value.
+func (d OrderCompletedData) validateIDs() error {
+	for _, id := range []struct{ field, value string }{
+		{"orderId", d.OrderID}, {"ticketId", d.TicketID}, {"userId", d.UserID},
+	} {
+		if !isUUID(id.value) {
+			return fmt.Errorf("malformed event: %s is not a UUID", id.field)
+		}
+	}
+	for _, seatID := range d.SeatIDs {
+		if !isUUID(seatID) {
+			return errors.New("malformed event: seatIds has an entry that is not a UUID")
+		}
+	}
+	return nil
+}
+
+// isUUID reports whether s is a UUID in the 36-character form order-service
+// writes. uuid.Parse alone also accepts wrappers it does not check.
+func isUUID(s string) bool {
+	_, err := uuid.Parse(s)
+	return len(s) == 36 && err == nil
 }
 
 // OrderEventHandler is implemented by the service layer to process completed order events.
@@ -181,6 +208,10 @@ func (c *OrderConsumer) processMessage(ctx context.Context, msg *confluent.Messa
 	var data OrderCompletedData
 	if err := json.Unmarshal(envelope.Data, &data); err != nil {
 		return errors.New("unmarshal order completed data: invalid JSON or field type")
+	}
+	// Checked before the handler, whose errors and logs quote these ids.
+	if err := data.validateIDs(); err != nil {
+		return err
 	}
 
 	var lastErr error
