@@ -3,6 +3,7 @@ package kafka
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math/rand"
 	"sync"
@@ -67,6 +68,7 @@ func NewConsumer(brokers []string, groupID string, producer *Producer, log *zap.
 func (c *Consumer) Start(ctx context.Context, handler OrderCreatedHandler) {
 	c.log.Info("kafka consumer started", zap.String("topic", TopicOrderCreated))
 
+	held := heldPartitions{}
 	for {
 		select {
 		case <-ctx.Done():
@@ -76,6 +78,7 @@ func (c *Consumer) Start(ctx context.Context, handler OrderCreatedHandler) {
 		default:
 		}
 
+		held.release(c.c, c.log)
 		msg, err := c.c.ReadMessage(500 * time.Millisecond)
 		if err != nil {
 			if kafkaErr, ok := err.(confluent.Error); ok && kafkaErr.Code() == confluent.ErrTimedOut {
@@ -87,38 +90,69 @@ func (c *Consumer) Start(ctx context.Context, handler OrderCreatedHandler) {
 		}
 
 		if err := c.processMessage(ctx, msg, handler); err != nil {
-			c.log.Error("failed to process message after retries and DLQ write",
+			// A shutdown cut the processing short: leave the record for the next run.
+			if ctx.Err() != nil {
+				continue
+			}
+			c.log.Error("message not dead-lettered, it will be read again",
 				zap.String("topic", TopicOrderCreated),
 				zap.String("key", string(msg.Key)),
 				zap.Error(err),
 			)
+			held.hold(c.c, msg, c.log)
+			continue
 		}
+		held.forget(msg.TopicPartition)
 
-		// Commit offset after processing (success or DLQ).
-		// Per AGENTS.md §3.5: commit offsets AFTER successful processing.
+		// Commit only after successful processing or a successful DLQ write.
 		if _, err := c.c.CommitMessage(msg); err != nil {
 			c.log.Error("failed to commit kafka offset", zap.Error(err))
 		}
 	}
 }
 
-// processMessage deserialises and handles a single Kafka message with up to maxRetries attempts.
-// Uses exponential back-off with full jitter (was quadratic 100ms*attempt^2).
-// After all retries are exhausted, the message is published to the DLQ.
+// processMessage handles one record and dead-letters it if it cannot be processed.
+// A nil return means the offset may be committed.
 func (c *Consumer) processMessage(ctx context.Context, msg *confluent.Message, handler OrderCreatedHandler) error {
 	processCtx, span := startKafkaConsumerSpan(ctx, TopicOrderCreated, msg.Headers)
 	defer span.End()
 
+	processErr := c.handle(ctx, processCtx, msg, handler)
+	if processErr == nil {
+		return nil
+	}
+	recordSpanError(span, processErr)
+
+	// A failure caused by shutting down says nothing about the record.
+	if ctx.Err() != nil {
+		return fmt.Errorf("context cancelled while processing: %w", ctx.Err())
+	}
+	if c.producer == nil {
+		return fmt.Errorf("no DLQ producer configured: %w", processErr)
+	}
+	if dlqErr := c.producer.PublishToDLQ(processCtx, TopicOrderCreated, msg.Key, msg.Value, msg.Headers, processErr); dlqErr != nil {
+		recordSpanError(span, dlqErr)
+		return fmt.Errorf("publish to DLQ failed (original error: %w): %v", processErr, dlqErr)
+	}
+	c.log.Error("message routed to DLQ",
+		zap.String("topic", TopicOrderCreated),
+		zap.Error(processErr),
+	)
+	return nil
+}
+
+// handle deserialises a record and runs the handler with up to maxRetries attempts,
+// with exponential back-off and full jitter. A malformed record is not retried.
+func (c *Consumer) handle(ctx, processCtx context.Context, msg *confluent.Message, handler OrderCreatedHandler) error {
+	// The decoder's errors can quote the payload, so they are not passed on.
 	var envelope CloudEvent
 	if err := json.Unmarshal(msg.Value, &envelope); err != nil {
-		recordSpanError(span, err)
-		return fmt.Errorf("unmarshal cloud event: %w", err)
+		return errors.New("unmarshal cloud event: invalid JSON or field type")
 	}
 
 	var data OrderCreatedData
 	if err := json.Unmarshal(envelope.Data, &data); err != nil {
-		recordSpanError(span, err)
-		return fmt.Errorf("unmarshal order created data: %w", err)
+		return errors.New("unmarshal order created data: invalid JSON or field type")
 	}
 
 	var lastErr error
@@ -145,24 +179,7 @@ func (c *Consumer) processMessage(ctx context.Context, msg *confluent.Message, h
 		}
 		return nil // success
 	}
-
-	// All retries exhausted — route to DLQ so the message is never silently lost.
-	if c.producer != nil {
-		recordSpanError(span, lastErr)
-		if dlqErr := c.producer.PublishToDLQ(processCtx, TopicOrderCreated, msg.Key, msg.Value, msg.Headers, lastErr); dlqErr != nil {
-			recordSpanError(span, dlqErr)
-			return fmt.Errorf("publish to DLQ failed (original error: %w): %v", lastErr, dlqErr)
-		}
-		c.log.Error("message routed to DLQ after exhausting retries",
-			zap.String("topic", TopicOrderCreated),
-			zap.Int("attempts", maxRetries),
-			zap.Error(lastErr),
-		)
-		return nil // DLQ write succeeded; offset can be committed
-	}
-
-	recordSpanError(span, lastErr)
-	return fmt.Errorf("handler failed after %d attempts (no DLQ producer configured): %w", maxRetries, lastErr)
+	return fmt.Errorf("handler failed after %d attempts: %w", maxRetries, lastErr)
 }
 
 // exponentialBackoffWithJitter returns a duration using full-jitter exponential back-off.

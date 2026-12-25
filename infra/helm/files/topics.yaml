@@ -148,7 +148,7 @@ topics:
     cleanupPolicy: delete
 
   # ── expiration ────────────────────────────────────────────────────────────
-  # Read by order-service (8). expiration-service declares the matching DLQ.
+  # Read by order-service (8), which dead-letters it to the matching .dlq.
   - name: expiration.order.expiration_complete
     partitions: 6
     retentionMs: 604800000

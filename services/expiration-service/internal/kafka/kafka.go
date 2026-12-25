@@ -17,9 +17,6 @@ const TopicOrderCreated = "orders.order.created"
 // TopicExpirationComplete is the topic this service produces to.
 const TopicExpirationComplete = "expiration.order.expiration_complete"
 
-// TopicExpirationCompleteDLQ is the dead-letter topic for failed expiration events.
-const TopicExpirationCompleteDLQ = "expiration.order.expiration_complete.dlq"
-
 // CloudEvent is the CloudEvents v1.0 envelope used for all Kafka events.
 type CloudEvent struct {
 	SpecVersion     string          `json:"specversion"`
@@ -152,10 +149,10 @@ func (p *Producer) PublishExpirationComplete(ctx context.Context, orderID string
 	}
 }
 
-// PublishToDLQ routes a failed raw Kafka message to the dead-letter topic.
+// PublishToDLQ routes a failed raw Kafka message to <sourceTopic>.dlq.
 // Headers carry the source topic and the error that caused the failure for observability.
 func (p *Producer) PublishToDLQ(ctx context.Context, sourceTopic string, key, payload []byte, sourceHeaders []confluent.Header, processingErr error) error {
-	dlqTopic := TopicExpirationCompleteDLQ
+	dlqTopic := sourceTopic + ".dlq"
 	spanCtx, span, _ := startKafkaProducerSpan(ctx, dlqTopic)
 	defer span.End()
 
