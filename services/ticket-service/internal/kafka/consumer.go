@@ -51,9 +51,10 @@ type orderCancelledEvent struct {
 }
 
 type orderCancelledData struct {
-	OrderID       string `json:"orderId"`
-	TicketID      string `json:"ticketId"`
-	ReservationID string `json:"reservationId,omitempty"` // new GA field
+	OrderID       string   `json:"orderId"`
+	TicketID      string   `json:"ticketId"`
+	ReservationID string   `json:"reservationId,omitempty"` // new GA field
+	SeatIDs       []string `json:"seatIds,omitempty"`       // set for seated orders only
 }
 
 // orderCompletedEvent is the CloudEvents envelope for an orders.order.completed event.
@@ -64,10 +65,11 @@ type orderCompletedEvent struct {
 }
 
 type orderCompletedData struct {
-	OrderID       string `json:"orderId"`
-	TicketID      string `json:"ticketId"`
-	ReservationID string `json:"reservationId"` // required for GA finalize
-	Quantity      int    `json:"quantity,omitempty"`
+	OrderID       string   `json:"orderId"`
+	TicketID      string   `json:"ticketId"`
+	ReservationID string   `json:"reservationId"` // required for GA finalize
+	Quantity      int      `json:"quantity,omitempty"`
+	SeatIDs       []string `json:"seatIds,omitempty"` // set for seated orders only
 }
 
 // TicketReserver is the interface the consumer uses to manage ticket reservation state.
@@ -131,6 +133,13 @@ func NewOrderConsumer(brokers []string, groupID string, reserver TicketReserver,
 	}
 
 	return &OrderConsumer{consumer: c, producer: producer, reserver: reserver, log: log}, nil
+}
+
+// isSeated reports whether an order event belongs to a seated order. Its
+// reservationId then names a venue-service reservation, which venue-service
+// releases or finalizes; there is no stock to move here.
+func isSeated(seatIDs []string) bool {
+	return len(seatIDs) > 0
 }
 
 // Start begins consuming messages. It blocks until ctx is cancelled.
@@ -297,12 +306,20 @@ func (oc *OrderConsumer) handleOrderCreated(ctx context.Context, payload []byte)
 
 // handleOrderCancelled handles orders.order.cancelled events.
 //
+// Seated orders (the event carries seatIds): nothing to do, see isSeated.
 // GA path: if the event carries a reservationId, call ReleaseReservation (idempotent).
 // Legacy path: fall back to clearing orderId on the ticket document.
 func (oc *OrderConsumer) handleOrderCancelled(ctx context.Context, payload []byte) error {
 	var event orderCancelledEvent
 	if err := json.Unmarshal(payload, &event); err != nil {
 		return fmt.Errorf("unmarshal order.cancelled event: %w", err)
+	}
+
+	if isSeated(event.Data.SeatIDs) {
+		oc.log.Debug("order.cancelled: seated order, nothing to release here",
+			zap.String("orderId", event.Data.OrderID),
+		)
+		return nil
 	}
 
 	// GA path: release the quota-based reservation.
@@ -340,12 +357,20 @@ func (oc *OrderConsumer) handleOrderCancelled(ctx context.Context, payload []byt
 
 // handleOrderCompleted handles orders.order.completed events (payment captured).
 //
+// Seated orders (the event carries seatIds): nothing to do, see isSeated.
 // GA path: calls FinalizeReservation to transition the reservation from RESERVED → SOLD
 // and move the quantity from reserved to sold on the ticket. Idempotent.
 func (oc *OrderConsumer) handleOrderCompleted(ctx context.Context, payload []byte) error {
 	var event orderCompletedEvent
 	if err := json.Unmarshal(payload, &event); err != nil {
 		return fmt.Errorf("unmarshal order.completed event: %w", err)
+	}
+
+	if isSeated(event.Data.SeatIDs) {
+		oc.log.Debug("order.completed: seated order, nothing to finalize here",
+			zap.String("orderId", event.Data.OrderID),
+		)
+		return nil
 	}
 
 	reservationID := event.Data.ReservationID
