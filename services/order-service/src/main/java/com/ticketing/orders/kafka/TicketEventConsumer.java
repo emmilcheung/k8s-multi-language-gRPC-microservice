@@ -56,8 +56,9 @@ public class TicketEventConsumer {
             UUID ticketId = UUID.fromString(data.path("id").asText());
             String title = data.path("title").asText();
             BigDecimal price = new BigDecimal(data.path("price").asText());
-            final OffsetDateTime startsAt = data.hasNonNull("startsAt")
-                    ? OffsetDateTime.parse(data.path("startsAt").asText())
+            JsonNode eventDetail = data.path("event");
+            final OffsetDateTime startsAt = eventDetail.hasNonNull("startsAt")
+                    ? OffsetDateTime.parse(eventDetail.path("startsAt").asText())
                     : null;
             int version = ticketVersion(data);
 

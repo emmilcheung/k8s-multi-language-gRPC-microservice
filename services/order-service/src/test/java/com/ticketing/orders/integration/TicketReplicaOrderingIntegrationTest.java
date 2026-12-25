@@ -19,6 +19,7 @@ import org.testcontainers.utility.DockerImageName;
 import java.math.BigDecimal;
 import java.sql.DriverManager;
 import java.sql.SQLException;
+import java.time.OffsetDateTime;
 import java.util.List;
 import java.util.UUID;
 
@@ -169,5 +170,6 @@ class TicketReplicaOrderingIntegrationTest {
         OrderTicket copy = repository.findById(id).orElseThrow();
         assertThat(copy.getTitle()).isEqualTo(title);
         assertThat(copy.getPrice()).isEqualByComparingTo(new BigDecimal(price));
+        assertThat(copy.getStartsAt().toInstant()).isEqualTo(OffsetDateTime.parse(startsAt).toInstant());
     }
 }
