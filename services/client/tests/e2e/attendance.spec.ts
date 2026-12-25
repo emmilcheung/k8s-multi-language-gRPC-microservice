@@ -442,6 +442,10 @@ test(
       });
       }).toPass({ timeout: 30_000, intervals: [2000, 3000, 5000] });
 
+    // A refusal is an answer staff can read, not a masked Server Action error.
+    await page.getByRole("button", { name: /check in by email/i }).click();
+    await expect(page.getByRole("status")).toContainText(/already admitted/i, { timeout: 15_000 });
+    await expect(page.locator("aside .text-destructive")).toHaveCount(0);
   }
 );
 
@@ -552,8 +556,8 @@ test(
     await page.goto(`/scan?eventId=${eventTwo}`);
     await page.getByLabel(/buyer email/i).fill(buyerEmail);
     await page.getByRole("button", { name: /check in by email/i }).click();
-    // The refusal is the permission check's own message, not a lookup or network failure.
-    await expect(page.locator("aside .text-destructive")).toContainText(/forbidden: organizer is not allowed for this event/i, {
+    // The refusal is the permission check's own answer, not a lookup or network failure.
+    await expect(page.getByRole("status")).toContainText(/not allowed to check people in/i, {
       timeout: 15_000,
     });
     await expect(page.locator("aside").getByText(/^admitted$/i)).toHaveCount(0);

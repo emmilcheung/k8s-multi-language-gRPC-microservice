@@ -5,10 +5,9 @@
 
 import type { ScannerRequest, ScannerResponse, ScannerResultClass } from "@/lib/types";
 import { executeMutation, executeQuery } from "@/lib/graphql/execute";
-import { ApiError } from "@/lib/api-error";
 import {
+  CheckInByUserIdDocument,
   CheckInScanDocument,
-  RecordCheckinByUserIdDocument,
   UserLookupDocument,
 } from "@/lib/graphql/generated";
 
@@ -20,40 +19,42 @@ const SCAN_OUTCOMES: Record<string, ScannerResultClass> = {
   WRONG_EVENT: "wrong_event",
   NOT_FOUND: "not_found",
   POLICY_BLOCK: "policy_block",
+  FORBIDDEN: "forbidden",
 };
 
-// The attendance service checks the event and consumes the credential in one
-// call. Anything it does not answer with a known outcome is thrown, so the
-// scanner can never read it as an admission.
-export async function scanCheckIn(
-  input: ScannerRequest
-): Promise<ScannerResponse> {
-  const { checkInScan } = await executeMutation(CheckInScanDocument, {
-    input: { token: input.token, eventId: input.eventId, deviceId: input.deviceId },
-  });
+// No account has this id. An unknown email is checked in under it, so that the
+// service still decides first whether this caller may be told anything.
+const NO_BUYER_ID = "00000000-0000-0000-0000-000000000000";
 
-  const result = SCAN_OUTCOMES[checkInScan.outcome];
+// Both check-in mutations answer refusals as outcomes, because the router
+// redacts subgraph error messages and Next.js masks Server Action errors.
+// Anything that is not a known outcome is thrown, so the scanner can never read
+// it as an admission.
+function toResponse(
+  answer: { outcome: string; credentialId?: string | null },
+  eventId: string
+): ScannerResponse {
+  const result = SCAN_OUTCOMES[answer.outcome];
   if (!result) {
     throw new Error("Unrecognised check-in outcome.");
   }
 
   return {
     result,
-    eventId: input.eventId,
-    ...(checkInScan.credentialId ? { credentialId: checkInScan.credentialId } : {}),
+    eventId,
+    ...(answer.credentialId ? { credentialId: answer.credentialId } : {}),
     ...(result === "valid" || result === "already_used" ? { status: "USED" as const } : {}),
   };
 }
 
-// A refusal the service states in words. Server Action errors are masked in
-// production builds, so these are returned as results for staff to read.
-function emailRefusal(error: unknown): ScannerResultClass | null {
-  if (!(error instanceof ApiError)) return null;
-  if (error.message === "forbidden: manual override disabled by organizer policy") {
-    return "policy_block";
-  }
-  const match = /^check-in failed: (already_used|not_found|revoked)$/.exec(error.message);
-  return match ? (match[1] as ScannerResultClass) : null;
+// The attendance service checks the event and consumes the credential in one call.
+export async function scanCheckIn(
+  input: ScannerRequest
+): Promise<ScannerResponse> {
+  const { checkInScan } = await executeMutation(CheckInScanDocument, {
+    input: { token: input.token, eventId: input.eventId, deviceId: input.deviceId },
+  });
+  return toResponse(checkInScan, input.eventId);
 }
 
 export async function scanCheckInByEmail(input: {
@@ -62,25 +63,10 @@ export async function scanCheckInByEmail(input: {
   deviceId: string;
 }): Promise<ScannerResponse> {
   const lookupData = await executeQuery(UserLookupDocument, { email: input.email });
-  const buyerUserId = lookupData.userLookup?.id;
-  if (!buyerUserId) {
-    throw new Error("Buyer account not found for the provided email.");
-  }
+  const buyerUserId = lookupData.userLookup?.id ?? NO_BUYER_ID;
 
-  try {
-    const { recordCheckinByUserId: checkin } = await executeMutation(
-      RecordCheckinByUserIdDocument,
-      { input: { eventId: input.eventId, userId: buyerUserId } }
-    );
-
-    return {
-      result: "valid",
-      eventId: checkin.eventId,
-      status: "USED",
-    };
-  } catch (error) {
-    const refusal = emailRefusal(error);
-    if (!refusal) throw error;
-    return { result: refusal, eventId: input.eventId };
-  }
+  const { checkInByUserId } = await executeMutation(CheckInByUserIdDocument, {
+    input: { eventId: input.eventId, userId: buyerUserId },
+  });
+  return toResponse(checkInByUserId, input.eventId);
 }

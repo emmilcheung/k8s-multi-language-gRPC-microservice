@@ -1,5 +1,5 @@
-import { describe, it, expect, vi, beforeEach } from "vitest";
-import { render, screen, cleanup, waitFor } from "@testing-library/react";
+import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
+import { act, render, screen, cleanup, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { ScannerClient } from "@/components/scanner-client";
 
@@ -143,5 +143,156 @@ describe("ScannerClient", () => {
 
     await waitFor(() => expect(screen.getByRole("status")).toHaveTextContent("WRONG EVENT"));
     expect(screen.getByRole("status")).toHaveTextContent(/different event.*not been used/i);
+  });
+
+  it("shows nothing of the previous event after the scanner is reused for another", async () => {
+    scanCheckInMock.mockReset();
+    scanCheckInMock.mockResolvedValueOnce({ result: "valid", status: "USED" });
+    const user = userEvent.setup();
+    const { rerender } = render(<ScannerClient eventId="event-1" />);
+    await user.click(screen.getByRole("button", { name: /enter token manually/i }));
+    await submitToken(user, "first");
+    await waitFor(() => expect(screen.getByRole("status")).toHaveTextContent("ADMITTED"));
+
+    rerender(<ScannerClient eventId="event-2" />);
+
+    expect(screen.getByRole("status")).toHaveTextContent("READY");
+    expect(screen.queryByText("ADMITTED")).not.toBeInTheDocument();
+    expect(screen.queryByText("USED")).not.toBeInTheDocument();
+  });
+
+  it("drops an answer for the previous event that arrives after the switch", async () => {
+    scanCheckInMock.mockReset();
+    let answer: (value: unknown) => void = () => {};
+    scanCheckInMock.mockReturnValueOnce(new Promise((resolve) => (answer = resolve)));
+    const user = userEvent.setup();
+    const { rerender } = render(<ScannerClient eventId="event-1" />);
+    await user.click(screen.getByRole("button", { name: /enter token manually/i }));
+    await submitToken(user, "first");
+
+    rerender(<ScannerClient eventId="event-2" />);
+    await act(async () => answer({ result: "valid", status: "USED" }));
+
+    expect(screen.getByRole("status")).toHaveTextContent("READY");
+    expect(screen.queryByText("ADMITTED")).not.toBeInTheDocument();
+  });
+
+  it("tells staff they may not check people in at this event", async () => {
+    scanCheckInByEmailMock.mockResolvedValueOnce({ result: "forbidden" });
+    const user = userEvent.setup();
+    render(<ScannerClient eventId="event-1" />);
+
+    await user.type(screen.getByLabelText(/buyer email/i), "buyer@example.com");
+    await user.click(screen.getByRole("button", { name: /check in by email/i }));
+
+    await waitFor(() => expect(screen.getByRole("status")).toHaveTextContent("NOT ALLOWED"));
+    expect(screen.getByRole("status")).toHaveTextContent(/not allowed.*do not admit/i);
+  });
+
+  describe("camera", () => {
+    const stopTrack = vi.fn();
+    const stream = { getTracks: () => [{ stop: stopTrack }] };
+    const getUserMedia = vi.fn();
+    // Each camera frame's detect() call stays open until the test answers it.
+    let frames: Array<(rawValue: string) => void> = [];
+
+    beforeEach(() => {
+      frames = [];
+      stopTrack.mockReset();
+      scanCheckInMock.mockReset();
+      scanCheckInMock.mockResolvedValue({ result: "valid", status: "USED" });
+      getUserMedia.mockReset().mockResolvedValue(stream);
+      Object.defineProperty(navigator, "mediaDevices", {
+        configurable: true,
+        value: { getUserMedia },
+      });
+      vi.spyOn(HTMLMediaElement.prototype, "play").mockResolvedValue();
+      vi.stubGlobal(
+        "BarcodeDetector",
+        class {
+          detect() {
+            return new Promise((resolve) => frames.push((rawValue) => resolve([{ rawValue }])));
+          }
+        },
+      );
+    });
+
+    afterEach(() => {
+      Reflect.deleteProperty(navigator, "mediaDevices");
+      vi.unstubAllGlobals();
+      vi.restoreAllMocks();
+    });
+
+    /** Starts the camera and waits until a detection is running on a frame. */
+    async function startDetecting() {
+      const user = userEvent.setup();
+      const view = render(<ScannerClient eventId="event-1" />);
+      await user.click(screen.getByRole("button", { name: /start camera scan/i }));
+      await waitFor(() => expect(frames).toHaveLength(1));
+      return { user, ...view };
+    }
+
+    const releaseFrame = () => act(async () => frames[0]!("held-frame-token"));
+
+    it("checks in the ticket a frame shows", async () => {
+      await startDetecting();
+
+      await releaseFrame();
+
+      expect(scanCheckInMock).toHaveBeenCalledWith(
+        expect.objectContaining({ token: "held-frame-token" }),
+      );
+      expect(screen.getByRole("status")).toHaveTextContent("ADMITTED");
+    });
+
+    it("keeps a typed refusal when an earlier detection finishes later", async () => {
+      const { user } = await startDetecting();
+      scanCheckInMock.mockResolvedValueOnce({ result: "wrong_event" });
+      await user.click(screen.getByRole("button", { name: /enter token manually/i }));
+      await submitToken(user, "typed");
+      await waitFor(() => expect(screen.getByRole("status")).toHaveTextContent("WRONG EVENT"));
+
+      await releaseFrame();
+
+      expect(screen.getByRole("status")).toHaveTextContent("WRONG EVENT");
+      expect(scanCheckInMock).toHaveBeenCalledTimes(1);
+    });
+
+    it("ignores a detection that finishes after the camera was stopped", async () => {
+      const { user } = await startDetecting();
+      await user.click(screen.getByRole("button", { name: /stop camera scan/i }));
+
+      await releaseFrame();
+
+      expect(scanCheckInMock).not.toHaveBeenCalled();
+      expect(screen.getByRole("status")).toHaveTextContent("READY");
+    });
+
+    it("ignores a detection that finishes after the scanner was closed", async () => {
+      const { unmount } = await startDetecting();
+      unmount();
+
+      await releaseFrame();
+
+      expect(scanCheckInMock).not.toHaveBeenCalled();
+    });
+
+    it("does not start scanning with a camera that opens after a typed check-in", async () => {
+      let open: (value: unknown) => void = () => {};
+      getUserMedia.mockReturnValueOnce(new Promise((resolve) => (open = resolve)));
+      scanCheckInMock.mockResolvedValueOnce({ result: "wrong_event" });
+      const user = userEvent.setup();
+      render(<ScannerClient eventId="event-1" />);
+      await user.click(screen.getByRole("button", { name: /start camera scan/i }));
+      await user.click(screen.getByRole("button", { name: /enter token manually/i }));
+      await submitToken(user, "typed");
+      await waitFor(() => expect(screen.getByRole("status")).toHaveTextContent("WRONG EVENT"));
+
+      await act(async () => open(stream));
+
+      expect(stopTrack).toHaveBeenCalled();
+      expect(screen.getByRole("button", { name: /start camera scan/i })).toBeInTheDocument();
+      expect(screen.getByRole("status")).toHaveTextContent("WRONG EVENT");
+    });
   });
 });

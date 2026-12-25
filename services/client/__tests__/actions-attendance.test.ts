@@ -9,7 +9,6 @@ vi.mock("@/lib/graphql/execute", () => ({
 }));
 
 import { scanCheckIn, scanCheckInByEmail } from "@/app/actions/attendance";
-import { ApiError } from "@/lib/api-error";
 
 describe("scanCheckIn", () => {
   beforeEach(() => {
@@ -66,71 +65,73 @@ describe("scanCheckInByEmail", () => {
     vi.clearAllMocks();
   });
 
-  it("returns valid result when user lookup succeeds and recordCheckinByUserId succeeds", async () => {
-    executeQueryMock.mockResolvedValueOnce({
-      userLookup: { id: "user-1", email: "buyer@example.com", displayName: null },
-    });
+  const request = { eventId: "event-1", email: "buyer@example.com", deviceId: "device-1" };
+
+  function lookupFindsBuyer() {
+    executeQueryMock.mockResolvedValueOnce({ userLookup: { id: "user-1" } });
+  }
+
+  it("checks the buyer in at the station's event", async () => {
+    lookupFindsBuyer();
     executeMutationMock.mockResolvedValueOnce({
-      recordCheckinByUserId: {
-        id: "checkin-2",
-        eventId: "event-1",
-        ticketId: "ticket-1",
-        orderId: "order-1",
-        checkedInAt: "2026-05-22T10:00:00Z",
-        source: "USER_ID_LOOKUP",
-      },
+      checkInByUserId: { outcome: "VALID", credentialId: "cred-2" },
     });
 
-    const result = await scanCheckInByEmail({
+    await expect(scanCheckInByEmail(request)).resolves.toEqual({
+      result: "valid",
+      status: "USED",
+      credentialId: "cred-2",
       eventId: "event-1",
-      email: "buyer@example.com",
-      deviceId: "device-1",
     });
-
-    expect(result).toEqual({ result: "valid", status: "USED", eventId: "event-1" });
     expect(executeQueryMock.mock.calls[0]?.[1]).toEqual({ email: "buyer@example.com" });
     expect(executeMutationMock.mock.calls[0]?.[1]).toEqual({
       input: { eventId: "event-1", userId: "user-1" },
     });
   });
 
-  it("throws when user lookup returns no result", async () => {
-    executeQueryMock.mockResolvedValueOnce({ userLookup: null });
+  it.each([
+    ["ALREADY_USED", "already_used"],
+    ["NOT_FOUND", "not_found"],
+    ["REVOKED", "revoked"],
+    ["POLICY_BLOCK", "policy_block"],
+    ["FORBIDDEN", "forbidden"],
+  ])("reports the refusal %s as %s, not as an error", async (outcome, expected) => {
+    lookupFindsBuyer();
+    executeMutationMock.mockResolvedValueOnce({ checkInByUserId: { outcome, credentialId: null } });
 
-    await expect(
-      scanCheckInByEmail({ eventId: "event-1", email: "nobody@example.com", deviceId: "d-1" })
-    ).rejects.toThrow("Buyer account not found for the provided email.");
+    await expect(scanCheckInByEmail(request)).resolves.toMatchObject({ result: expected });
   });
 
-  it("throws when executeQuery (userLookup) rejects", async () => {
+  // The service decides first whether this caller may be told anything, so an
+  // unknown email answers like a known one.
+  it.each(["NOT_FOUND", "FORBIDDEN"])(
+    "answers an unknown email with what the service says (%s)",
+    async (outcome) => {
+      executeQueryMock.mockResolvedValueOnce({ userLookup: null });
+      executeMutationMock.mockResolvedValueOnce({
+        checkInByUserId: { outcome, credentialId: null },
+      });
+
+      await expect(scanCheckInByEmail(request)).resolves.toEqual({
+        result: outcome.toLowerCase(),
+        eventId: "event-1",
+      });
+      expect(executeMutationMock.mock.calls[0]?.[1]).toEqual({
+        input: { eventId: "event-1", userId: "00000000-0000-0000-0000-000000000000" },
+      });
+    }
+  );
+
+  it("throws when the user lookup fails", async () => {
     executeQueryMock.mockRejectedValueOnce(new Error("Auth service unavailable"));
 
-    await expect(
-      scanCheckInByEmail({ eventId: "event-1", email: "buyer@example.com", deviceId: "d-1" })
-    ).rejects.toThrow("Auth service unavailable");
+    await expect(scanCheckInByEmail(request)).rejects.toThrow("Auth service unavailable");
   });
 
-  it("throws when executeMutation (recordCheckinByUserId) rejects", async () => {
-    executeQueryMock.mockResolvedValueOnce({
-      userLookup: { id: "user-1", email: "buyer@example.com", displayName: null },
-    });
-    executeMutationMock.mockRejectedValueOnce(new Error("Service unavailable"));
+  it("throws when the check-in call fails", async () => {
+    lookupFindsBuyer();
+    executeMutationMock.mockRejectedValueOnce(new Error("Subgraph errors redacted"));
 
-    await expect(
-      scanCheckInByEmail({ eventId: "event-1", email: "buyer@example.com", deviceId: "d-1" })
-    ).rejects.toThrow("Service unavailable");
-  });
-
-  it.each([
-    ["check-in failed: already_used", "already_used"],
-    ["check-in failed: not_found", "not_found"],
-    ["forbidden: manual override disabled by organizer policy", "policy_block"],
-  ])("returns the refusal '%s' as a result", async (message, expected) => {
-    executeQueryMock.mockResolvedValueOnce({ userLookup: { id: "user-1" } });
-    executeMutationMock.mockRejectedValueOnce(new ApiError(400, message));
-
-    await expect(
-      scanCheckInByEmail({ eventId: "event-1", email: "buyer@example.com", deviceId: "d-1" })
-    ).resolves.toEqual({ result: expected, eventId: "event-1" });
+    await expect(scanCheckInByEmail(request)).rejects.toThrow("Subgraph errors redacted");
   });
 });
