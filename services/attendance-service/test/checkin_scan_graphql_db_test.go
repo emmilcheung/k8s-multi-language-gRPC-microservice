@@ -15,6 +15,7 @@ import (
 	"github.com/stretchr/testify/require"
 	tcpostgres "github.com/testcontainers/testcontainers-go/modules/postgres"
 	"go.uber.org/zap"
+	"go.uber.org/zap/zaptest/observer"
 
 	"github.com/acme/attendance-service/internal/authz"
 	gqlgraph "github.com/acme/attendance-service/internal/graphql"
@@ -33,6 +34,7 @@ func TestGraphQL_CheckInScan_Postgres(t *testing.T) {
 
 	account, owner, stranger := uuid.NewString(), uuid.NewString(), uuid.NewString()
 	stationEvent, otherEvent, qrOffEvent := uuid.NewString(), uuid.NewString(), uuid.NewString()
+	manualOffEvent := uuid.NewString()
 
 	pg, err := tcpostgres.Run(ctx, "postgres:16-alpine",
 		tcpostgres.WithDatabase("attendance_checkin_scan"), tcpostgres.WithUsername("attendance_user"),
@@ -50,16 +52,18 @@ func TestGraphQL_CheckInScan_Postgres(t *testing.T) {
 	gen := qr.NewGenerator(checkInSigningKey)
 	owners := eventOwners{}
 
-	event := func(eventID string, requireQR bool) {
+	event := func(eventID string, requireQR, manualOverride bool) {
 		owners[eventID] = service.TicketOwner{UserID: uuid.NewString(), AccountID: account}
 		require.NoError(t, policyRepo.Upsert(ctx, &repository.AttendancePolicy{
 			ID: uuid.NewString(), EventID: eventID, OrganizerID: account,
-			RequireQRForEntry: requireQR, AllowManualOverride: true,
+			RequireQRForEntry: requireQR, AllowManualOverride: manualOverride,
 		}))
 	}
-	event(stationEvent, true)
-	event(otherEvent, true)
-	event(qrOffEvent, false)
+	event(stationEvent, true, true)
+	event(otherEvent, true, true)
+	event(qrOffEvent, false, true)
+
+	event(manualOffEvent, true, false)
 
 	// pass seeds one unused credential and returns its id and QR token.
 	pass := func(eventID, buyer string) (string, string) {
@@ -84,6 +88,10 @@ func TestGraphQL_CheckInScan_Postgres(t *testing.T) {
 		Access:  access,
 	}
 	mutation := resolver.Mutation()
+	// The refusals below are answered as data, so only the log records them.
+	refusals, logs := observer.New(zap.WarnLevel)
+	resolver.Access = service.NewOrganizerAccess(authz.New(authz.ModeOn, accounts, zap.NewNop()), authz.ModeOn,
+		owners, tokenEvents{}, nil, nil, zap.New(refusals))
 
 	as := func(userID string) context.Context {
 		req := httptest.NewRequest(http.MethodPost, "/graphql", nil)
@@ -158,9 +166,15 @@ func TestGraphQL_CheckInScan_Postgres(t *testing.T) {
 
 	t.Run("a caller outside the account is refused and the pass stays unused", func(t *testing.T) {
 		credID, token := pass(stationEvent, uuid.NewString())
-		_, err := scan(stranger, token, stationEvent)
-		require.ErrorContains(t, err, "forbidden")
+		res, err := scan(stranger, token, stationEvent)
+		require.NoError(t, err)
+		assert.Equal(t, gqlgraph.ScanCheckInOutcomeForbidden, res.Outcome)
+		assert.Nil(t, res.CredentialID)
 		assert.Equal(t, "ISSUED", status(credID))
+		logged := logs.FilterMessageSnippet("check-in refused").TakeAll()
+		require.Len(t, logged, 1)
+		assert.Equal(t, stranger, logged[0].ContextMap()["userId"])
+		assert.Equal(t, stationEvent, logged[0].ContextMap()["eventId"])
 	})
 
 	t.Run("an event without QR entry consumes nothing", func(t *testing.T) {
@@ -188,5 +202,67 @@ func TestGraphQL_CheckInScan_Postgres(t *testing.T) {
 		})
 		require.ErrorContains(t, err, "check-in failed: not_found")
 		assert.Equal(t, "ISSUED", status(credID))
+	})
+
+	t.Run("a permission check that cannot be made is an error, not a refusal", func(t *testing.T) {
+		buyer := uuid.NewString()
+		credID, token := pass(stationEvent, buyer)
+		down := &gqlgraph.Resolver{Svc: resolver.Svc, ScanSvc: resolver.ScanSvc,
+			Access: service.NewOrganizerAccess(authz.New(authz.ModeOn, nil, zap.NewNop()), authz.ModeOn,
+				owners, tokenEvents{}, nil, nil, zap.NewNop())}
+
+		res, err := down.Mutation().CheckInByUserID(as(owner),
+			gqlgraph.RecordCheckinByUserIDInput{EventID: stationEvent, UserID: buyer})
+		require.ErrorContains(t, err, "unavailable")
+		assert.Nil(t, res)
+		res, err = down.Mutation().CheckInScan(as(owner),
+			gqlgraph.CheckInScanInput{Token: token, EventID: stationEvent, DeviceID: "gate-1"})
+		require.ErrorContains(t, err, "unavailable")
+		assert.Nil(t, res)
+		assert.Equal(t, "ISSUED", status(credID))
+	})
+
+	t.Run("refusals are readable through the Helm router configuration", func(t *testing.T) {
+		router := startHelmRouter(ctx, t, resolver)
+		const byUserID = `mutation($input: RecordCheckinByUserIdInput!) { checkInByUserId(input: $input) { outcome } }`
+		byBuyer := func(userID, eventID, buyer string) string {
+			return askRouter(ctx, t, router, userID, account, byUserID,
+				map[string]string{"eventId": eventID, "userId": buyer}).outcome(t, "checkInByUserId")
+		}
+
+		buyer := uuid.NewString()
+		credID, token := pass(stationEvent, buyer)
+		assert.Equal(t, "FORBIDDEN", byBuyer(stranger, stationEvent, buyer))
+		// The same answer whether or not the buyer holds a pass.
+		assert.Equal(t, "FORBIDDEN", byBuyer(stranger, stationEvent, uuid.Nil.String()))
+		assert.Equal(t, "FORBIDDEN", askRouter(ctx, t, router, stranger, account,
+			`mutation($input: CheckInScanInput!) { checkInScan(input: $input) { outcome } }`,
+			map[string]string{"eventId": stationEvent, "token": token, "deviceId": "gate-1"}).outcome(t, "checkInScan"))
+		assert.Equal(t, "ISSUED", status(credID))
+
+		assert.Equal(t, "VALID", byBuyer(owner, stationEvent, buyer))
+		assert.Equal(t, "USED", status(credID))
+		assert.Equal(t, "ALREADY_USED", byBuyer(owner, stationEvent, buyer))
+		assert.Equal(t, "NOT_FOUND", byBuyer(owner, stationEvent, uuid.Nil.String()))
+
+		revokedBuyer := uuid.NewString()
+		revoked, _ := pass(stationEvent, revokedBuyer)
+		_, err := pool.Exec(ctx, `UPDATE admission_credentials SET status = 'REVOKED' WHERE id = $1`, revoked)
+		require.NoError(t, err)
+		assert.Equal(t, "REVOKED", byBuyer(owner, stationEvent, revokedBuyer))
+
+		blockedBuyer := uuid.NewString()
+		blocked, _ := pass(manualOffEvent, blockedBuyer)
+		assert.Equal(t, "POLICY_BLOCK", byBuyer(owner, manualOffEvent, blockedBuyer))
+		assert.Equal(t, "ISSUED", status(blocked))
+
+		// An old scanner keeps the old mutation. It gets an error it cannot read,
+		// and never an admission.
+		old := askRouter(ctx, t, router, owner, account,
+			`mutation($input: RecordCheckinByUserIdInput!) { recordCheckinByUserId(input: $input) { eventId } }`,
+			map[string]string{"eventId": stationEvent, "userId": buyer})
+		assert.Nil(t, old.Data["recordCheckinByUserId"])
+		require.Len(t, old.Errors, 1)
+		assert.Equal(t, "Subgraph errors redacted", old.Errors[0].Message)
 	})
 }

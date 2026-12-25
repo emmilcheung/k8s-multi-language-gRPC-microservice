@@ -407,6 +407,7 @@ type Mutation
   checkInScan(input: CheckInScanInput!): ScanCheckInResult! @join__field(graph: ATTENDANCE)
   recordCheckin(input: RecordCheckinInput!): EventCheckin! @join__field(graph: ATTENDANCE)
   recordCheckinByUserId(input: RecordCheckinByUserIdInput!): EventCheckin! @join__field(graph: ATTENDANCE)
+  checkInByUserId(input: RecordCheckinByUserIdInput!): ScanCheckInResult! @join__field(graph: ATTENDANCE)
   transferAdmissionCredential(input: TransferAdmissionCredentialInput!): TransferResult! @join__field(graph: ATTENDANCE)
   recallTransfer(credentialId: ID!): AdmissionPass! @join__field(graph: ATTENDANCE)
   acceptTransfer(pendingTransferId: ID!): AdmissionPass! @join__field(graph: ATTENDANCE)
@@ -719,6 +720,7 @@ enum ScanCheckInOutcome
   WRONG_EVENT @join__enumValue(graph: ATTENDANCE)
   NOT_FOUND @join__enumValue(graph: ATTENDANCE)
   POLICY_BLOCK @join__enumValue(graph: ATTENDANCE)
+  FORBIDDEN @join__enumValue(graph: ATTENDANCE)
 }
 
 type ScanCheckInResult

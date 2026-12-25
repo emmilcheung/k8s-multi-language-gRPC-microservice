@@ -196,6 +196,17 @@ func (a *OrganizerAccess) AuthorizeEvent(ctx context.Context, caller security.Tr
 	return "", nil
 }
 
+// LogRefusedCheckIn records that a caller was refused check-in at an event. The
+// refusal is answered as data, so no request error would show it otherwise.
+func (a *OrganizerAccess) LogRefusedCheckIn(ctx context.Context, userID, eventID string) {
+	a.log.Warn("attendance check-in refused: caller may not scan for this event",
+		zap.String("permission", PermAttendanceScan),
+		zap.String("userId", userID),
+		zap.String("eventId", eventID),
+		zap.String("traceId", trace.SpanContextFromContext(ctx).TraceID().String()),
+	)
+}
+
 // logModeBudget bounds the log-mode comparison on validateScan, which made no
 // remote call before the check existed: a slow or down service must not stall scans.
 const logModeBudget = 300 * time.Millisecond
