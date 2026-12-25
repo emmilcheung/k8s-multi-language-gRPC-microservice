@@ -12,6 +12,9 @@ import org.springframework.kafka.core.KafkaTemplate;
 import org.springframework.kafka.listener.CommonErrorHandler;
 import org.springframework.kafka.listener.DeadLetterPublishingRecoverer;
 import org.springframework.kafka.listener.DefaultErrorHandler;
+import org.springframework.kafka.support.KafkaUtils;
+import org.springframework.kafka.support.LoggingProducerListener;
+import org.springframework.kafka.support.ProducerListener;
 import org.springframework.util.backoff.BackOff;
 import org.springframework.util.backoff.ExponentialBackOff;
 
@@ -37,6 +40,13 @@ import java.util.Map;
 @EnableKafka
 public class KafkaConfig {
 
+    // Keys and payloads can hold customer data, and Spring Kafka prints the whole record
+    // when it logs a failed send at DEBUG.
+    static {
+        KafkaUtils.setProducerRecordFormatter(
+                record -> "topic=" + record.topic() + " partition=" + record.partition());
+    }
+
     /** Injected from {@code spring.kafka.bootstrap-servers} / {@code KAFKA_BROKERS} env var. */
     @Value("${spring.kafka.bootstrap-servers}")
     private String bootstrapServers;
@@ -61,6 +71,18 @@ public class KafkaConfig {
         admin.setAutoCreate(false);
         admin.setFatalIfBrokerNotAvailable(false);
         return admin;
+    }
+
+    /**
+     * Logs a failed send with its topic, partition and cause, but without key and payload.
+     * It replaces Boot's default listener, so it covers every send through the template:
+     * the outbox relay and the .dlq publish.
+     */
+    @Bean
+    public ProducerListener<Object, Object> kafkaProducerListener() {
+        LoggingProducerListener<Object, Object> listener = new LoggingProducerListener<>();
+        listener.setIncludeContents(false);
+        return listener;
     }
 
     // ── Error handler with DLQ ────────────────────────────────────────────────
