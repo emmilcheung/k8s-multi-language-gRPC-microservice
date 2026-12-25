@@ -16,21 +16,23 @@ def gate(needs):
     return subprocess.run([sys.executable, ".github/scripts/ci-gate.py"], env=env,
                           capture_output=True).returncode
 
-def needs(result, skip_ci):
-    return {"changes": {"result": "success", "outputs": {"skip-ci": skip_ci}},
-            "auth": {"result": result}}
-
-for skip_ci in ("true", "false"):
-    for result, passes in (("success", True), ("skipped", True),
-                           ("failure", False), ("cancelled", False)):
-        check((gate(needs(result, skip_ci)) == 0) == passes,
-              f"gate: a {result} job with skip-ci={skip_ci} should {'pass' if passes else 'fail'}")
 check(gate({}) != 0, "gate: an empty needs context should fail")
 
 with open(".github/workflows/ci.yml") as f:
     jobs = yaml.safe_load(f)["jobs"]
 
 ci = jobs["ci"]
+# One job at a time takes each result while the rest are skipped, `changes`
+# included: when it fails, everything downstream is skipped and it has no outputs.
+for name in ci["needs"]:
+    for result, passes in (("success", True), ("skipped", True),
+                           ("failure", False), ("cancelled", False)):
+        needs = {n: {"result": "skipped"} for n in ci["needs"]}
+        needs["changes"] = {"result": "success", "outputs": {"skip-ci": "true"}}
+        needs[name] = {"result": result}
+        check((gate(needs) == 0) == passes,
+              f"gate: a {result} `{name}` job should {'pass' if passes else 'fail'}")
+check(ci["steps"][0].get("uses", "").startswith("actions/checkout@"), "ci job must check out first")
 check(ci.get("if") == "always()", "ci job must run with `if: always()`")
 check(set(ci["needs"]) == set(jobs) - {"ci", "ci-expected"},
       f"ci job does not need: {sorted(set(jobs) - set(ci['needs']) - {'ci', 'ci-expected'})}")
