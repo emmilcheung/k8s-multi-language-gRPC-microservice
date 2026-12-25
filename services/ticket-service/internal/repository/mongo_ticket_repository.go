@@ -235,10 +235,13 @@ type TicketReservation struct {
 	HoldToken  string `bson:"holdToken,omitempty"`
 	AbortToken string `bson:"abortToken,omitempty"`
 	// EndToken names the pending end (see mongo_reservation_end.go) whose
-	// transition made the row RELEASED or SOLD; EndAborted lists attempts that
-	// recovery fenced so they can never end the row. Both are empty on rows
-	// ended by older versions, whose counter update is never repeated.
+	// transition made the row RELEASED or SOLD, and is empty on rows ended by
+	// older versions, whose counter update is never repeated. EndEpoch and
+	// EndAborted fence rejected attempts so they can never end the row: EndEpoch
+	// is one fixed-size number; EndAborted is the token list of older replicas,
+	// which gains entries only while they run. Ending the row removes the list.
 	EndToken   string     `bson:"endToken,omitempty"`
+	EndEpoch   int64      `bson:"endEpoch,omitempty"`
 	EndAborted []string   `bson:"endAborted,omitempty"`
 	ExpiresAt  *time.Time `bson:"expiresAt,omitempty"` // nil means no expiry
 	CreatedAt  time.Time  `bson:"createdAt"`
