@@ -8,7 +8,7 @@
 #   expiration       — vet/lint → unit → integration → build+scan
 #   order            — checkstyle/compile → unit → integration → build+scan
 #   payment          — lint → unit → integration → build+scan
-#   proto            — buf lint [+ buf breaking on PRs]
+#   proto            — buf lint [+ buf breaking on PRs] → committed stubs match
 #   ticket           — vet/lint → unit → integration → build+scan
 #   mcp-package      — build → unit (packages/ticketing-mcp-server)
 #   kong             — build.sh (renders kong.yml) → validate.sh (kong config parse via Docker)
@@ -119,6 +119,8 @@ jobs:
               - 'proto/**'
               - 'buf.yaml'
               - 'buf.gen.yaml'
+              - 'libs/grpc-stubs/**'
+              - '.github/scripts/check-proto-stubs.sh'
               - '.github/workflows/ci.yml'
             ticket:
               - 'services/ticket-service/**'
@@ -155,6 +157,8 @@ jobs:
               - '.github/workflows/ci.yml'
               - 'buf.yaml'
               - 'buf.gen.yaml'
+              - 'libs/grpc-stubs/**'
+              - '.github/scripts/check-proto-stubs.sh'
               - 'docker-compose.yml'
               - '.github/scripts/**'
 
@@ -962,7 +966,7 @@ jobs:
       - name: Unit tests
         run: pnpm test
 
-  # ── proto (buf lint + breaking change detection) ────────────────────────────
+  # ── proto (buf lint + breaking change detection + stub drift) ───────────────
   proto:
     name: proto
     runs-on: ubuntu-24.04
@@ -989,6 +993,15 @@ jobs:
           version: "1.54.0"
           breaking: true
           breaking_against: "https://github.com/${{ github.repository }}.git#branch=main,subdir=proto"
+
+      # buf.gen.yaml runs its plugins with `go run` at pinned versions.
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.26"
+          cache-dependency-path: buf.gen.yaml
+
+      - name: Committed stubs match the proto sources
+        run: .github/scripts/check-proto-stubs.sh
 
   # ── kong-gateway (build.sh → validate.sh) ───────────────────────────
   kong:

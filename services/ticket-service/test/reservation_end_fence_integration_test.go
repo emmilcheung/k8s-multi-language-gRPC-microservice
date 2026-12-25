@@ -1,6 +1,7 @@
 package integration_test
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"testing"
@@ -113,7 +114,10 @@ func TestReservationEndFence_ShouldApplyOnce_WhenWriterWinsTheRace(t *testing.T)
 }
 
 // Writers and recovery passes with no imposed order: whichever wins, the
-// counters agree with the row and a retry finishes the job.
+// counters agree with the row and a retry finishes the job. A run may see no
+// rejection at all; each order is covered for certain by the paused tests (a
+// rejected writer by ShouldRejectBothAttempts below and by
+// ShouldNotEndTwice_WhenTransitionArrivesAfterRecovery).
 func TestReservationEndFence_ShouldKeepCountersTrue_WhenRejectionsRaceWriters(t *testing.T) {
 	e := newRecoveryEnv(t)
 	ctx := context.Background()
@@ -259,6 +263,146 @@ func TestReservationEndFence_ShouldWork_WhenRowAlreadyHoldsRejectedTokens(t *tes
 			wantReserved, wantSold, _ := op.want()
 			assert.Equal(t, wantReserved, e.state(t, "tk").Reserved)
 			assert.Equal(t, wantSold, e.state(t, "tk").Sold)
+		})
+	}
+}
+
+// Two attempts read the same epoch and recovery rejects only the first one's
+// entry: the second is rejected with it, changes nothing and can be retried.
+func TestReservationEndFence_ShouldRejectBothAttempts_WhenOneOfTheSameEpochIsRejected(t *testing.T) {
+	e := newRecoveryEnv(t)
+	ctx := context.Background()
+	e.seed(t, "tk", 10, 5)
+	e.hold(t, "r1", "tk", "u", 2)
+
+	// startPaused runs a release up to its transition and leaves it there.
+	startPaused := func() (chan struct{}, chan error) {
+		g := e.pause(stepTransition)
+		release, hit := g.release, g.hit
+		errCh := make(chan error, 1)
+		go func() { errCh <- e.cached.ReleaseReservation(ctx, "r1") }()
+		<-hit
+		return release, errCh
+	}
+	releaseFirst, firstErr := startPaused()
+	firstToken := e.pendingToken(t, "tk")
+	releaseSecond, secondErr := startPaused()
+	require.Equal(t, 2, e.state(t, "tk").Ends)
+
+	// Only the first entry is old enough for recovery.
+	_, err := e.tickets.UpdateOne(ctx, bson.M{"_id": "tk", "pendingEnds._id": firstToken},
+		bson.M{"$set": bson.M{"pendingEnds.$.at": time.Now().Add(-time.Hour)}})
+	require.NoError(t, err)
+	_, resolved, err := e.repo.RecoverPendingEnds(ctx, "", 0, time.Minute)
+	require.NoError(t, err)
+	require.Equal(t, 1, resolved)
+	require.Equal(t, 1, e.state(t, "tk").Ends, "the second entry was not looked at")
+	before := e.state(t, "tk").Raw
+
+	// The second goes first, so nothing but the fence can stop it.
+	close(releaseSecond)
+	require.ErrorContains(t, <-secondErr, "fenced, retry")
+	row, _ := e.row(t, "r1")
+	assert.Equal(t, repository.ReservationStatusReserved, row.Status)
+	assert.Equal(t, int64(1), row.EndEpoch)
+	close(releaseFirst)
+	require.ErrorContains(t, <-firstErr, "fenced, retry")
+
+	st := e.state(t, "tk")
+	assert.Equal(t, 0, st.Ends)
+	assert.Equal(t, before["reserved"], st.Raw["reserved"])
+	assert.Equal(t, before["sold"], st.Raw["sold"])
+	assert.Equal(t, before["version"], st.Raw["version"])
+	assert.Equal(t, 8, e.avail(t, "tk"))
+
+	require.NoError(t, e.cached.ReleaseReservation(ctx, "r1"))
+	assert.Equal(t, 0, e.state(t, "tk").Reserved)
+	assert.Equal(t, 10, e.avail(t, "tk"))
+}
+
+// failPushKeepingEntry makes the next push of a pending end fail with nothing
+// applied, and returns a function that applies it afterwards, as a write still
+// on its way to the server would.
+func (e *recoveryEnv) failPushKeepingEntry(t *testing.T, ticketID string) (land func()) {
+	t.Helper()
+	e.fault(t, stepRecord, faultReject)
+	var sent []byte
+	e.gate.mu.Lock()
+	match := e.gate.match
+	e.gate.match = func(name string, cmd []byte) bool {
+		if !match(name, cmd) {
+			return false
+		}
+		sent = bytes.Clone(cmd)
+		return true
+	}
+	e.gate.mu.Unlock()
+
+	return func() {
+		t.Helper()
+		var cmd struct {
+			Updates []struct {
+				U struct {
+					Push struct {
+						Entry bson.M `bson:"pendingEnds"`
+					} `bson:"$push"`
+				} `bson:"u"`
+			} `bson:"updates"`
+		}
+		require.NoError(t, bson.Unmarshal(sent, &cmd))
+		require.Len(t, cmd.Updates, 1)
+		entry := cmd.Updates[0].U.Push.Entry
+		require.Contains(t, entry, "epoch")
+		entry["at"] = time.Now().Add(-time.Hour)
+		_, err := e.tickets.UpdateOne(context.Background(), bson.M{"_id": ticketID},
+			bson.M{"$push": bson.M{"pendingEnds": entry}})
+		require.NoError(t, err)
+	}
+}
+
+// A push that failed can still reach the server after its entry was dropped;
+// recovery settles it and the counters never move for it.
+func TestReservationEndFence_ShouldSettleEntry_WhenFailedPushLandsAfterCleanUp(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		endBefore bool // another call ends the row before the push lands
+		wantEpoch int64
+	}{
+		{name: "row still reserved", wantEpoch: 1},
+		{name: "row already ended", endBefore: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := newRecoveryEnv(t)
+			ctx := context.Background()
+			e.seed(t, "tk", 10, 5)
+			e.hold(t, "r1", "tk", "u", 2)
+			e.hold(t, "other", "tk", "v", 3)
+
+			land := e.failPushKeepingEntry(t, "tk")
+			require.Error(t, e.cached.ReleaseReservation(ctx, "r1"))
+			require.Equal(t, 0, e.state(t, "tk").Ends)
+			row, _ := e.row(t, "r1")
+			require.Zero(t, row.EndEpoch, "a failed push fences nothing")
+			if tc.endBefore {
+				require.NoError(t, e.cached.ReleaseReservation(ctx, "r1"))
+			}
+			land()
+			require.Equal(t, 1, e.state(t, "tk").Ends)
+			before := e.state(t, "tk").Raw
+
+			require.NoError(t, e.rec.Run(ctx))
+			st := e.state(t, "tk")
+			assert.Equal(t, 0, st.Ends)
+			assert.Equal(t, before["reserved"], st.Raw["reserved"])
+			assert.Equal(t, before["sold"], st.Raw["sold"])
+			assert.Equal(t, before["version"], st.Raw["version"])
+			row, _ = e.row(t, "r1")
+			assert.Equal(t, tc.wantEpoch, row.EndEpoch)
+
+			require.NoError(t, e.cached.ReleaseReservation(ctx, "r1"))
+			require.NoError(t, e.rec.Run(ctx))
+			assert.Equal(t, 3, e.state(t, "tk").Reserved, "r1 released exactly once")
+			assert.Equal(t, 7, e.avail(t, "tk"))
 		})
 	}
 }

@@ -135,8 +135,10 @@ func (r *MongoTicketRepository) endReservation(ctx context.Context, reservationI
 		// A row never returns to RESERVED, so an ended one needs no token list.
 		bson.M{"$set": set, "$unset": bson.M{"endAborted": ""}}, options.FindOneAndUpdate().SetReturnDocument(options.After)).Decode(&ended)
 	if errors.Is(err, mongo.ErrNoDocuments) {
-		// Not RESERVED any more: someone else ended it. Our entry is dropped
-		// (their token owns the end) and the answer follows the row's state.
+		// No match has two causes: another call ended the row, or this attempt
+		// was fenced (endEpoch raised past the value it read, or its token in
+		// endAborted) and the row may still be RESERVED. Our entry is settled
+		// and the answer follows the row's state.
 		postCtx, postCancel := r.followUpContext(ctx)
 		defer postCancel()
 		r.cleanUpEnd(postCtx, row.TicketID, entry)

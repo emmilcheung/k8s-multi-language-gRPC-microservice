@@ -83,4 +83,5 @@ message GetSeatingPlanResponse {
   string ticket_id = 2;
   string status = 3;
   string assignment_mode = 4; // "manual" or "auto"
+  string pricing_mode = 5; // "single", "section" or "seat"
 }
