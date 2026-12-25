@@ -4,6 +4,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
+
+	"github.com/google/uuid"
 
 	"github.com/acme/attendance-service/internal/repository"
 	"github.com/acme/attendance-service/internal/service"
@@ -109,4 +112,44 @@ func mapScanCheckIn(outcome *service.ScanOutcome) (*ScanCheckInResult, error) {
 		result.CredentialID = &outcome.CredentialID
 	}
 	return result, nil
+}
+
+// sendPass starts a transfer of one of the caller's passes.
+func (r *Resolver) sendPass(
+	ctx context.Context,
+	input TransferAdmissionCredentialInput,
+) (*repository.AdmissionCredential, *repository.AdmissionTransfer, error) {
+	buyerID := userIDFromContext(ctx)
+	if buyerID == "" {
+		return nil, nil, fmt.Errorf("unauthorized: buyer identity required")
+	}
+	recipient := strings.TrimSpace(input.RecipientEmail)
+	if recipient == "" {
+		return nil, nil, fmt.Errorf("invalid input: recipientEmail is required")
+	}
+	if uuid.Validate(input.CredentialID) != nil {
+		return nil, nil, repository.ErrNotFound
+	}
+	return r.Svc.TransferAdmissionCredential(ctx, input.CredentialID, buyerID, recipient, userIDSigFromContext(ctx))
+}
+
+// sendRefusal names the expected reasons a pass cannot be sent. Anything else is
+// a failure and stays an error.
+func sendRefusal(err error) (SendPassOutcome, bool) {
+	switch {
+	// Ahead of the not-found case, which an unknown recipient also matches.
+	case errors.Is(err, service.ErrRecipientNotFound):
+		return SendPassOutcomeRecipientNotFound, true
+	case errors.Is(err, repository.ErrPassUsed):
+		return SendPassOutcomeAlreadyUsed, true
+	case errors.Is(err, repository.ErrTransferPending):
+		return SendPassOutcomeAlreadyPending, true
+	case errors.Is(err, repository.ErrPassNotValid):
+		return SendPassOutcomeNoLongerValid, true
+	case errors.Is(err, repository.ErrNotHolder), errors.Is(err, repository.ErrNotFound):
+		return SendPassOutcomeNotHeld, true
+	case errors.Is(err, service.ErrSelfTransfer):
+		return SendPassOutcomeRecipientIsSelf, true
+	}
+	return "", false
 }

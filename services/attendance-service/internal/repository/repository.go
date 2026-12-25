@@ -89,6 +89,14 @@ const (
 	TransferStateRecalled TransferState = "RECALLED"
 )
 
+// Why a pass cannot be sent or claimed. Each is an expected answer, not a fault.
+var (
+	ErrNotHolder       = errors.New("repository: pass is not held by this user")
+	ErrPassUsed        = errors.New("repository: pass has already been used")
+	ErrPassNotValid    = errors.New("repository: pass is no longer valid")
+	ErrTransferPending = errors.New("repository: pass already has a pending transfer")
+)
+
 type AdmissionTransfer struct {
 	ID              string
 	CredentialID    string
@@ -153,6 +161,11 @@ type CredentialRepository interface {
 	FindByTicketID(ctx context.Context, ticketID string) (*AdmissionCredential, error)
 	FindByTicketAndBuyer(ctx context.Context, ticketID, buyerUserID string) (*AdmissionCredential, error)
 	FindByTicketAndOrder(ctx context.Context, ticketID, orderID string) (*AdmissionCredential, error)
+	// ListForHolder returns every credential of the orders in question, including
+	// those other users now hold, so each pass can be numbered within its order.
+	// With orderID it covers that order; without, every order in which
+	// buyerUserID holds a pass for the ticket. Callers must filter by holder.
+	ListForHolder(ctx context.Context, ticketID string, orderID *string, buyerUserID string) ([]*AdmissionCredential, error)
 	// FindByIssuanceKey returns the credential for the given idempotency key.
 	// Returns ErrNotFound if no credential exists for the key.
 	FindByIssuanceKey(ctx context.Context, issuanceKey string) (*AdmissionCredential, error)
@@ -175,7 +188,12 @@ type CredentialRepository interface {
 	// ListCheckedInByEventID returns recently checked-in credentials (status USED)
 	// for an event, ordered by most recent check-in first.
 	ListCheckedInByEventID(ctx context.Context, eventID string, limit int) ([]*AdmissionCredential, error)
+	// CreateTransfer records a pending transfer only while the sender still
+	// holds the pass, it is unused and nothing else is pending for it.
 	CreateTransfer(ctx context.Context, transfer *AdmissionTransfer) error
+	// HasSentPass reports whether userID sent one of these passes to somebody
+	// who accepted it.
+	HasSentPass(ctx context.Context, userID string, credentialIDs []string) (bool, error)
 	FindLatestTransferByCredentialID(ctx context.Context, credentialID string) (*AdmissionTransfer, error)
 	FindTransferByID(ctx context.Context, id string) (*AdmissionTransfer, error)
 	AcceptTransfer(ctx context.Context, transferID string, recipientUserID string, acceptedAt time.Time) (*AdmissionTransfer, error)

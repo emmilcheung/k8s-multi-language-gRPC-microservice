@@ -160,8 +160,12 @@ async function waitForOrderComplete(
   );
 }
 
-/** Creates a general-admission event with one ticket and returns its id. */
-async function createSingleTicketEvent(page: Page, titlePrefix: string) {
+/** Creates a general-admission event (one ticket unless told otherwise) and returns its id. */
+async function createSingleTicketEvent(
+  page: Page,
+  titlePrefix: string,
+  { quota = "1", maxPerUser = "1" } = {}
+) {
   await page.goto("/tickets/new");
   await page
     .getByRole("button", { name: /general admission/i })
@@ -172,8 +176,8 @@ async function createSingleTicketEvent(page: Page, titlePrefix: string) {
   await fillInput(page, "#title", `${titlePrefix} ${Date.now()}`);
   await fillInput(page, "#price", "10.00");
   await fillInput(page, "#startsAt", "2026-12-01T18:00");
-  await fillInput(page, "#quota", "1");
-  await fillInput(page, "#maxPerUser", "1");
+  await fillInput(page, "#quota", quota);
+  await fillInput(page, "#maxPerUser", maxPerUser);
   await page
     .locator("form", { has: page.locator("#title") })
     .getByRole("button", { name: /create ticket/i })
@@ -563,3 +567,182 @@ test(
     await expect(page.locator("aside").getByText(/^admitted$/i)).toHaveCount(0);
   }
 );
+
+// ---------------------------------------------------------------------------
+// Orders with several tickets
+// ---------------------------------------------------------------------------
+
+/** Pays for the order on screen and returns its id. Does not wait for passes. */
+async function payCurrentOrder(page: Page) {
+  await page.waitForURL(/\/orders\/.+/, { waitUntil: "commit", timeout: 30_000 });
+  const orderId = page.url().split("/orders/")[1]!.split("?")[0]!;
+  const paid = page.waitForResponse(
+    (r) => /\/orders\/[^/]+/.test(r.url()) && r.request().method() === "POST" && Boolean(r.request().headers()["next-action"]),
+    { timeout: 60_000 }
+  );
+  await page.getByRole("button", { name: /pay now/i }).click();
+  await paid;
+  return orderId;
+}
+
+/** Opens the named pass on the admission page and returns the token in its code. */
+async function openPass(page: Page, name: string) {
+  await page.getByRole("link", { name: `Show ${name}` }).click();
+  await expect(page.getByRole("link", { name: `Show ${name}` })).toHaveAttribute("aria-current", "true");
+  const token = await page.getByAltText("Admission QR code").getAttribute("data-qr-token");
+  expect(token).toBeTruthy();
+  return token!;
+}
+
+test(
+  "an order for several general-admission tickets gives each its own pass, used and sent one at a time",
+  async ({ page }) => {
+    test.setTimeout(240_000);
+    await installStripeMock(page);
+
+    const organizerEmail = uniqueEmail("multi-org");
+    const buyerEmail = uniqueEmail("multi-buyer");
+    const friendEmail = uniqueEmail("multi-friend");
+
+    await signup(page, friendEmail);
+    await signout(page);
+
+    await signup(page, organizerEmail);
+    await createOrganizerAccount(page, `Multi Org ${Date.now()}`);
+    const ticketId = await createSingleTicketEvent(page, "Several Passes", { quota: "5", maxPerUser: "5" });
+    await signout(page);
+
+    await signup(page, buyerEmail);
+    await page.goto(`/tickets/${ticketId}`, { waitUntil: "commit" });
+    await page.getByRole("button", { name: /purchase ticket/i }).waitFor({ state: "visible", timeout: 30_000 });
+    await page.locator('#quantity[type="number"]').first().fill("2");
+    await page.getByRole("button", { name: /purchase ticket/i }).click();
+    const orderId = await payCurrentOrder(page);
+
+    // Straight after payment the passes may not exist yet. The page must say so
+    // and catch up by itself: there is one navigation and no reload.
+    const response = await page.goto(`/tickets/${ticketId}/admission?orderId=${orderId}`);
+    expect(response?.status()).toBe(200);
+    await expect(page.getByRole("heading", { name: "You hold 2 passes" })).toBeVisible({ timeout: 90_000 });
+
+    const first = await openPass(page, "Pass 01");
+    const second = await openPass(page, "Pass 02");
+    expect(second).not.toBe(first);
+
+    // Sending acts on the pass that was picked.
+    await page.getByRole("link", { name: "Transfer Pass 02" }).click();
+    await page.waitForURL(/\/transfer\?pass=/);
+    await expect(page.getByRole("link", { name: /^P02/ })).toHaveAttribute("aria-current", "true");
+    // A second tab holds the same form, as drawn before anything was sent.
+    const sentElsewhere = await page.context().newPage();
+    await sentElsewhere.goto(page.url());
+    await sentElsewhere.getByLabel(/their email/i).fill(friendEmail);
+
+    await page.getByLabel(/their email/i).fill(friendEmail);
+    await page.getByRole("button", { name: /send transfer/i }).click();
+    await expect(page.getByRole("status")).toContainText(/transfer request sent/i, { timeout: 30_000 });
+
+    await sentElsewhere.getByRole("button", { name: /send transfer/i }).click();
+    await expect(sentElsewhere.locator("p[role=alert]")).toContainText(/already waiting/i, { timeout: 30_000 });
+    await sentElsewhere.close();
+
+    await page.goto(`/tickets/${ticketId}/admission?orderId=${orderId}`);
+    // Another form stays open on the other pass while it is checked in.
+    const usedMeanwhile = await page.context().newPage();
+    await usedMeanwhile.goto((await page.getByRole("link", { name: "Transfer Pass 01" }).getAttribute("href"))!);
+    await usedMeanwhile.getByLabel(/their email/i).fill(friendEmail);
+
+    const rows = page.getByRole("listitem").filter({ has: page.getByRole("link", { name: /^Show Pass/ }) });
+    await expect(rows.nth(1)).toContainText("Transfer pending");
+    await expect(rows.nth(0)).not.toContainText("Transfer pending");
+    await expect(page.getByRole("link", { name: "Transfer Pass 01" })).toBeVisible();
+    await expect(page.getByRole("link", { name: "Transfer Pass 02" })).toHaveCount(0);
+    await signout(page);
+
+    // Using one pass leaves the other usable.
+    await signin(page, organizerEmail);
+    await page.goto(`/scan?eventId=${ticketId}`);
+    await page.getByRole("button", { name: /enter token manually/i }).click();
+    await page.locator("#scanner-token").fill(first);
+    await page.getByRole("button", { name: /check in attendee/i }).click();
+    await expect(page.locator("aside").getByText(/^admitted$/i)).toBeVisible({ timeout: 15_000 });
+    await signout(page);
+
+    await signin(page, buyerEmail);
+    await usedMeanwhile.getByRole("button", { name: /send transfer/i }).click();
+    await expect(usedMeanwhile.locator("p[role=alert]")).toContainText(/already been used/i, { timeout: 30_000 });
+    await usedMeanwhile.close();
+
+    await page.goto(`/tickets/${ticketId}/admission?orderId=${orderId}`);
+    await expect(rows.nth(0)).toContainText("USED");
+    await expect(rows.nth(1)).toContainText("ISSUED");
+    await signout(page);
+
+    await signin(page, organizerEmail);
+    await page.goto(`/scan?eventId=${ticketId}`);
+    await page.getByRole("button", { name: /enter token manually/i }).click();
+    await page.locator("#scanner-token").fill(second);
+    await page.getByRole("button", { name: /check in attendee/i }).click();
+    await expect(page.locator("aside").getByText(/^admitted$/i)).toBeVisible({ timeout: 15_000 });
+  }
+);
+
+test("a seated order with several tickets gives each seat its own pass", async ({ page }) => {
+  test.setTimeout(240_000);
+  await installStripeMock(page);
+
+  const organizerEmail = uniqueEmail("seats-org");
+  const venueName = `Several Seats Venue ${Date.now()}`;
+
+  await signup(page, organizerEmail);
+  await createOrganizerAccount(page, `Seats Org ${Date.now()}`);
+
+  await page.goto("/venues/new");
+  await page.getByLabel(/venue name/i).fill(venueName);
+  await page.getByLabel(/total capacity/i).fill("50");
+  await page.getByLabel(/timezone/i).fill("America/New_York");
+  await page.getByRole("button", { name: /create venue/i }).click();
+  await page.waitForURL(/\/venues\/[0-9a-f-]+$/);
+  await page.getByLabel(/section name/i).fill("Main Hall");
+  await page.locator("#vs-rows").fill("5");
+  await page.locator("#vs-cols").fill("10");
+  await page.getByRole("button", { name: /add section/i }).click();
+  await expect(page.getByText("Main Hall")).toBeVisible();
+
+  await page.goto("/tickets/new");
+  await page.getByRole("button", { name: /auto-assigned seating/i }).click();
+  await page.locator("#title").waitFor({ state: "visible", timeout: 5_000 });
+  await fillInput(page, "#title", `Several Seats ${Date.now()}`);
+  await fillInput(page, "#price", "20.00");
+  await fillInput(page, "#startsAt", "2026-12-01T19:00");
+  await page.getByRole("combobox").first().click();
+  await page.getByRole("option", { name: venueName }).click();
+  await page.getByRole("button", { name: /create ticket/i }).click();
+  await page.waitForURL(/\/tickets\/[0-9a-f-]+$/, { timeout: 15_000 });
+  const ticketId = page.url().split("/").at(-1)!;
+
+  await page.goto(`/organizer/events/${ticketId}/edit`);
+  await page.getByRole("link", { name: /manage plan/i }).click({ timeout: 20_000 });
+  await page.waitForURL(/\/tickets\/[0-9a-f-]+\/plans\/[0-9a-f-]+$/, { timeout: 20_000 });
+  await page.getByRole("button", { name: /activate plan/i }).click();
+  await expect(page.getByRole("button", { name: /deactivate plan/i })).toBeVisible({ timeout: 18_000 });
+  await signout(page);
+
+  await signup(page, uniqueEmail("seats-buyer"));
+  await page.goto(`/tickets/${ticketId}/seats`);
+  await page.locator("#auto-quantity").fill("2", { timeout: 30_000 });
+  await page.getByRole("button", { name: /find best seats/i }).click();
+  const orderId = await payCurrentOrder(page);
+
+  await page.goto(`/tickets/${ticketId}/admission?orderId=${orderId}`);
+  await expect(page.getByRole("heading", { name: "You hold 2 passes" })).toBeVisible({ timeout: 90_000 });
+
+  const rows = page.getByRole("listitem").filter({ has: page.getByRole("link", { name: /^Show Pass/ }) });
+  const seats: string[] = [];
+  for (const index of [0, 1]) {
+    await expect(rows.nth(index)).toContainText(/Seat R\d+S\d+/);
+    seats.push((await rows.nth(index).innerText()).match(/Seat (R\d+S\d+)/)![1]!);
+  }
+  expect(new Set(seats).size).toBe(2);
+  expect(await openPass(page, "Pass 01")).not.toBe(await openPass(page, "Pass 02"));
+});

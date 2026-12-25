@@ -54,6 +54,23 @@ type EventCheckin struct {
 	Source      CheckinSource `json:"source"`
 }
 
+// One pass the signed-in user holds.
+type HeldAdmissionPass struct {
+	Pass *AdmissionPass `json:"pass"`
+	// 1-based position among all passes of the order; stable when others are transferred.
+	Number int `json:"number"`
+	// Set for seated orders.
+	SeatID *string `json:"seatId,omitempty"`
+}
+
+type HeldAdmissionPasses struct {
+	Passes []*HeldAdmissionPass `json:"passes"`
+	// Passes issued so far for the covered orders, whoever holds them now.
+	IssuedCount int `json:"issuedCount"`
+	// True when the order has passes and the signed-in user holds none of them.
+	NotHeld bool `json:"notHeld"`
+}
+
 type Mutation struct {
 }
 
@@ -81,6 +98,11 @@ type ScanValidationResult struct {
 	TicketID *string `json:"ticketId,omitempty"`
 	OrderID  *string `json:"orderId,omitempty"`
 	EventID  *string `json:"eventId,omitempty"`
+}
+
+type SendPassResult struct {
+	Outcome           SendPassOutcome `json:"outcome"`
+	PendingTransferID *string         `json:"pendingTransferId,omitempty"`
 }
 
 type TransferAdmissionCredentialInput struct {
@@ -276,6 +298,72 @@ func (e *ScanCheckInOutcome) UnmarshalJSON(b []byte) error {
 }
 
 func (e ScanCheckInOutcome) MarshalJSON() ([]byte, error) {
+	var buf bytes.Buffer
+	e.MarshalGQL(&buf)
+	return buf.Bytes(), nil
+}
+
+type SendPassOutcome string
+
+const (
+	SendPassOutcomeSent           SendPassOutcome = "SENT"
+	SendPassOutcomeAlreadyUsed    SendPassOutcome = "ALREADY_USED"
+	SendPassOutcomeAlreadyPending SendPassOutcome = "ALREADY_PENDING"
+	SendPassOutcomeNoLongerValid  SendPassOutcome = "NO_LONGER_VALID"
+	// The pass does not exist or another account holds it.
+	SendPassOutcomeNotHeld           SendPassOutcome = "NOT_HELD"
+	SendPassOutcomeRecipientNotFound SendPassOutcome = "RECIPIENT_NOT_FOUND"
+	SendPassOutcomeRecipientIsSelf   SendPassOutcome = "RECIPIENT_IS_SELF"
+)
+
+var AllSendPassOutcome = []SendPassOutcome{
+	SendPassOutcomeSent,
+	SendPassOutcomeAlreadyUsed,
+	SendPassOutcomeAlreadyPending,
+	SendPassOutcomeNoLongerValid,
+	SendPassOutcomeNotHeld,
+	SendPassOutcomeRecipientNotFound,
+	SendPassOutcomeRecipientIsSelf,
+}
+
+func (e SendPassOutcome) IsValid() bool {
+	switch e {
+	case SendPassOutcomeSent, SendPassOutcomeAlreadyUsed, SendPassOutcomeAlreadyPending, SendPassOutcomeNoLongerValid, SendPassOutcomeNotHeld, SendPassOutcomeRecipientNotFound, SendPassOutcomeRecipientIsSelf:
+		return true
+	}
+	return false
+}
+
+func (e SendPassOutcome) String() string {
+	return string(e)
+}
+
+func (e *SendPassOutcome) UnmarshalGQL(v any) error {
+	str, ok := v.(string)
+	if !ok {
+		return fmt.Errorf("enums must be strings")
+	}
+
+	*e = SendPassOutcome(str)
+	if !e.IsValid() {
+		return fmt.Errorf("%s is not a valid SendPassOutcome", str)
+	}
+	return nil
+}
+
+func (e SendPassOutcome) MarshalGQL(w io.Writer) {
+	fmt.Fprint(w, strconv.Quote(e.String()))
+}
+
+func (e *SendPassOutcome) UnmarshalJSON(b []byte) error {
+	s, err := strconv.Unquote(string(b))
+	if err != nil {
+		return err
+	}
+	return e.UnmarshalGQL(s)
+}
+
+func (e SendPassOutcome) MarshalJSON() ([]byte, error) {
 	var buf bytes.Buffer
 	e.MarshalGQL(&buf)
 	return buf.Bytes(), nil

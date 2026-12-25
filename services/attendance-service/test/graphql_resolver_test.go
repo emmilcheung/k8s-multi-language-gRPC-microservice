@@ -248,6 +248,10 @@ func (s *spyCredentialRepo) FindByTicketAndBuyer(_ context.Context, _, _ string)
 	return s.credential, s.err
 }
 
+func (s *spyCredentialRepo) ListForHolder(_ context.Context, _ string, _ *string, _ string) ([]*repository.AdmissionCredential, error) {
+	return nil, nil
+}
+
 func (s *spyCredentialRepo) FindByTicketAndOrder(_ context.Context, _, _ string) (*repository.AdmissionCredential, error) {
 	return s.credential, s.err
 }
@@ -307,4 +311,8 @@ func (s *spyCredentialRepo) FindLatestTransferByCredentialID(_ context.Context, 
 
 func (s *spyCredentialRepo) UpdateCredentialBuyer(_ context.Context, _, _ string) error {
 	return s.err
+}
+
+func (*spyCredentialRepo) HasSentPass(context.Context, string, []string) (bool, error) {
+	return false, nil
 }

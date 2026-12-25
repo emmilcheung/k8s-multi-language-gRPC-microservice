@@ -32,6 +32,10 @@ func (s *stubCredentialRepo) FindByTicketAndBuyer(_ context.Context, _, _ string
 	return s.credential, s.err
 }
 
+func (s *stubCredentialRepo) ListForHolder(_ context.Context, _ string, _ *string, _ string) ([]*repository.AdmissionCredential, error) {
+	return nil, nil
+}
+
 func (s *stubCredentialRepo) FindByTicketAndOrder(_ context.Context, _, _ string) (*repository.AdmissionCredential, error) {
 	return s.credential, s.err
 }
@@ -427,4 +431,8 @@ func TestEnsureOrganizerOwnsEvent_LookupNotFound_PropagatesNotFound(t *testing.T
 	err := svc.EnsureOrganizerOwnsEvent(context.Background(), "ticket-missing", "organizer-1")
 	require.Error(t, err)
 	assert.True(t, errors.Is(err, repository.ErrNotFound))
+}
+
+func (*stubCredentialRepo) HasSentPass(context.Context, string, []string) (bool, error) {
+	return false, nil
 }

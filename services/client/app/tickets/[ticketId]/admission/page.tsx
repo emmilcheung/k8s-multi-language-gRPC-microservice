@@ -4,22 +4,30 @@ import { notFound, redirect } from "next/navigation";
 import { ArrowLeft } from "lucide-react";
 import QRCode from "qrcode";
 import { executeQuery } from "@/lib/graphql/execute";
+import { TicketDetailDocument } from "@/lib/graphql/generated";
 import {
-  AdmissionPassDocument,
-  TicketDetailDocument,
-} from "@/lib/graphql/generated";
-import { serverApi } from "@/lib/api";
+  canTransfer,
+  loadHeldPasses,
+  loadOrder,
+  orderedPassCount,
+  passesStillIssuing,
+  passName,
+  seatLabelFor,
+  seatParts,
+} from "@/lib/admission-passes";
 import { PassCard } from "@/components/system";
 import { Badge } from "@/components/ui/badge";
 import { Card, CardContent } from "@/components/ui/card";
 import { buttonVariants } from "@/components/ui/button-variants";
 import { cn } from "@/lib/utils";
-import type { AdmissionPass, Order } from "@/lib/types";
+import type { AdmissionPass } from "@/lib/types";
 import { PassWakeLock } from "@/components/pass-wake-lock";
+import { AutoRefresh } from "@/components/passes/auto-refresh";
+import { PassNotice } from "@/components/passes/pass-notice";
 
 interface Props {
   params: Promise<{ ticketId: string }>;
-  searchParams: Promise<{ orderId?: string }>;
+  searchParams: Promise<{ orderId?: string; pass?: string }>;
 }
 
 function formatEventDateLabel(value?: string) {
@@ -58,66 +66,160 @@ function statusTone(status: AdmissionPass["status"]) {
 
 export default async function AdmissionPage({ params, searchParams }: Props) {
   const { ticketId } = await params;
-  const { orderId } = await searchParams;
+  const { orderId, pass: requestedPassId } = await searchParams;
 
   const cookieStore = await cookies();
   if (!cookieStore.get("token")?.value) {
     redirect("/auth/signin");
   }
+  const cookie = cookieStore.toString();
 
-  const data = await executeQuery(
-    AdmissionPassDocument,
-    { ticketId, orderId: orderId ?? null },
-    { cookie: cookieStore.toString() }
-  ).catch(() => notFound());
+  const [held, orderLookup] = await Promise.all([
+    loadHeldPasses(ticketId, orderId ?? null, cookie),
+    orderId ? loadOrder(orderId) : null,
+  ]);
+  const query = orderId ? `?orderId=${encodeURIComponent(orderId)}` : "";
+  const failed = (
+    <PassNotice
+      title="We couldn't load your tickets"
+      message="This is a problem reaching our service, not with your order. Nothing has been lost."
+      retryHref={`/tickets/${ticketId}/admission${query}`}
+      orderId={orderId}
+    />
+  );
+  if (!held) return failed;
 
-  if (!data.admissionPass) {
-    notFound();
+  const order =
+    orderLookup?.kind === "ok" && orderLookup.order.ticket.id === ticketId ? orderLookup.order : null;
+
+  const stillIssuing = passesStillIssuing(order, held);
+  const passHref = (passId: string) =>
+    `/tickets/${ticketId}/admission?${new URLSearchParams({
+      ...(orderId ? { orderId } : {}),
+      pass: passId,
+    })}`;
+
+  if (held.passes.length === 0) {
+    if (!orderId && requestedPassId) {
+      return (
+        <PassNotice
+          title="That pass is no longer in your account"
+          message="A pass you send to someone else moves to their account."
+        />
+      );
+    }
+    if (!orderId || !orderLookup) notFound();
+    if (orderLookup.kind === "not-found") notFound();
+    if (orderLookup.kind === "forbidden") {
+      return (
+        <PassNotice
+          title="You don't have access to these tickets"
+          message="This order belongs to a different account. Sign in with the account that bought it."
+        />
+      );
+    }
+    if (orderLookup.kind === "failed") return failed;
+    if (!order) notFound();
+    if (order.status === "cancelled") {
+      return (
+        <PassNotice
+          title="This order was cancelled"
+          message="No tickets were issued for it."
+          orderId={order.id}
+        />
+      );
+    }
+    if (held.notHeld && stillIssuing > 0) {
+      return (
+        <PassNotice
+          title="Payment received — preparing your tickets"
+          message={`The tickets issued so far are no longer in your account. ${stillIssuing} more ${stillIssuing === 1 ? "ticket is" : "tickets are"} being prepared, and this page updates by itself.`}
+          orderId={order.id}
+        >
+          <AutoRefresh orderId={order.id} />
+        </PassNotice>
+      );
+    }
+    if (held.notHeld) {
+      return (
+        <PassNotice
+          title="No passes in your account for this order"
+          message={`Passes you send to someone else move to their account. If you have not sent any, contact support and quote order ${order.id}.`}
+          orderId={order.id}
+        />
+      );
+    }
+    const paid = order.status === "complete";
+    return (
+      <PassNotice
+        title={paid ? "Payment received — preparing your tickets" : "Waiting for payment to be confirmed"}
+        message={
+          paid
+            ? "Your tickets are being issued. This usually takes a few seconds and this page updates by itself."
+            : "Tickets are issued once the order is paid. If you have just paid, do not pay again."
+        }
+        orderId={order.id}
+      >
+        <AutoRefresh orderId={order.id} />
+      </PassNotice>
+    );
   }
 
-  const raw = data.admissionPass;
+  // A pass named in the address is that pass or none: another code shown in its
+  // place could be handed to the wrong person or used up by mistake.
+  const requested = held.passes.find((entry) => entry.pass.id === requestedPassId);
+  if (requestedPassId && !requested) {
+    return (
+      <PassNotice
+        title="That pass is no longer in your account"
+        message="Choose which of your passes to open."
+        orderId={order?.id}
+      >
+        <ul className="flex flex-col gap-2">
+          {held.passes.map((entry) => (
+            <li key={entry.pass.id}>
+              <Link href={passHref(entry.pass.id)} className={buttonVariants({ variant: "outline", size: "sm" })}>
+                Show {passName(entry)}
+              </Link>
+            </li>
+          ))}
+        </ul>
+        {stillIssuing > 0 && order ? <AutoRefresh orderId={order.id} /> : null}
+      </PassNotice>
+    );
+  }
+
+  // Without one, open the first pass still to be used.
+  const selected =
+    requested ??
+    held.passes.find((entry) => entry.pass.status === "ISSUED") ??
+    held.passes[0]!;
+  const raw = selected.pass;
   const pass: AdmissionPass = {
     id: raw.id,
     ticketId: raw.ticketId,
     orderId: raw.orderId,
     eventId: raw.eventId,
-    status: raw.status as "ISSUED" | "USED" | "REVOKED" | "EXPIRED",
-    transferState: "NONE",
-    transferredTo: undefined,
-    transferredAt: undefined,
+    status: raw.status,
+    transferState: raw.transferState,
     issuedAt: raw.issuedAt,
     usedAt: raw.usedAt ?? undefined,
     qrToken: raw.qrToken ?? undefined,
   };
 
-  const [ticketData, order] = await Promise.all([
-    executeQuery(TicketDetailDocument, { id: ticketId }, { cookie: cookieStore.toString() }).catch(() => null),
-    serverApi<Order>(`/api/orders/${orderId ?? pass.orderId}`).catch(() => null),
-  ]);
+  const ticketData = await executeQuery(TicketDetailDocument, { id: ticketId }, { cookie }).catch(() => null);
 
   const ticket = ticketData?.ticket;
-  const orderSeats = order?.seats ?? [];
-  const passCount = Math.max(orderSeats.length || order?.quantity || 1, 1);
-  const eventTitle = ticket?.event?.title ?? ticket?.title ?? "Admission Pass";
+  // Without the order (a pass sent to this account) only the passes held are known.
+  const orderTotal = order ? Math.max(orderedPassCount(order), held.issuedCount) : undefined;
+  const severalOrders = new Set(held.passes.map((entry) => entry.pass.orderId)).size > 1;
+  const eventTitle = ticket?.event?.title || ticket?.title || "Admission Pass";
   const venueName = ticket?.event?.venueName ?? "Venue details coming soon";
   const eventDescription = ticket?.event?.description ?? "Mobile entry";
   const eventDateLabel = formatEventDateLabel(ticket?.event?.startsAt);
-  const orderLabel = (orderId ?? pass.orderId).slice(0, 8).toUpperCase();
-  const primarySeatLabel = orderSeats[0]?.seatLabel;
-  const [primaryRowLabel = "—", primarySeatNumber = "—"] = primarySeatLabel?.split("-") ?? [];
-  const groupPasses = orderSeats.length
-    ? orderSeats.map((seat, index) => ({
-        id: seat.seatId,
-        label: seat.seatLabel,
-        summary: index === 0 ? "This pass" : "Additional pass in this order",
-        showStatus: index === 0,
-      }))
-    : Array.from({ length: passCount }, (_, index) => ({
-        id: `${pass.id}-${index + 1}`,
-        label: `Pass ${String(index + 1).padStart(2, "0")}`,
-        summary: index === 0 ? "This pass" : "Additional pass in this order",
-        showStatus: index === 0,
-      }));
+  const orderLabel = pass.orderId.slice(0, 8).toUpperCase();
+  const isSeated = Boolean(selected.seatId) || Boolean(ticket?.ticketType?.startsWith("SEATED"));
+  const [rowLabel, seatNumber] = seatParts(seatLabelFor(order, selected));
 
   const qrDataUrl = pass.qrToken
     ? `data:image/svg+xml;utf8,${encodeURIComponent(
@@ -180,9 +282,9 @@ export default async function AdmissionPage({ params, searchParams }: Props) {
           eventDateLabel={eventDateLabel}
           title={eventTitle}
           subtitle={`${eventDescription} · ${venueName}`}
-          sectionLabel={ticket?.ticketType?.startsWith("SEATED") ? "Seated ticket" : "General admission"}
-          rowLabel={ticket?.ticketType?.startsWith("SEATED") ? primaryRowLabel : "GA"}
-          seatLabel={ticket?.ticketType?.startsWith("SEATED") ? primarySeatNumber : String(passCount)}
+          sectionLabel={isSeated ? "Seated ticket" : "General admission"}
+          rowLabel={isSeated ? rowLabel : "GA"}
+          seatLabel={isSeated ? seatNumber : String(selected.number)}
           credentialLabel={`cred · ${pass.id.slice(0, 4)} · ${pass.id.slice(-4)}`}
           refreshLabel={pass.usedAt ? `used · ${formatShortDate(pass.usedAt)}` : "live · refresh on open"}
         />
@@ -206,7 +308,7 @@ export default async function AdmissionPage({ params, searchParams }: Props) {
                 ["Order", orderLabel],
                 ["Issued", formatShortDate(pass.issuedAt)],
                 ["Status", pass.status],
-                ["Pass count", String(passCount)],
+                ["Pass", orderTotal ? `${selected.number} of ${orderTotal}` : String(selected.number)],
               ].map(([label, value], index) => (
                 <div
                   key={label}
@@ -227,52 +329,79 @@ export default async function AdmissionPage({ params, searchParams }: Props) {
 
           <Card>
             <CardContent className="flex flex-col gap-4 pt-4">
-              <div className="flex items-center justify-between gap-3">
-                <div>
-                  <h2 className="text-base font-semibold text-ink">This order has {passCount} passes</h2>
-                  <p className="text-sm text-mute">Transfer each pass to a friend from this list.</p>
-                </div>
-                <Badge tone={statusTone(pass.status)} dot>
-                  {pass.status}
-                </Badge>
+              <div>
+                <h2 className="text-base font-semibold text-ink">
+                  {held.passes.length === 1 ? "You hold 1 pass" : `You hold ${held.passes.length} passes`}
+                </h2>
+                <p className="text-sm text-mute">
+                  Each pass has its own code and admits one person. Open the one you want to show or send.
+                </p>
               </div>
 
-              <div className="flex flex-col gap-2">
-                {groupPasses.map((groupPass) => (
-                  <div
-                    key={groupPass.id}
-                    className={cn(
-                      "flex items-center gap-3 rounded-xl border border-line px-3 py-3",
-                      groupPass.label === "Pass 01" && "bg-accent-soft/40"
-                    )}
-                  >
-                    <div className="flex size-10 items-center justify-center rounded-lg border border-line bg-subtle font-mono text-xs font-semibold tabular-nums text-ink">
-                      {groupPass.label.replace("Pass ", "")}
-                    </div>
-                    <div className="min-w-0 flex-1">
-                      <p className="text-sm font-medium text-ink">{groupPass.label}</p>
-                      <p className="text-xs text-mute">{groupPass.summary}</p>
-                      <p id={`transfer-note-${groupPass.id}`} className="mt-1 text-xs text-mute">
-                       {pass.transferState === "PENDING"
-                         ? "Transfer pending recipient acceptance."
-                         : "Send this pass to a friend."}
-                      </p>
-                    </div>
-                    {groupPass.showStatus ? (
-                      <Badge tone={statusTone(pass.status)} dot>
-                        {pass.status}
-                      </Badge>
-                    ) : null}
-                    <Link
-                      href={`/orders/${orderId ?? pass.orderId}/transfer`}
-                      aria-describedby={`transfer-note-${groupPass.id}`}
-                      className={cn(buttonVariants({ variant: "ghost", size: "sm" }), "text-ink")}
+              {stillIssuing > 0 && order ? (
+                <div className="flex flex-col gap-2 rounded-xl border border-line bg-subtle px-3 py-3">
+                  <p className="text-sm text-ink">
+                    Payment received — {stillIssuing} more {stillIssuing === 1 ? "ticket is" : "tickets are"} being
+                    prepared.
+                  </p>
+                  <AutoRefresh orderId={order.id} />
+                </div>
+              ) : null}
+
+              <ul className="flex flex-col gap-2">
+                {held.passes.map((entry) => {
+                  const name = passName(entry);
+                  const isOpen = entry.pass.id === selected.pass.id;
+                  const seat = seatLabelFor(order, entry);
+                  return (
+                    <li
+                      key={entry.pass.id}
+                      className={cn(
+                        "flex items-center gap-3 rounded-xl border border-line px-3 py-3",
+                        isOpen && "bg-accent-soft/40"
+                      )}
                     >
-                      Transfer
-                    </Link>
-                  </div>
-                ))}
-              </div>
+                      <div className="flex size-10 items-center justify-center rounded-lg border border-line bg-subtle font-mono text-xs font-semibold tabular-nums text-ink">
+                        {String(entry.number).padStart(2, "0")}
+                      </div>
+                      <div className="min-w-0 flex-1">
+                        <p className="text-sm font-medium text-ink">
+                          {name}
+                          {seat ? ` · Seat ${seat}` : ""}
+                        </p>
+                        <p className="text-xs text-mute">
+                          {severalOrders ? `Order ${entry.pass.orderId.slice(0, 8).toUpperCase()} · ` : ""}
+                          {entry.pass.transferState === "PENDING"
+                            ? "Transfer pending recipient acceptance."
+                            : isOpen
+                              ? "Shown on this page"
+                              : `Code ending ${entry.pass.id.slice(-4)}`}
+                        </p>
+                      </div>
+                      <Badge tone={statusTone(entry.pass.status)} dot>
+                        {entry.pass.status}
+                      </Badge>
+                      <Link
+                        href={passHref(entry.pass.id)}
+                        aria-current={isOpen ? "true" : undefined}
+                        aria-label={`Show ${name}`}
+                        className={cn(buttonVariants({ variant: "ghost", size: "sm" }), "text-ink")}
+                      >
+                        Show
+                      </Link>
+                      {order && entry.pass.orderId === order.id && canTransfer(entry) ? (
+                        <Link
+                          href={`/orders/${order.id}/transfer?pass=${entry.pass.id}`}
+                          aria-label={`Transfer ${name}`}
+                          className={cn(buttonVariants({ variant: "ghost", size: "sm" }), "text-ink")}
+                        >
+                          Transfer
+                        </Link>
+                      ) : null}
+                    </li>
+                  );
+                })}
+              </ul>
             </CardContent>
           </Card>
         </div>

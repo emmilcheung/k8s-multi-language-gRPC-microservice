@@ -1,0 +1,5 @@
+mutation SendAdmissionPass($input: TransferAdmissionCredentialInput!) {
+  sendAdmissionPass(input: $input) {
+    outcome
+  }
+}
