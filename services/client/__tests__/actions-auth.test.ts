@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ApiError } from "@/lib/api";
 
 const cookiesMock = vi.fn();
@@ -196,18 +196,61 @@ describe("auth server actions", () => {
     const result = await signin({}, makeForm("user@example.com", "password123"));
     expect(result).toEqual({ error: "Gateway exploded" });
   });
-  it.each([
-    ["/tickets/t1", "/tickets/t1"],
-    ["//evil.example", "/"],
-    ["/\\evil.example", "/"],
-  ])("signup with next=%s redirects to %s", async (next, target) => {
-    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(new Response("{}", { status: 201 })));
-    const form = makeForm("a@b.co", "Password123!");
-    form.set("next", next);
+  // A browser drops tabs and newlines and reads "\" as "/", so each of these
+  // can reach another site although it does not begin with "//".
+  const rejected = [
+    "//evil.example",
+    "/\\evil.example",
+    "\\\\evil.example",
+    "/\t/evil.example",
+    "/\n/evil.example",
+    "/\r/evil.example",
+    "/\t\\evil.example",
+    "\t//evil.example",
+    "/..//evil.example",
+    "/%2e%2e//evil.example",
+    "https://evil.example/",
+    "javascript://localhost/%0aalert(1)",
+    "evil.example",
+  ];
+  const kongReturn = "https://kong.example/oauth/authorize?client_id=ticketing-mcp&state=a%20b";
 
-    await signup({}, form);
+  describe.each([
+    ["signin", signin],
+    ["signup", signup],
+  ])("%s return target", (_name, action) => {
+    afterEach(() => {
+      vi.unstubAllGlobals();
+      vi.unstubAllEnvs();
+    });
 
-    expect(redirectMock).toHaveBeenCalledWith(target);
-    vi.unstubAllGlobals();
+    async function redirectFor(next: string) {
+      vi.stubGlobal("fetch", vi.fn().mockResolvedValue(new Response("{}", { status: 201 })));
+      const form = makeForm("a@b.co", "Password123!");
+      form.set("next", next);
+      await action({}, form);
+      return redirectMock.mock.calls.at(-1)?.[0];
+    }
+
+    it.each(rejected)("sends %j home", async (next) => {
+      expect(await redirectFor(next)).toBe("/");
+    });
+
+    it("keeps a path with its query", async () => {
+      expect(await redirectFor("/tickets/t1/seats?section=a&n=2#map")).toBe("/tickets/t1/seats?section=a&n=2#map");
+    });
+
+    it("keeps the configured Kong origin in production, and no other", async () => {
+      vi.stubEnv("NODE_ENV", "production");
+      vi.stubEnv("NEXT_PUBLIC_API_URL", "https://kong.example");
+      expect(await redirectFor(kongReturn)).toBe(kongReturn);
+      expect(await redirectFor("https://kong.example.evil.example/")).toBe("/");
+      expect(await redirectFor("http://localhost:8000/oauth/authorize")).toBe("/");
+    });
+
+    it("keeps a localhost gateway outside production", async () => {
+      const local = "http://localhost:8000/oauth/authorize?x=1";
+      expect(await redirectFor(local)).toBe(local);
+    });
   });
 });
