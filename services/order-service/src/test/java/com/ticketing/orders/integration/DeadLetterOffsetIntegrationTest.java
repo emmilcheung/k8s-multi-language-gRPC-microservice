@@ -22,6 +22,7 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
+import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.kafka.config.KafkaListenerEndpointRegistry;
 import org.springframework.kafka.core.KafkaTemplate;
 import org.springframework.kafka.listener.MessageListenerContainer;
@@ -115,6 +116,9 @@ class DeadLetterOffsetIntegrationTest {
 
     @Autowired
     OrderTicketRepository orderTicketRepository;
+
+    @Autowired
+    JdbcTemplate jdbc;
 
     @Autowired
     KafkaTemplate<String, String> kafkaTemplate;
@@ -271,8 +275,17 @@ class DeadLetterOffsetIntegrationTest {
         int partition = 2;
         rejectRecordsOn(topic + ".dlq", true);
         send(topic, partition, validEvent(topic, UUID.randomUUID()));
-        // Overflows NUMERIC(12,2): the insert is only flushed, and fails, when the transaction commits.
-        String poison = ticketEvent(UUID.randomUUID(), "100000000000.00");
+        // A deferred constraint: the insert succeeds and the transaction fails when it commits.
+        jdbc.execute("""
+                CREATE OR REPLACE FUNCTION reject_at_commit() RETURNS trigger AS $$
+                BEGIN
+                    IF NEW.price = 99.99 THEN RAISE EXCEPTION 'rejected at commit'; END IF;
+                    RETURN NULL;
+                END $$ LANGUAGE plpgsql""");
+        jdbc.execute("""
+                CREATE CONSTRAINT TRIGGER reject_at_commit AFTER INSERT ON order_tickets
+                DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION reject_at_commit()""");
+        String poison = ticketEvent(UUID.randomUUID(), "99.99");
         send(topic, partition, poison);
 
         assertCommitted(topic, partition, 1);
@@ -298,7 +311,7 @@ class DeadLetterOffsetIntegrationTest {
     }
 
     private static String ticketEvent(UUID id, String price) {
-        return "{\"data\":{\"id\":\"%s\",\"title\":\"t\",\"price\":\"%s\"}}".formatted(id, price);
+        return "{\"data\":{\"id\":\"%s\",\"title\":\"t\",\"price\":\"%s\",\"version\":1}}".formatted(id, price);
     }
 
     private long send(String topic, int partition, String value) throws Exception {

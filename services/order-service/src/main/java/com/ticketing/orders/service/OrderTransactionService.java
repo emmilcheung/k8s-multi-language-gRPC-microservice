@@ -89,10 +89,11 @@ public class OrderTransactionService {
         // we create it here from the gRPC data so the order can proceed.
         OrderTicket ticket = orderTicketRepository.findById(ticketId).orElseGet(() -> {
             log.info("Local ticket replica not found; creating from gRPC response ticketId={}", ticketId);
-            return orderTicketRepository.save(
-                    new OrderTicket(ticketId, reserveResponse.getTitle(),
-                            new BigDecimal(reserveResponse.getPrice()))
-            );
+            // Insert-if-absent, not save(): an event consumed since the lookup must not be
+            // overwritten.
+            orderTicketRepository.insertIfAbsent(ticketId, reserveResponse.getTitle(),
+                    new BigDecimal(reserveResponse.getPrice()));
+            return orderTicketRepository.findById(ticketId).orElseThrow();
         });
 
         OffsetDateTime expiresAt = OffsetDateTime.now().plusMinutes(expirationMinutes);

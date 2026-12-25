@@ -234,14 +234,15 @@ class OrderServiceTest {
         UUID reservationId = UUID.randomUUID();
         ReserveQuotaResponse reserveResponse = buildReserveResponse(reservationId, 1);
 
-        when(orderTicketRepository.findById(ticketId)).thenReturn(Optional.empty());
-        when(orderTicketRepository.save(any(OrderTicket.class))).thenAnswer(inv -> inv.getArgument(0));
+        when(orderTicketRepository.findById(ticketId))
+                .thenReturn(Optional.empty(), Optional.of(ticket));
         when(orderRepository.save(any(Order.class))).thenAnswer(inv -> inv.getArgument(0));
 
         OrderResponse response = orderTransactionService.createOrderTransactional(
                 userId, ticketId, reserveResponse, reservationId, 1, null);
 
-        verify(orderTicketRepository).save(any(OrderTicket.class));
+        verify(orderTicketRepository).insertIfAbsent(ticketId, reserveResponse.getTitle(),
+                new BigDecimal(reserveResponse.getPrice()));
         verify(orderRepository).save(any(Order.class));
         assertThat(response.getStatus()).isEqualTo(OrderStatus.CREATED);
     }

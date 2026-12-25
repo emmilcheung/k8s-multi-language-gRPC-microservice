@@ -738,7 +738,8 @@ class OrderIntegrationTest {
                   "data":{
                     "id":"%s",
                     "title":"%s",
-                    "price":"120.50"
+                    "price":"120.50",
+                    "version":2
                   }
                 }
                 """.formatted(UUID.randomUUID(), OffsetDateTime.now(), ticketId, updatedTitle);
