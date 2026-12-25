@@ -153,6 +153,7 @@ What this flow guarantees:
 - Each exchange re-checks the subject token, so revoking an app stops new exchanges immediately and cuts off an already-exchanged token within 60 s.
 - `create_order` sends `Idempotency-Key = sha256(sub, tool, canonical arguments, 15-minute window)`. An identical retry returns the same order with `replayed: true`.
 - If the event is behind the waiting room the tool fails with `WAITING_ROOM_ACTIVE` and returns the browser URL; an agent cannot skip the queue.
+- A seated order whose shape does not match the plan fails with `SEATING_PLAN_IS_AUTO_ASSIGN` (send `sectionId` + `quantity`) or `SEATING_PLAN_IS_MANUAL` (send `seatIds`). The tool reads only the plan's assignment mode to tell which.
 - Cancel and pay tools carry the MCP `destructiveHint`, so a host may ask the user before calling them.
 
 ## Tools and scopes

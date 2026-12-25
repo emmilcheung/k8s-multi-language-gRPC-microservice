@@ -37,7 +37,7 @@ const sdk = new NodeSDK({
 
 sdk.start();
 
-// Flush and shutdown traces on process exit
-process.on('SIGTERM', () => {
-  sdk.shutdown().catch((err: unknown) => console.error('OTel shutdown error', err));
-});
+/** Flushes pending traces. main.ts calls it once the application has closed. */
+export function shutdownTracing(): Promise<void> {
+  return sdk.shutdown().catch((err: unknown) => console.error('OTel shutdown error', err));
+}

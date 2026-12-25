@@ -1,4 +1,4 @@
-import { Inject, Injectable } from '@nestjs/common';
+import { Inject, Injectable, OnModuleDestroy } from '@nestjs/common';
 import { Cron, CronExpression } from '@nestjs/schedule';
 import { InjectPinoLogger, PinoLogger } from 'nestjs-pino';
 import { and, asc, eq, inArray, lte, sql } from 'drizzle-orm';
@@ -37,8 +37,10 @@ type DueRefund = Pick<
  * The payment only becomes REFUNDED once the provider confirms the refund.
  */
 @Injectable()
-export class RefundExecutorService {
+export class RefundExecutorService implements OnModuleDestroy {
   private running = false;
+  private stopping = false;
+  private batch: Promise<unknown> = Promise.resolve();
 
   constructor(
     @InjectPinoLogger(RefundExecutorService.name)
@@ -49,16 +51,24 @@ export class RefundExecutorService {
 
   @Cron(CronExpression.EVERY_5_SECONDS)
   async tick(): Promise<void> {
-    if (this.running) return;
+    if (this.running || this.stopping) return;
     this.running = true;
     try {
-      await this.runOnce();
+      this.batch = this.runOnce();
+      await this.batch;
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       this.logger.error({ err: msg }, 'Refund executor: batch failed');
     } finally {
       this.running = false;
     }
+  }
+
+  /** Lets the refund in progress finish before the database closes. */
+  async onModuleDestroy(): Promise<void> {
+    this.stopping = true;
+    // A failure is already logged by tick().
+    await this.batch.catch(() => undefined);
   }
 
   /** Processes one batch of due refunds. Returns how many rows were handled. */
@@ -80,10 +90,14 @@ export class RefundExecutorService {
         .limit(BATCH_SIZE)
         .for('update', { skipLocked: true });
 
+      let handled = 0;
       for (const row of due) {
+        // Rows not started stay due for the next instance.
+        if (this.stopping) break;
         await this.execute(tx, row);
+        handled++;
       }
-      return due.length;
+      return handled;
     });
   }
 

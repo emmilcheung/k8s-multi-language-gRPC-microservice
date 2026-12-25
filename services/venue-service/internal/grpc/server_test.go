@@ -155,8 +155,10 @@ func (n *nopPlanRepo) ListByTicket(ctx context.Context, ticketID, organizerID st
 func (n *nopPlanRepo) Activate(ctx context.Context, planID string, expectedVersion int) error {
 	return nil
 }
-func (n *nopPlanRepo) Deactivate(_ context.Context, _, _ string) error             { return nil }
-func (n *nopPlanRepo) Update(ctx context.Context, p *repository.SeatingPlan) error { return nil }
+func (n *nopPlanRepo) Deactivate(_ context.Context, _, _ string) error { return nil }
+func (n *nopPlanRepo) Update(context.Context, string, string, repository.PlanChanges) (*repository.SeatingPlan, *repository.SeatingPlan, error) {
+	return nil, nil, nil
+}
 func (n *nopPlanRepo) ListActivePlans(_ context.Context) ([]*repository.SeatingPlan, error) {
 	return nil, nil
 }

@@ -295,6 +295,12 @@ var ErrSeatingPlanAlreadyAttached = errors.New("ticket already has an attached s
 // without importing the service package.
 var ErrOwnership = errors.New("caller does not own this ticket")
 
+// Stored ticket_type values of seated tickets.
+const (
+	TicketTypeSeatedManual = "SEATED_MANUAL"
+	TicketTypeSeatedAuto   = "SEATED_AUTO"
+)
+
 // PaginationParams controls cursor-based pagination for FindAll.
 // After is an opaque compound cursor of the form "<createdAtUnixMilli>:<id>"
 // representing the last ticket seen on the previous page (newest-first order).
@@ -304,6 +310,8 @@ var ErrOwnership = errors.New("caller does not own this ticket")
 // Search applies case-insensitive regex match on the title field.
 // Category filters by the event category enum value.
 // MinPrice and MaxPrice filter by price range in whole dollars.
+// Seated filters by ticket type: true keeps seated tickets (manual or auto
+// assignment), false keeps the rest, nil keeps everything.
 type PaginationParams struct {
 	After         string   // compound cursor "<unixMilli>:<id>"; empty = start from beginning
 	Limit         int      // max results per page
@@ -312,6 +320,7 @@ type PaginationParams struct {
 	Category      string   // event category filter
 	MinPrice      *float64 // minimum price in dollars
 	MaxPrice      *float64 // maximum price in dollars
+	Seated        *bool    // ticket type filter
 }
 
 // TicketRepository defines the storage interface.
@@ -824,6 +833,10 @@ func (r *MongoTicketRepository) FindByIDs(ctx context.Context, ids []string) ([]
 	return out, nil
 }
 
+// maxFindLimit is the most rows FindAll returns: the largest public page (100)
+// plus the one extra row callers read to learn whether another page follows.
+const maxFindLimit = 101
+
 // FindAll returns a page of tickets ordered by createdAt descending (newest first).
 // p.After is a compound cursor "<createdAtUnixMilli>:<id>" from the last ticket seen.
 // p.Limit caps results (max 100, default 20).
@@ -833,9 +846,10 @@ func (r *MongoTicketRepository) FindAll(ctx context.Context, p PaginationParams)
 	defer cancel()
 
 	limit := p.Limit
-	if limit <= 0 || limit > 100 {
+	if limit <= 0 {
 		limit = 20
 	}
+	limit = min(limit, maxFindLimit)
 
 	filter := bson.M{}
 	if p.After != "" {
@@ -859,6 +873,16 @@ func (r *MongoTicketRepository) FindAll(ctx context.Context, p PaginationParams)
 	// Apply category filter.
 	if p.Category != "" {
 		filter["category"] = p.Category
+	}
+
+	// Apply ticket type filter. General admission is stored as "GA" or not at
+	// all, so it is everything that is not seated.
+	if p.Seated != nil {
+		op := "$nin"
+		if *p.Seated {
+			op = "$in"
+		}
+		filter["ticket_type"] = bson.M{op: bson.A{TicketTypeSeatedManual, TicketTypeSeatedAuto}}
 	}
 
 	// Collect all $expr conditions to be merged with $and.

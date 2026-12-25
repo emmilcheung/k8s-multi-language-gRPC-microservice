@@ -1,4 +1,4 @@
-import { Module, Global, OnModuleDestroy, Inject } from '@nestjs/common';
+import { Module, Global, OnApplicationShutdown, Inject } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { Pool } from 'pg';
 import { drizzle, NodePgDatabase } from 'drizzle-orm/node-postgres';
@@ -15,7 +15,7 @@ export type DrizzleDB = NodePgDatabase<typeof schema>;
 
 /**
  * Global module that provides a single Drizzle db instance backed by a pg.Pool.
- * Owns the pool lifecycle — closes it on module destroy (graceful shutdown).
+ * Owns the pool lifecycle — closes it last on shutdown.
  */
 @Global()
 @Module({
@@ -41,10 +41,12 @@ export type DrizzleDB = NodePgDatabase<typeof schema>;
   ],
   exports: [DRIZZLE_DB, PG_POOL],
 })
-export class DatabaseModule implements OnModuleDestroy {
+export class DatabaseModule implements OnApplicationShutdown {
   constructor(@Inject(PG_POOL) private readonly pool: Pool) {}
 
-  async onModuleDestroy() {
+  // The last shutdown phase: the HTTP server has closed, and the consumer, the
+  // outbox relay and the refund executor have stopped, so nothing still needs it.
+  async onApplicationShutdown() {
     await this.pool.end();
   }
 }

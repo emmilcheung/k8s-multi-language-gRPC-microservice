@@ -2,11 +2,18 @@ import { Injectable, OnModuleInit, OnModuleDestroy } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { InjectPinoLogger, PinoLogger } from 'nestjs-pino';
 import { Kafka, Consumer, EachBatchPayload, KafkaMessage, Producer } from 'kafkajs';
-import * as net from 'net';
 import { setTimeout as delay } from 'timers/promises';
 import { PaymentsService } from '../modules/payments/payments.service';
 import { withKafkaConsumerSpan, withKafkaProducerSpan } from './trace-context';
-import { buildKafkaClientOptions, getKafkaBrokers } from './kafka.config';
+import { buildKafkaClientOptions } from './kafka.config';
+import { isAnyBrokerReachable } from './broker-probe';
+import {
+  AbandonedCallError,
+  CONSUMER_DISCONNECT_SHUTDOWN_MS,
+  KAFKA_CALL_SHUTDOWN_MS,
+  PRODUCER_DISCONNECT_SHUTDOWN_MS,
+  within,
+} from './bounded-wait';
 import { OrdersConsumerStatus } from './consumer-status';
 import { safeErrorFields } from '../common/logging/safe-error';
 import { orderCreatedSchema, orderUnfulfillableSchema } from './order-events';
@@ -32,6 +39,8 @@ export class OrdersConsumer implements OnModuleInit, OnModuleDestroy {
   /** Aborted on shutdown; cuts short every wait. */
   private readonly shutdown = new AbortController();
   private readonly resumeTimers = new Set<NodeJS.Timeout>();
+  /** The record in progress, if any. */
+  private record: Promise<unknown> = Promise.resolve();
 
   constructor(
     @InjectPinoLogger(OrdersConsumer.name)
@@ -55,7 +64,16 @@ export class OrdersConsumer implements OnModuleInit, OnModuleDestroy {
     this.shutdown.abort();
     for (const timer of this.resumeTimers) clearTimeout(timer);
     this.resumeTimers.clear();
-    await this.connecting;
+    // Database and provider work finishes however long it takes; no further
+    // record starts. Only the waits for Kafka are limited.
+    await this.record.catch(() => undefined);
+    try {
+      // Joining the group can wait for a dead member's session to expire.
+      await within(this.connecting, KAFKA_CALL_SHUTDOWN_MS);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      this.logger.warn({ err: msg }, 'Not waiting for the Kafka consumer to start any longer');
+    }
     await this.disconnect();
     this.status.markStopped();
   }
@@ -82,11 +100,7 @@ export class OrdersConsumer implements OnModuleInit, OnModuleDestroy {
   }
 
   private async startConsumer(): Promise<void> {
-    // The Kafka clients must only be constructed once a broker accepts TCP
-    // connections: KafkaJS can throw an uncatchable error after exhausting its
-    // retries against a broker that stays unreachable (e.g. local development
-    // with Kafka disabled).
-    if (!(await this.isAnyBrokerReachable())) {
+    if (!(await isAnyBrokerReachable(this.config))) {
       throw new Error('Kafka broker unreachable');
     }
 
@@ -133,44 +147,28 @@ export class OrdersConsumer implements OnModuleInit, OnModuleDestroy {
     const { consumer, producer } = this;
     this.consumer = null;
     this.producer = null;
-    try {
-      await consumer?.disconnect();
-    } catch {
-      /* ignore if never connected */
+    if (consumer) {
+      await this.leave(consumer.disconnect(), CONSUMER_DISCONNECT_SHUTDOWN_MS, 'consumer');
     }
+    if (producer) {
+      await this.leave(producer.disconnect(), PRODUCER_DISCONNECT_SHUTDOWN_MS, 'producer');
+    }
+  }
+
+  /** Waited for in full while the service runs; the limit only counts at shutdown. */
+  private async leave(work: Promise<void>, ms: number, client: string): Promise<void> {
     try {
-      await producer?.disconnect();
-    } catch {
-      /* ignore if never connected */
+      await within(work, ms, this.shutdown.signal);
+    } catch (err) {
+      // Otherwise it never connected. The broker drops a silent member by itself.
+      if (err instanceof AbandonedCallError) {
+        this.logger.warn({ client, err: err.message }, 'Kafka disconnect given up');
+      }
     }
   }
 
   private async wait(ms: number): Promise<void> {
     await delay(ms, undefined, { signal: this.shutdown.signal }).catch(() => undefined);
-  }
-
-  /** Resolves true as soon as one broker accepts a TCP connection within 1 second. */
-  private async isAnyBrokerReachable(): Promise<boolean> {
-    const probes = getKafkaBrokers(this.config).map((broker) => {
-      const [host, port] = broker.split(':');
-      return new Promise<void>((resolve, reject) => {
-        const socket = new net.Socket();
-        const done = (reachable: boolean) => {
-          socket.destroy();
-          if (reachable) resolve();
-          else reject(new Error('unreachable'));
-        };
-        socket.setTimeout(1000);
-        socket.once('connect', () => done(true));
-        socket.once('error', () => done(false));
-        socket.once('timeout', () => done(false));
-        socket.connect(Number(port || 9092), host);
-      });
-    });
-    return Promise.any(probes).then(
-      () => true,
-      () => false,
-    );
   }
 
   /**
@@ -191,7 +189,9 @@ export class OrdersConsumer implements OnModuleInit, OnModuleDestroy {
       for (const message of payload.batch.messages) {
         if (!payload.isRunning() || payload.isStale() || this.stopping) return;
 
-        if (!(await this.handleMessage(topic, message))) {
+        const handled = this.handleMessage(topic, message);
+        this.record = handled;
+        if (!(await handled)) {
           if (!this.stopping) {
             this.logger.error(
               { topic, partition, offset: message.offset, retryInMs: DLQ_REDELIVERY_DELAY_MS },
@@ -227,8 +227,10 @@ export class OrdersConsumer implements OnModuleInit, OnModuleDestroy {
     return withKafkaConsumerSpan(`kafka consume ${topic}`, message.headers, async () => {
       const raw = message.value?.toString();
       if (!raw) {
-        this.logger.warn('Received empty Kafka message — skipping');
-        return true;
+        // No producer writes these, so keep the copy: its key and headers are
+        // all that is left to trace where it came from.
+        this.logger.error({ topic }, 'Empty Kafka message — routing to DLQ');
+        return this.sendToDlq(topic, message, 'EMPTY_MESSAGE');
       }
 
       let parsed: unknown;
@@ -303,7 +305,7 @@ export class OrdersConsumer implements OnModuleInit, OnModuleDestroy {
     try {
       await withKafkaProducerSpan(`kafka publish ${dlqTopic}`, undefined, async (headers) => {
         if (!this.producer) throw new Error('Kafka producer is not connected');
-        await this.producer.send({
+        const sent = this.producer.send({
           topic: dlqTopic,
           messages: [
             {
@@ -313,6 +315,8 @@ export class OrdersConsumer implements OnModuleInit, OnModuleDestroy {
             },
           ],
         });
+        // Given up at shutdown: the record stays uncommitted and comes again.
+        await within(sent, KAFKA_CALL_SHUTDOWN_MS, this.shutdown.signal);
       });
       return true;
     } catch (err) {

@@ -286,33 +286,34 @@ func (r *mutationResolver) UpdateSeatingPlan(ctx context.Context, id string, inp
 	if err != nil {
 		return nil, err
 	}
-	before := service.PlanFields(existing)
-	if input.Name != nil {
-		existing.Name = *input.Name
-	}
-	if input.MaxSeatsPerOrder != nil {
-		existing.MaxSeatsPerOrder = *input.MaxSeatsPerOrder
-	}
+	changes := repository.PlanChanges{Name: input.Name, MaxSeatsPerOrder: input.MaxSeatsPerOrder}
 	if input.AssignmentMode != nil {
-		existing.AssignmentMode = normalizeAssignmentMode(*input.AssignmentMode)
+		if mode := normalizeAssignmentMode(*input.AssignmentMode); mode != "" {
+			changes.AssignmentMode = &mode
+		}
 	}
-	if input.PricingMode != nil {
-		existing.PricingMode = *input.PricingMode
+	if input.PricingMode != nil && *input.PricingMode != "" {
+		changes.PricingMode = input.PricingMode
 	}
+	var before, updated *repository.SeatingPlan
 	err = r.org().Audited(ctx, func() audit.Entry {
-		return service.ChangeEntry(ctx, caller.UserID, actorAccount, service.ActionPlanUpdate, "seating_plan:"+id, before, service.PlanFields(existing))
-	}, func(ctx context.Context) error { return r.PlanRepo.Update(ctx, existing) })
+		return service.ChangeEntry(ctx, caller.UserID, actorAccount, service.ActionPlanUpdate, "seating_plan:"+id, service.PlanFields(before), service.PlanFields(updated))
+	}, func(ctx context.Context) error {
+		var err error
+		before, updated, err = r.PlanRepo.Update(ctx, id, existing.OrganizerID, changes)
+		return err
+	})
 	if err != nil {
 		if errors.Is(err, repository.ErrPlanNotFound) {
 			return nil, fmt.Errorf("not found: seating plan not found")
 		}
 		return nil, err
 	}
-	sections, err := loadSections(ctx, r.SectionRepo, existing.ID)
+	sections, err := loadSections(ctx, r.SectionRepo, updated.ID)
 	if err != nil {
 		return nil, err
 	}
-	return mapPlanToGQL(existing, sections), nil
+	return mapPlanToGQL(updated, sections), nil
 }
 
 // ActivateSeatingPlan is the resolver for the activateSeatingPlan field.

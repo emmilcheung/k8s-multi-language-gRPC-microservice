@@ -76,8 +76,28 @@ func (s *stubPlanRepo) ListByTicket(ctx context.Context, ticketID, organizerID s
 func (s *stubPlanRepo) Activate(ctx context.Context, planID string, version int) error {
 	return s.activateFn(ctx, planID, version)
 }
-func (s *stubPlanRepo) Update(ctx context.Context, p *repository.SeatingPlan) error {
-	return s.updateFn(ctx, p)
+
+// Update applies the changes to the stored plan as the SQL does and hands the
+// result to updateFn.
+func (s *stubPlanRepo) Update(ctx context.Context, planID, _ string, c repository.PlanChanges) (*repository.SeatingPlan, *repository.SeatingPlan, error) {
+	before, err := s.findByIDFn(ctx, planID)
+	if err != nil {
+		return nil, nil, err
+	}
+	after := *before
+	if c.Name != nil {
+		after.Name = *c.Name
+	}
+	if c.MaxSeatsPerOrder != nil {
+		after.MaxSeatsPerOrder = *c.MaxSeatsPerOrder
+	}
+	if c.AssignmentMode != nil {
+		after.AssignmentMode = *c.AssignmentMode
+	}
+	if c.PricingMode != nil {
+		after.PricingMode = *c.PricingMode
+	}
+	return before, &after, s.updateFn(ctx, &after)
 }
 func (s *stubPlanRepo) ListActivePlans(_ context.Context) ([]*repository.SeatingPlan, error) {
 	return nil, nil

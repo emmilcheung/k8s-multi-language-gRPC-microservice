@@ -886,6 +886,45 @@ describe('PaymentsService.requestRefund', () => {
     );
   });
 
+  // Europe/London puts its clocks forward on 28 March and back on 25 October:
+  // the same wall-clock time a day earlier is then 23 or 25 hours earlier.
+  it.each([
+    ['refuse', '2027-03-28T12:00:00Z', '2027-03-27T12:30:00Z', false],
+    ['allow', '2026-10-25T12:00:00Z', '2026-10-24T11:30:00Z', true],
+  ])(
+    'requestRefund should %s by elapsed hours when the clocks change before the event',
+    async (_, startsAt, now, allowed) => {
+      vi.stubEnv('TZ', 'Europe/London');
+      vi.useFakeTimers({ toFake: ['Date'] });
+      vi.setSystemTime(new Date(now));
+      try {
+        const payment = makePayment({ status: PAYMENT_STATUS.COMPLETED });
+        refundableOrder(payment);
+        orderServiceClient.getOrderSnapshot.mockResolvedValue(
+          makeOrderSnapshot({
+            orderId: payment.orderId,
+            userId: payment.userId,
+            status: 'complete',
+            startsAt,
+          }),
+        );
+        db._insertChain.returning.mockResolvedValueOnce([{ id: 'ref-1' }]);
+
+        const request = service.requestRefund({
+          orderId: payment.orderId,
+          reason: 'Cannot attend',
+          userId: payment.userId,
+        });
+
+        if (allowed) await expect(request).resolves.toMatchObject({ refundId: 'ref-1' });
+        else await expect(request).rejects.toThrow(ConflictException);
+      } finally {
+        vi.useRealTimers();
+        vi.unstubAllEnvs();
+      }
+    },
+  );
+
   it('rejects refund when order is not complete', async () => {
     orderServiceClient.getOrderSnapshot.mockResolvedValue(
       makeOrderSnapshot({
@@ -1023,6 +1062,31 @@ describe('PaymentsService.processOrderCreatedEvent', () => {
     stripe = makeStripe();
     paymentVaultProvider = makePaymentVaultProvider();
     logger = makeLogger();
+  });
+
+  // order-service sends no amount, and the buyer has not paid when it arrives.
+  it('should not create a payment in mock mode when the event has no amount', async () => {
+    const mockDb = makeDb();
+    const service = createService({
+      logger,
+      repo,
+      orderServiceClient,
+      stripe,
+      paymentVaultProvider,
+      config: makeConfig('test_mock'),
+      db: mockDb,
+    });
+    repo.findByOrderId.mockResolvedValue(null);
+
+    await service.processOrderCreatedEvent({ orderId: 'order-1', userId: 'user-1' });
+
+    expect(mockDb.transaction).not.toHaveBeenCalled();
+    expect(repo.create).not.toHaveBeenCalled();
+    expect(stripe.paymentIntents.create).not.toHaveBeenCalled();
+    expect(logger.info).toHaveBeenCalledWith(
+      expect.objectContaining({ mode: 'mock', reason: 'awaiting_explicit_charge' }),
+      'Payment audit event',
+    );
   });
 
   it('should ignore orders.order.created in real mode until charge is requested', async () => {
