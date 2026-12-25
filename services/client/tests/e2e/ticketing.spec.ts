@@ -1311,7 +1311,7 @@ test.describe("seating plan", () => {
     await expect(page.getByRole("button", { name: /purchase ticket/i })).toBeVisible();
     // The quantity stepper input is only rendered when maxQuantity > 1 (quota > 1).
     // A freshly created ticket has quota=1, so the stepper must be absent.
-    await expect(page.locator('#quantity[type="number"]')).toHaveCount(0);
+    await expect(page.getByRole("spinbutton", { name: "Quantity" })).toHaveCount(0);
   });
 
   test("buyer can purchase multiple units when quota allows it", async ({ page }) => {
@@ -1332,13 +1332,11 @@ test.describe("seating plan", () => {
     await openTicketDetailUntilReady(
       page,
       ticketUrl,
-      // The purchase panel renders a desktop + a mobile (responsive) CTA, so the
-      // quantity input appears twice in the DOM — scope to the first (visible) one.
-      page.locator('#quantity[type="number"]').first()
+      page.getByRole("spinbutton", { name: "Quantity" })
     );
 
     // Quantity stepper should appear because maxQuantity (3) > 1
-    const qtyInput = page.locator('#quantity[type="number"]').first();
+    const qtyInput = page.getByRole("spinbutton", { name: "Quantity" });
     await expect(qtyInput).toBeVisible({ timeout: 10000 });
 
     // Set quantity to 2
