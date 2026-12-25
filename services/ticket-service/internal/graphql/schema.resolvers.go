@@ -228,7 +228,7 @@ func (r *queryResolver) TicketsConnection(ctx context.Context, filter *TicketFil
 				afterCursor = batchNextCursor
 			}
 			for _, res := range results {
-				if filter.TicketType == nil || string(res.Ticket.TicketType) == string(*filter.TicketType) {
+				if filter.TicketType == nil || gqlTicketType(res.Ticket.TicketType) == *filter.TicketType {
 					pageItems = append(pageItems, pageItem{gql: mapTicketToGQL(res.Ticket), cursor: res.Cursor})
 					endCursor = res.Cursor
 					if len(pageItems) == limit {

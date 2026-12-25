@@ -1,0 +1,62 @@
+// Tests the ticketType filter of ticketsConnection against a real MongoDB.
+package integration_test
+
+import (
+	"context"
+	"testing"
+	"time"
+
+	graph "github.com/acme/ticket-service/internal/graphql"
+	"github.com/acme/ticket-service/internal/repository"
+	"github.com/acme/ticket-service/internal/service"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	tcmongo "github.com/testcontainers/testcontainers-go/modules/mongodb"
+	"go.uber.org/zap"
+)
+
+func TestTicketsConnection_TicketTypeFilterPagesThroughMatchingTickets(t *testing.T) {
+	ctx := context.Background()
+	mongoContainer, err := tcmongo.Run(ctx, "mongo:7")
+	require.NoError(t, err)
+	defer func() { _ = mongoContainer.Terminate(ctx) }()
+	mongoURI, err := mongoContainer.ConnectionString(ctx)
+	require.NoError(t, err)
+	repo, err := repository.NewMongoTicketRepository(ctx, mongoURI, dbName(t.Name()))
+	require.NoError(t, err)
+	defer func() { _ = repo.Close(ctx) }()
+
+	// Created oldest first, so the seated tickets sit behind newer general
+	// admission ones and are not on the unfiltered first page.
+	for _, stored := range []string{"SEATED_AUTO", "SEATED_MANUAL", "GA", ""} {
+		require.NoError(t, repo.Create(ctx, &repository.Ticket{
+			Title: "type " + stored, Price: "10.00", UserID: "user-1", Quota: 5, TicketType: stored,
+		}))
+		time.Sleep(5 * time.Millisecond) // distinct createdAt for a stable order
+	}
+
+	svc := service.NewTicketService(repo, &noopPublisher{}, zap.NewNop(), &stubVenueClient{}, &stubSavedEventRepo{})
+	query := (&graph.Resolver{TicketService: svc}).Query()
+
+	titles := func(want graph.TicketType) []string {
+		var got []string
+		first := 1
+		var after *string
+		for range 5 {
+			conn, err := query.TicketsConnection(ctx, &graph.TicketFilter{TicketType: &want}, &first, after)
+			require.NoError(t, err)
+			for _, e := range conn.Edges {
+				got = append(got, e.Node.Title)
+			}
+			if !conn.PageInfo.HasNextPage {
+				return got
+			}
+			after = conn.PageInfo.EndCursor
+		}
+		t.Fatal("pagination did not end")
+		return nil
+	}
+
+	assert.Equal(t, []string{"type SEATED_MANUAL", "type SEATED_AUTO"}, titles(graph.TicketTypeSeated))
+	assert.Equal(t, []string{"type ", "type GA"}, titles(graph.TicketTypeGeneralAdmission))
+}
