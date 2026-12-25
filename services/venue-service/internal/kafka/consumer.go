@@ -4,6 +4,7 @@ package kafka
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math/rand"
 	"strings"
@@ -60,6 +61,9 @@ func NewProducer(brokers []string, log *zap.Logger, security ...SecurityConfig) 
 		"bootstrap.servers":  strings.Join(brokers, ","),
 		"acks":               "all",
 		"enable.idempotence": true,
+		// Bounds a publish, so that a failing .dlq cannot hold the consumer
+		// past its poll interval (librdkafka waits 5 minutes by default).
+		"message.timeout.ms": 10000,
 	}
 	if err := firstSecurityConfig(security).Apply(configMap); err != nil {
 		return nil, fmt.Errorf("configure kafka producer security: %w", err)
@@ -176,11 +180,13 @@ func (oc *OrderConsumer) Start(ctx context.Context) {
 		oc.consumer.Close() //nolint:errcheck
 	}()
 
+	held := heldPartitions{}
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		default:
+			held.release(oc.consumer, oc.log)
 			msg, err := oc.consumer.ReadMessage(200 * time.Millisecond)
 			if err != nil {
 				if kerr, ok := err.(kafka.Error); ok && kerr.Code() == kafka.ErrTimedOut {
@@ -192,12 +198,19 @@ func (oc *OrderConsumer) Start(ctx context.Context) {
 
 			topic := *msg.TopicPartition.Topic
 			if processErr := oc.processWithRetry(ctx, topic, msg); processErr != nil {
-				oc.log.Error("message processing failed after all retries and DLQ write",
+				// A shutdown cut the processing short: leave the record for the next run.
+				if ctx.Err() != nil {
+					continue
+				}
+				oc.log.Error("message not dead-lettered, it will be read again",
 					zap.String("topic", topic),
 					zap.Error(processErr),
 				)
+				held.hold(oc.consumer, msg, oc.log)
 				continue
 			}
+
+			held.forget(msg.TopicPartition)
 
 			// Commit only after successful processing or DLQ routing — never silently discard.
 			if _, commitErr := oc.consumer.CommitMessage(msg); commitErr != nil {
@@ -238,6 +251,11 @@ func (oc *OrderConsumer) processWithRetry(ctx context.Context, topic string, msg
 		return nil // success
 	}
 
+	// A failure caused by shutting down says nothing about the record.
+	if ctx.Err() != nil {
+		return fmt.Errorf("context cancelled while processing: %w", ctx.Err())
+	}
+
 	// All retries exhausted — route to DLQ so the message is never silently lost.
 	if oc.producer != nil {
 		recordSpanError(span, lastErr)
@@ -272,12 +290,17 @@ func exponentialBackoffWithJitter(attempt int, base, max time.Duration) time.Dur
 func (oc *OrderConsumer) processMessage(ctx context.Context, topic string, value []byte) error {
 	var event CloudEvent
 	if err := json.Unmarshal(value, &event); err != nil {
-		return fmt.Errorf("unmarshal cloud event: %w", err)
+		// The decoder's error can quote the payload, so it is not passed on.
+		return errors.New("unmarshal cloud event: invalid JSON or field type")
 	}
 
 	var data OrderEventData
 	if err := json.Unmarshal(event.Data, &data); err != nil {
-		return fmt.Errorf("unmarshal event data: %w", err)
+		return errors.New("unmarshal event data: invalid JSON or field type")
+	}
+	// "data": null decodes without error but names no order at all.
+	if data.OrderID == "" && data.ReservationID == "" {
+		return errors.New("malformed event: orderId and reservationId are both empty")
 	}
 
 	// Only process events that carry a reservationId — GA orders without a
