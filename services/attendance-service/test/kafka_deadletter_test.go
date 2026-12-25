@@ -56,6 +56,10 @@ func TestOrderConsumerDeadLetters(t *testing.T) {
 			// Refused by the issuance service, not by decoding.
 			completed(id, id, id, `"seatIds":["`+id+`","`+id+`"],"quantity":2`),
 			completed(id, id, id, `"quantity":0`),
+			// One seat in two spellings.
+			completed(id, id, id, `"seatIds":["`+id+`","`+strings.ToUpper(id)+`"],"quantity":2`),
+			// Beyond order-service's 32-bit quantity.
+			completed(id, id, id, `"quantity":1000000000000000000`),
 		},
 		valid: []string{idGood},
 		validValues: []string{

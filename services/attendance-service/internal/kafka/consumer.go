@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"math/rand"
 	"strings"
 	"time"
@@ -60,10 +61,15 @@ type OrderCompletedData struct {
 	SeatIDs []string `json:"seatIds"`
 }
 
-// validateIDs rejects a record that no retry can fix. reservationId is not
-// checked because this service does not use it. The error names the field only,
-// never the value.
-func (d OrderCompletedData) validateIDs() error {
+// validate rejects a record that no retry can fix. reservationId is not checked
+// because this service does not use it. The error names the field only, never
+// the value.
+func (d OrderCompletedData) validate() error {
+	// order-service holds quantity in a 32-bit int. Far larger values cannot even
+	// be allocated for and would crash the consumer on every read.
+	if d.Quantity > math.MaxInt32 {
+		return fmt.Errorf("%w: quantity is out of range", ErrMalformedEvent)
+	}
 	for _, id := range []struct{ field, value string }{
 		{"orderId", d.OrderID}, {"ticketId", d.TicketID}, {"userId", d.UserID},
 	} {
@@ -219,7 +225,7 @@ func (c *OrderConsumer) processMessage(ctx context.Context, msg *confluent.Messa
 		return errors.New("unmarshal order completed data: invalid JSON or field type")
 	}
 	// Checked before the handler, whose errors and logs quote these ids.
-	if err := data.validateIDs(); err != nil {
+	if err := data.validate(); err != nil {
 		return err
 	}
 
