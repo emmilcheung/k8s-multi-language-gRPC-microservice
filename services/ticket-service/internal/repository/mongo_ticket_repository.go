@@ -370,6 +370,7 @@ type MongoTicketRepository struct {
 	quota        cache.QuotaManager // optional; nil means no Redis quota gate
 	log          *zap.Logger        // never nil; defaults to a no-op logger
 	ownsClient   bool               // true when this repository dialled the client and may disconnect it
+	followUp     time.Duration      // time each follow-up write of an ended reservation gets; 0 means postIncrementTimeout
 }
 
 // Option is a functional option for NewMongoTicketRepository.
@@ -380,6 +381,13 @@ type Option func(*MongoTicketRepository)
 // Redis Lua scripts as the hot-path gate; Mongo remains the source of truth.
 func WithQuotaManager(qm cache.QuotaManager) Option {
 	return func(r *MongoTicketRepository) { r.quota = qm }
+}
+
+// WithFollowUpTimeout sets how long each follow-up write after a reservation
+// ended (counter update, clean-up) may take. It exists so tests can use a short
+// time; the default is postIncrementTimeout.
+func WithFollowUpTimeout(d time.Duration) Option {
+	return func(r *MongoTicketRepository) { r.followUp = d }
 }
 
 // WithLogger attaches a structured logger used to surface compensation and

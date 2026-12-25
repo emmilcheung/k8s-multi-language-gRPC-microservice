@@ -201,7 +201,7 @@ func sharedRecoveryMongo(t *testing.T) *url.URL {
 	return recoveryMongoURL
 }
 
-func newRecoveryEnv(t *testing.T) *recoveryEnv {
+func newRecoveryEnv(t *testing.T, extra ...repository.Option) *recoveryEnv {
 	t.Helper()
 	if testing.Short() {
 		t.Skip("skipping integration test in short mode")
@@ -228,7 +228,7 @@ func newRecoveryEnv(t *testing.T) *recoveryEnv {
 		_ = client.Disconnect(ctx)
 	})
 	repo, err := repository.NewMongoTicketRepositoryWithClient(ctx, client, db,
-		repository.WithQuotaManager(hook), repository.WithLogger(zap.NewNop()))
+		append([]repository.Option{repository.WithQuotaManager(hook), repository.WithLogger(zap.NewNop())}, extra...)...)
 	require.NoError(t, err)
 
 	raw, err := mongo.Connect(options.Client().ApplyURI(u.String()))

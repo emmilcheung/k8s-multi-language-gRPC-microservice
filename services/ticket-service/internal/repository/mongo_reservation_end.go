@@ -69,6 +69,17 @@ const (
 	endDropped // the attempt never ended the row; the entry was removed
 )
 
+// followUpContext returns the context for a follow-up write of an ended
+// reservation: detached from the caller's cancellation, with its full time
+// counted from the moment it is created, so a slow earlier step cannot use it up.
+func (r *MongoTicketRepository) followUpContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	d := r.followUp
+	if d <= 0 {
+		d = postIncrementTimeout
+	}
+	return context.WithTimeout(context.WithoutCancel(ctx), d)
+}
+
 // endReservation is the shared body of ReleaseReservation and
 // FinalizeReservation (target is RELEASED or SOLD).
 func (r *MongoTicketRepository) endReservation(ctx context.Context, reservationID string, target ReservationStatus, orderID string) error {
@@ -84,11 +95,6 @@ func (r *MongoTicketRepository) endReservation(ctx context.Context, reservationI
 		return r.replayEnd(ctx, &row, target)
 	}
 
-	// Steps 2 and 3 and every clean-up run on a context a cancelled caller
-	// cannot strand, so an ended row is settled promptly.
-	postCtx, postCancel := context.WithTimeout(context.WithoutCancel(ctx), postIncrementTimeout)
-	defer postCancel()
-
 	// Step 1.
 	token := uuid.NewString()
 	entry := pendingEnd{ID: token, ReservationID: row.ID, Quantity: row.Quantity,
@@ -96,6 +102,8 @@ func (r *MongoTicketRepository) endReservation(ctx context.Context, reservationI
 	if _, pushErr := r.collection.UpdateOne(ctx, bson.M{"_id": row.TicketID},
 		bson.M{"$push": bson.M{"pendingEnds": entry}}); pushErr != nil {
 		// The entry may exist. Nothing has changed on the row, so fence and drop it.
+		postCtx, postCancel := r.followUpContext(ctx)
+		defer postCancel()
 		r.cleanUpEnd(postCtx, row.TicketID, row.ID, token)
 		return fmt.Errorf("record pending end: %w", pushErr)
 	}
@@ -112,6 +120,8 @@ func (r *MongoTicketRepository) endReservation(ctx context.Context, reservationI
 	if errors.Is(err, mongo.ErrNoDocuments) {
 		// Not RESERVED any more: someone else ended it. Our entry is dropped
 		// (their token owns the end) and the answer follows the row's state.
+		postCtx, postCancel := r.followUpContext(ctx)
+		defer postCancel()
 		r.cleanUpEnd(postCtx, row.TicketID, row.ID, token)
 		var now TicketReservation
 		if findErr := r.reservations.FindOne(postCtx, bson.M{"_id": reservationID}).Decode(&now); findErr != nil {
@@ -125,6 +135,8 @@ func (r *MongoTicketRepository) endReservation(ctx context.Context, reservationI
 	if err != nil {
 		// The transition may have been applied with the reply lost. Resolve it
 		// now: it either fences the attempt or finds the row ended by it.
+		postCtx, postCancel := r.followUpContext(ctx)
+		defer postCancel()
 		out, resErr := r.resolveEnd(postCtx, row.TicketID, row.ID, token)
 		if resErr == nil && out != endDropped {
 			r.dropHold(ctx, ledgerHold(&row))
@@ -138,6 +150,8 @@ func (r *MongoTicketRepository) endReservation(ctx context.Context, reservationI
 	}
 
 	// Step 3.
+	postCtx, postCancel := r.followUpContext(ctx)
+	defer postCancel()
 	out, applyErr := r.applyEnd(postCtx, &ended)
 	if applyErr != nil {
 		// The row is ended and the entry stays: a retry or the reconciler applies it.
@@ -170,7 +184,7 @@ func (r *MongoTicketRepository) replayEnd(ctx context.Context, row *TicketReserv
 		return ErrReservationConflict
 	}
 	if row.EndToken != "" {
-		postCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), postIncrementTimeout)
+		postCtx, cancel := r.followUpContext(ctx)
 		defer cancel()
 		// Applying is a no-op when it was already done. Availability is left to
 		// the reconciler: we cannot know who credited it.
@@ -258,7 +272,8 @@ func (r *MongoTicketRepository) resolveEnd(ctx context.Context, ticketID, reserv
 // RecoverPendingEnds settles pending ends older than retryAfter on up to
 // `tickets` tickets whose id is greater than `after`, at most endsPerTicket per
 // ticket, and returns the id to continue from next time ("" after the last
-// ticket) and how many entries it resolved. Because the position advances
+// ticket, also when the ticket count is a multiple of tickets) and how many
+// entries it resolved. Because the position advances
 // whether or not a ticket's entries settled, a ticket that keeps failing cannot
 // hold the tickets behind it back. Safety does not depend on retryAfter or on any
 // clock.
@@ -275,7 +290,7 @@ func (r *MongoTicketRepository) RecoverPendingEnds(ctx context.Context, after st
 		filter["_id"] = bson.M{"$gt": after}
 	}
 	cur, err := r.collection.Find(ctx, filter, options.Find().
-		SetSort(bson.D{{Key: "_id", Value: 1}}).SetLimit(int64(tickets)).
+		SetSort(bson.D{{Key: "_id", Value: 1}}).SetLimit(int64(tickets+1)).
 		SetProjection(bson.M{"pendingEnds": 1}))
 	if err != nil {
 		return after, 0, fmt.Errorf("recover pending ends: list tickets: %w", err)
@@ -286,6 +301,13 @@ func (r *MongoTicketRepository) RecoverPendingEnds(ctx context.Context, after st
 	}
 	if err := cur.All(ctx, &docs); err != nil {
 		return after, 0, fmt.Errorf("recover pending ends: decode: %w", err)
+	}
+
+	// One extra ticket was read only to know whether a further page exists.
+	next := ""
+	if len(docs) > tickets {
+		docs = docs[:tickets]
+		next = docs[tickets-1].ID
 	}
 
 	resolved := 0
@@ -307,10 +329,6 @@ func (r *MongoTicketRepository) RecoverPendingEnds(ctx context.Context, after st
 			}
 			resolved++
 		}
-	}
-	next := ""
-	if len(docs) == tickets {
-		next = docs[len(docs)-1].ID
 	}
 	return next, resolved, firstErr
 }

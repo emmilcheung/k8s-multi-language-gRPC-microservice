@@ -483,34 +483,43 @@ func (e *recoveryEnv) plantOwed(t *testing.T, ticketID, resID, token string, qty
 
 // Work per pass is bounded, and tickets later in the order are still reached.
 func TestReservationEnd_ShouldBoundPassesAndReachEveryTicket(t *testing.T) {
+	// A cycle over M tickets with due entries takes ceil(M/50) passes, also when
+	// M is a multiple of 50 (no extra, empty pass).
+	for _, tickets := range []int{49, 50, 100, 120} {
+		t.Run(fmt.Sprintf("%d_tickets", tickets), func(t *testing.T) {
+			e := newRecoveryEnv(t)
+			ctx := context.Background()
+			for i := 0; i < tickets; i++ {
+				id := fmt.Sprintf("tk-%03d", i)
+				seedQuotaTicket(t, e.repo, id, "seller", "show", 5, 5)
+				e.plantOwed(t, id, "r-"+id, "tok-"+id, 1)
+			}
+			var after string
+			passes := 0
+			for {
+				next, n, err := e.repo.RecoverPendingEnds(ctx, after, 0, time.Nanosecond)
+				require.NoError(t, err)
+				assert.LessOrEqual(t, n, 50, "one pass looks at a bounded number of tickets")
+				passes++
+				after = next
+				if next == "" {
+					break
+				}
+				require.Less(t, passes, 10)
+			}
+			assert.Equal(t, (tickets+49)/50, passes)
+			for i := 0; i < tickets; i++ {
+				st := e.state(t, fmt.Sprintf("tk-%03d", i))
+				require.Equal(t, 0, st.Reserved)
+				require.Equal(t, 0, st.Ends)
+			}
+		})
+	}
+}
+
+func TestReservationEnd_ShouldReachEntriesBeyondOnePassOfOneTicket(t *testing.T) {
 	e := newRecoveryEnv(t)
 	ctx := context.Background()
-	const tickets = 120
-	for i := 0; i < tickets; i++ {
-		id := fmt.Sprintf("tk-%03d", i)
-		seedQuotaTicket(t, e.repo, id, "seller", "show", 5, 5)
-		e.plantOwed(t, id, "r-"+id, "tok-"+id, 1)
-	}
-	var after string
-	passes := 0
-	for {
-		next, n, err := e.repo.RecoverPendingEnds(ctx, after, 0, time.Nanosecond)
-		require.NoError(t, err)
-		assert.LessOrEqual(t, n, 50, "one pass looks at a bounded number of tickets")
-		passes++
-		after = next
-		if next == "" {
-			break
-		}
-		require.Less(t, passes, 10)
-	}
-	assert.Equal(t, 3, passes)
-	for i := 0; i < tickets; i++ {
-		st := e.state(t, fmt.Sprintf("tk-%03d", i))
-		require.Equal(t, 0, st.Reserved)
-		require.Equal(t, 0, st.Ends)
-	}
-
 	// One ticket with more entries than a pass settles: the rest follows.
 	seedQuotaTicket(t, e.repo, "big", "seller", "show", 500, 500)
 	for i := 0; i < 130; i++ {
@@ -558,4 +567,24 @@ func TestReservationEnd_ShouldSettleCounters_WhenRunWithoutRedis(t *testing.T) {
 	st := e.state(t, "tk")
 	assert.Equal(t, 0, st.Reserved)
 	assert.Equal(t, 2, st.Sold)
+}
+
+// The time for the counter update starts when it starts, not when the call
+// does: a slow transition must not leave the update without time.
+func TestReservationEnd_ShouldGiveFollowUpFullTime_WhenEarlierStepsAreSlow(t *testing.T) {
+	e := newRecoveryEnv(t, repository.WithFollowUpTimeout(300*time.Millisecond))
+	ctx := context.Background()
+	e.seed(t, "tk", 10, 5)
+	e.hold(t, "r1", "tk", "u", 2)
+
+	g := e.pause(stepTransition)
+	errCh := make(chan error, 1)
+	go func() { errCh <- e.cached.ReleaseReservation(ctx, "r1") }()
+	<-g.hit
+	time.Sleep(600 * time.Millisecond) // longer than the follow-up time
+	close(g.release)
+	require.NoError(t, <-errCh)
+	st := e.state(t, "tk")
+	assert.Equal(t, 0, st.Reserved)
+	assert.Equal(t, 0, st.Ends)
 }
