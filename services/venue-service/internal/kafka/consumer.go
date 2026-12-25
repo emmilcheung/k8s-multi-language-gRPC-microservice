@@ -280,6 +280,8 @@ func (oc *OrderConsumer) processWithRetry(ctx context.Context, topic string, msg
 		}
 		oc.log.Error("message routed to DLQ",
 			zap.String("topic", topic),
+			zap.Int32("partition", msg.TopicPartition.Partition),
+			zap.Int64("offset", int64(msg.TopicPartition.Offset)),
 			zap.Error(lastErr),
 		)
 		return nil // DLQ write succeeded; offset can be committed

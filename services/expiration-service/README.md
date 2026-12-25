@@ -22,7 +22,7 @@ time, and then publishes an `expiration.order.expiration_complete` event so
 
 A record that cannot be processed, malformed ones included, is published to the
 DLQ before its offset is committed. An `orderId` that is not a UUID, or an
-`expiresAt` that is not a date-time, is not retried, and its value is not logged.
+`expiresAt` that is not a date-time (an offset beyond 18:00 or with minute 60 included), is not retried, and its value is not logged.
 The record key is never logged. If the DLQ rejects it, its partition waits
 and the record is tried again (see
 [§04](../../docs/04-asynchronous-messaging.md#consumer-rules)). Versions before
