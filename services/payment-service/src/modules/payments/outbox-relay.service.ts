@@ -5,11 +5,12 @@ import { InjectPinoLogger, PinoLogger } from 'nestjs-pino';
 import { Inject } from '@nestjs/common';
 import { eq, and, lt, asc, inArray } from 'drizzle-orm';
 import { Kafka, Producer } from 'kafkajs';
-import * as net from 'net';
+import { setTimeout as delay } from 'timers/promises';
 import { DRIZZLE_DB, type DrizzleDB } from '../../database/database.module';
 import { outbox } from '../../database/schema';
 import { withKafkaProducerSpan } from '../../kafka/trace-context';
-import { buildKafkaClientOptions, getKafkaHostAndPort } from '../../kafka/kafka.config';
+import { buildKafkaClientOptions } from '../../kafka/kafka.config';
+import { isAnyBrokerReachable } from '../../kafka/broker-probe';
 
 const RELAY_BATCH_SIZE = 50;
 
@@ -22,6 +23,7 @@ const RETENTION_HOURS = 24;
 const CLEANUP_BATCH_SIZE = 500;
 /** Upper bound on statements per cleanup run, so one run cannot monopolise the DB. */
 const CLEANUP_MAX_BATCHES = 20;
+const MAX_CONNECT_DELAY_MS = 30_000;
 
 /**
  * OutboxRelayService — transactional outbox relay for payment-service.
@@ -39,6 +41,11 @@ const CLEANUP_MAX_BATCHES = 20;
 export class OutboxRelayService implements OnModuleInit, OnModuleDestroy {
   private producer: Producer | null = null;
   private kafkaAvailable = false;
+  private connecting: Promise<void> = Promise.resolve();
+  /** Aborted on shutdown; stops the retries and any further publishing. */
+  private readonly shutdown = new AbortController();
+  /** Ticks still using the database or the producer. */
+  private readonly inFlight = new Set<Promise<void>>();
 
   constructor(
     @InjectPinoLogger(OutboxRelayService.name)
@@ -47,37 +54,66 @@ export class OutboxRelayService implements OnModuleInit, OnModuleDestroy {
     @Inject(DRIZZLE_DB) private readonly db: DrizzleDB,
   ) {}
 
-  async onModuleInit() {
-    const reachable = await this.isBrokerReachable();
-    if (!reachable) {
-      this.logger.warn(
-        'Kafka broker unreachable at startup — outbox relay will not run (acceptable in local dev with Kafka disabled)',
-      );
-      return;
-    }
-
-    const kafka = new Kafka(buildKafkaClientOptions(this.config, 'payment-service-outbox-relay'));
-
-    this.producer = kafka.producer({
-      // acks: -1 (all) is the KafkaJS default for producers; ensure idempotency
-      idempotent: true,
-    });
-
-    try {
-      await this.producer.connect();
-      this.kafkaAvailable = true;
-      this.logger.info('Outbox relay Kafka producer connected');
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      this.logger.warn({ err: msg }, 'Kafka producer connect failed — relay will not run');
-    }
+  /**
+   * Connects in the background: rows wait in the outbox until a broker accepts
+   * them, however late it comes up. Once connected, KafkaJS reconnects by itself.
+   */
+  onModuleInit() {
+    this.connecting = this.connectUntilStarted();
   }
 
+  /** Lets the row in progress finish before the producer and the database close. */
   async onModuleDestroy() {
+    this.shutdown.abort();
+    await this.connecting;
+    await Promise.all(this.inFlight);
     try {
       await this.producer?.disconnect();
     } catch {
       /* ignore */
+    }
+  }
+
+  private get stopping(): boolean {
+    return this.shutdown.signal.aborted;
+  }
+
+  private async connectUntilStarted(): Promise<void> {
+    for (let attempt = 1; !this.stopping; attempt++) {
+      let producer: Producer | undefined;
+      try {
+        if (!(await isAnyBrokerReachable(this.config))) {
+          throw new Error('Kafka broker unreachable');
+        }
+        const kafka = new Kafka(
+          buildKafkaClientOptions(this.config, 'payment-service-outbox-relay'),
+        );
+        // acks: -1 (all) is the KafkaJS default for producers; ensure idempotency
+        producer = kafka.producer({ idempotent: true });
+        await producer.connect();
+        this.producer = producer;
+        this.kafkaAvailable = true;
+        this.logger.info('Outbox relay Kafka producer connected');
+        return;
+      } catch (err) {
+        await producer?.disconnect().catch(() => undefined);
+        const retryInMs = Math.min(1000 * 2 ** (attempt - 1), MAX_CONNECT_DELAY_MS);
+        const msg = err instanceof Error ? err.message : String(err);
+        this.logger.warn(
+          { attempt, retryInMs, err: msg },
+          'Outbox relay could not connect — retrying',
+        );
+        await delay(retryInMs, undefined, { signal: this.shutdown.signal }).catch(() => undefined);
+      }
+    }
+  }
+
+  private async track(work: Promise<void>): Promise<void> {
+    this.inFlight.add(work);
+    try {
+      await work;
+    } finally {
+      this.inFlight.delete(work);
     }
   }
 
@@ -126,8 +162,11 @@ export class OutboxRelayService implements OnModuleInit, OnModuleDestroy {
    */
   @Cron(CronExpression.EVERY_SECOND)
   async relay() {
-    if (!this.kafkaAvailable || !this.producer) return;
+    if (this.stopping || !this.kafkaAvailable || !this.producer) return;
+    await this.track(this.publishBatch());
+  }
 
+  private async publishBatch(): Promise<void> {
     try {
       await this.db.transaction(async (tx) => {
         const rows = await tx
@@ -139,6 +178,9 @@ export class OutboxRelayService implements OnModuleInit, OnModuleDestroy {
           .for('update', { skipLocked: true });
 
         for (const row of rows) {
+          // Rows not yet sent stay unpublished for the next instance.
+          if (this.stopping) return;
+
           try {
             await withKafkaProducerSpan(
               `kafka publish ${row.topic}`,
@@ -208,11 +250,16 @@ export class OutboxRelayService implements OnModuleInit, OnModuleDestroy {
    */
   @Cron(CronExpression.EVERY_10_MINUTES)
   async purgePublished() {
+    if (this.stopping) return;
+    await this.track(this.deletePublished());
+  }
+
+  private async deletePublished(): Promise<void> {
     const cutoff = new Date(Date.now() - RETENTION_HOURS * 60 * 60 * 1000);
     let deletedTotal = 0;
 
     try {
-      for (let batch = 0; batch < CLEANUP_MAX_BATCHES; batch++) {
+      for (let batch = 0; batch < CLEANUP_MAX_BATCHES && !this.stopping; batch++) {
         const doomed = this.db
           .select({ id: outbox.id })
           .from(outbox)
@@ -240,21 +287,5 @@ export class OutboxRelayService implements OnModuleInit, OnModuleDestroy {
       // did not make progress this cycle and will run again in 10 minutes.
       this.logger.warn({ err: msg }, 'Outbox cleanup failed — will retry on next schedule');
     }
-  }
-
-  private isBrokerReachable(): Promise<boolean> {
-    const { host, port } = getKafkaHostAndPort(this.config);
-    return new Promise((resolve) => {
-      const socket = new net.Socket();
-      const done = (result: boolean) => {
-        socket.destroy();
-        resolve(result);
-      };
-      socket.setTimeout(1000);
-      socket.once('connect', () => done(true));
-      socket.once('error', () => done(false));
-      socket.once('timeout', () => done(false));
-      socket.connect(port, host);
-    });
   }
 }

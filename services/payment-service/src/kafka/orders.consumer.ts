@@ -2,11 +2,11 @@ import { Injectable, OnModuleInit, OnModuleDestroy } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { InjectPinoLogger, PinoLogger } from 'nestjs-pino';
 import { Kafka, Consumer, EachBatchPayload, KafkaMessage, Producer } from 'kafkajs';
-import * as net from 'net';
 import { setTimeout as delay } from 'timers/promises';
 import { PaymentsService } from '../modules/payments/payments.service';
 import { withKafkaConsumerSpan, withKafkaProducerSpan } from './trace-context';
-import { buildKafkaClientOptions, getKafkaBrokers } from './kafka.config';
+import { buildKafkaClientOptions } from './kafka.config';
+import { isAnyBrokerReachable } from './broker-probe';
 import { OrdersConsumerStatus } from './consumer-status';
 import { safeErrorFields } from '../common/logging/safe-error';
 import { orderCreatedSchema, orderUnfulfillableSchema } from './order-events';
@@ -82,11 +82,7 @@ export class OrdersConsumer implements OnModuleInit, OnModuleDestroy {
   }
 
   private async startConsumer(): Promise<void> {
-    // The Kafka clients must only be constructed once a broker accepts TCP
-    // connections: KafkaJS can throw an uncatchable error after exhausting its
-    // retries against a broker that stays unreachable (e.g. local development
-    // with Kafka disabled).
-    if (!(await this.isAnyBrokerReachable())) {
+    if (!(await isAnyBrokerReachable(this.config))) {
       throw new Error('Kafka broker unreachable');
     }
 
@@ -147,30 +143,6 @@ export class OrdersConsumer implements OnModuleInit, OnModuleDestroy {
 
   private async wait(ms: number): Promise<void> {
     await delay(ms, undefined, { signal: this.shutdown.signal }).catch(() => undefined);
-  }
-
-  /** Resolves true as soon as one broker accepts a TCP connection within 1 second. */
-  private async isAnyBrokerReachable(): Promise<boolean> {
-    const probes = getKafkaBrokers(this.config).map((broker) => {
-      const [host, port] = broker.split(':');
-      return new Promise<void>((resolve, reject) => {
-        const socket = new net.Socket();
-        const done = (reachable: boolean) => {
-          socket.destroy();
-          if (reachable) resolve();
-          else reject(new Error('unreachable'));
-        };
-        socket.setTimeout(1000);
-        socket.once('connect', () => done(true));
-        socket.once('error', () => done(false));
-        socket.once('timeout', () => done(false));
-        socket.connect(Number(port || 9092), host);
-      });
-    });
-    return Promise.any(probes).then(
-      () => true,
-      () => false,
-    );
   }
 
   /**
