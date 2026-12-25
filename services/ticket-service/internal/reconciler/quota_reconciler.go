@@ -19,7 +19,10 @@
 // lease; a stranded entry is therefore removed within one interval plus 2
 // minutes normally and within two intervals plus 2 minutes after a missed tick
 // or a change of leader. A ticket needing k turns of 1,000 reads while every
-// ticket stays busy adds k·(floor((N-2)/9)+1) passes for N tickets (see the
+// ticket stays busy adds k·max(1, floor((N-2)/9)+1) passes for N tickets. This
+// assumes the position is read and written successfully, passes do not overlap
+// and the ticket order is stable; overlapping leaders can overwrite the position
+// and a cancellation during the write may still leave it applied (see the
 // design document, section 5.4, for the derivation and its assumptions).
 package reconciler
 

@@ -325,14 +325,18 @@ boundary that is read again for up to another `A`. If X is passed over for `p`
 whole passes, those passes read `p·B` in total, so
 `p·B <= (N-1)·A + (p-1)·A`, i.e. `p <= (N-2)·A / (B-A)`. With the defaults
 that is `p <= floor((N-2)/9)`. X therefore gets a turn at least every
-`floor((N-2)/9) + 1` passes (1 pass for up to 10 tickets, 2 for 11 to 19) and
-its stranded entry is checked within `k · (floor((N-2)/9) + 1)` passes. Add the
+`max(1, floor((N-2)/9) + 1)` passes (1 pass for up to 10 tickets, 2 for 11 to
+19; for one ticket `floor((N-2)/9)` is negative, so the `max` keeps it at 1) and
+its stranded entry is checked within `k · max(1, floor((N-2)/9) + 1)` passes. Add the
 latency bound above for the tick and leader-change cost of each pass. When the
 tickets are not all busy a pass finishes the list early, so this is an upper
-bound. Assumptions: the ticket list stays the same between the passes
-concerned, no pass is interrupted, and the position write succeeds (a failed
-write restarts from the first ticket or this replica's own position, which can
-delay a ticket by one more cycle). The position lives in Redis, so it survives a
+bound. Assumptions: the ticket list and its order stay the same between the
+passes concerned, no pass is interrupted, passes do not overlap, the position
+is read successfully at the start of a pass, and the position write succeeds (a
+failed read or write restarts from the first ticket or this replica's own
+position, which can delay a ticket by one more cycle). Overlapping leaders can
+overwrite each other's position, and a pass cancelled during the position write
+may still leave that write applied. The position lives in Redis, so it survives a
 change of leader; if its ticket no longer exists the next pass starts from the
 first one. Example: 11 tickets of which the first ten stay busy and the last
 has a stranded entry behind three live ones: pass 1 gives the last ticket the
