@@ -30,6 +30,8 @@ const TOPIC = 'orders.order.created';
 const DLQ_TOPIC = `${TOPIC}.dlq`;
 const UNFULFILLABLE_TOPIC = 'orders.order.unfulfillable';
 const UNFULFILLABLE_DLQ_TOPIC = `${UNFULFILLABLE_TOPIC}.dlq`;
+// Date.parse reads all of these, as a time in the future.
+const LOOSE_EXPIRIES = ['expires-9999', 'card 4242', '2099-02-30T00:00:00Z'];
 
 let pgContainer: StartedPostgreSqlContainer;
 let kafkaContainer: Awaited<ReturnType<GenericContainer['start']>>;
@@ -249,6 +251,33 @@ async function copiesIn(topic: string): Promise<number> {
   return offsets.reduce((total, p) => total + Number(p.high) - Number(p.low), 0);
 }
 
+/** The headers of every record in the topic, as one string. */
+async function headersIn(topic: string): Promise<string> {
+  const expected = await copiesIn(topic);
+  const kafka = new Kafka({ brokers: [process.env['KAFKA_BROKERS']!] });
+  const consumer = kafka.consumer({ groupId: `payments-headers-it-${uuidv4()}` });
+  await consumer.connect();
+  await consumer.subscribe({ topic, fromBeginning: true });
+  const seen: string[] = [];
+  await new Promise<void>((resolve, reject) => {
+    void consumer
+      .run({
+        eachMessage: ({ message }) => {
+          seen.push(
+            Object.entries(message.headers ?? {})
+              .map(([name, value]) => `${name}=${String(value)}`)
+              .join(),
+          );
+          if (seen.length === expected) resolve();
+          return Promise.resolve();
+        },
+      })
+      .catch(reject);
+  });
+  await consumer.disconnect();
+  return seen.join('\n');
+}
+
 async function waitForPayment(orderId: string, timeoutMs = 10_000): Promise<boolean> {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
@@ -347,6 +376,26 @@ describe('OrdersConsumer integration', () => {
       expect(await refundsFor(paid)).toEqual([]);
     },
   );
+
+  it('orders consumer should dead-letter once, without quoting it, when the expiry is not a real date-time', async () => {
+    const orderIds = LOOSE_EXPIRIES.map(() => randomId());
+
+    const logs = await deadLettered([LOOSE_EXPIRIES.length, 0], async () => {
+      for (const [i, expiresAt] of LOOSE_EXPIRIES.entries()) {
+        const data = { orderId: orderIds[i], userId: randomId(), amount: 100, expiresAt };
+        await publish(TOPIC, { data });
+      }
+    });
+
+    const headers = await headersIn(DLQ_TOPIC);
+    for (const expiresAt of LOOSE_EXPIRIES) {
+      expect(logs).not.toContain(expiresAt);
+      expect(headers).not.toContain(expiresAt);
+    }
+    expect(logs.match(/Invalid event payload/g)).toHaveLength(LOOSE_EXPIRIES.length);
+    expect(logs).not.toContain('Processing');
+    for (const orderId of orderIds) expect(await paymentsFor(orderId)).toEqual([]);
+  });
 
   it('orders consumer should refund once when the unfulfillable event is delivered five times', async () => {
     const orderId = randomId();
@@ -485,19 +534,34 @@ describe.each([
     expect(await paymentsFor(orderId)).toEqual(mode === 'mock' ? ['completed'] : []);
   });
 
-  it('order.created should charge nothing when the expiry cannot be read', async () => {
-    const orderId = randomId();
+  it.each(['not-a-date', '', ...LOOSE_EXPIRIES])(
+    'order.created should charge nothing when the expiry is "%s"',
+    async (expiresAt) => {
+      const orderId = randomId();
 
-    for (const expiresAt of ['not-a-date', '']) {
       await payments.processOrderCreatedEvent({
         orderId,
         userId: randomId(),
         amount: 4200,
         expiresAt,
       });
-    }
 
-    expect(await paymentsFor(orderId)).toEqual([]);
+      expect(await paymentsFor(orderId)).toEqual([]);
+      expect((await pool.query('SELECT 1 FROM outbox')).rowCount).toBe(0);
+    },
+  );
+
+  it('order.created should still charge in mock mode when the expiry has nanoseconds and an offset', async () => {
+    const orderId = randomId();
+
+    await payments.processOrderCreatedEvent({
+      orderId,
+      userId: randomId(),
+      amount: 4200,
+      expiresAt: '2099-01-01T08:00:00.123456789+08:00',
+    });
+
+    expect(await paymentsFor(orderId)).toEqual(mode === 'mock' ? ['completed'] : []);
   });
 
   it('unfulfillable should queue one refund for a captured payment however often it arrives', async () => {

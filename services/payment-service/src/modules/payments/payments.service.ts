@@ -18,6 +18,7 @@ import { OrderServiceClient } from './order-service.client';
 import { STRIPE_CLIENT } from './stripe.constants';
 import { buildOutboxRow } from './outbox-row';
 import { safeErrorFields } from '../../common/logging/safe-error';
+import { expiresAtSchema } from '../../kafka/order-events';
 import {
   type Payment,
   type SavedPaymentMethod,
@@ -825,7 +826,13 @@ export class PaymentsService {
       // A replayed or late event can name an order that has since expired or
       // been cancelled. Once the payment window is over, nothing may be charged.
       // An expiry that cannot be read is treated as passed.
-      if (event.expiresAt !== undefined && !(Date.parse(event.expiresAt) > Date.now())) {
+      if (
+        event.expiresAt !== undefined &&
+        !(
+          expiresAtSchema.safeParse(event.expiresAt).success &&
+          Date.parse(event.expiresAt) > Date.now()
+        )
+      ) {
         this.auditInfo('payment.order_created.ignored', {
           orderId: event.orderId,
           mode: 'mock',

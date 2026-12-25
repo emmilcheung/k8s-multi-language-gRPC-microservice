@@ -102,7 +102,7 @@ Same base conventions as all NestJS services — see [auth-service AGENTS.md](..
 - A group with no committed offset reads from the earliest retained record, so handlers must be safe to replay.
 - The consumer connects in the background and keeps trying. `/healthz/ready` is 503 until it has joined; liveness does not depend on it.
 - Log `safeErrorFields(err)` for processing failures, not the error message: a failed query's message contains the event's fields.
-- Event fields are validated in `src/kafka/order-events.ts` before anything logs or stores them: ids are UUIDs, `reason` is an upper-case code. An invalid record goes to the `.dlq` without retries, and only field names are logged.
+- Event fields are validated in `src/kafka/order-events.ts` before anything logs or stores them: ids are UUIDs, `expiresAt` is an ISO 8601 date-time with `Z` or an offset, `reason` is an upper-case code. An invalid record goes to the `.dlq` without retries, and only field names are logged.
 - Separate Kafka polling/offset management from business logic handler functions.
 
 ### Producer (via outbox relay)

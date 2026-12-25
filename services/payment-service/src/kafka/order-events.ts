@@ -12,6 +12,12 @@ const identifier = z.guid();
 const CURRENCIES = new Set(Intl.supportedValuesOf('currency'));
 /** `payments.amount` is a 32-bit integer column. */
 const MAX_AMOUNT = 2_147_483_647;
+/**
+ * An ISO 8601 date-time on a real calendar date, with `Z` or an offset, as
+ * Java's `OffsetDateTime.toString()` writes it. `Date.parse` alone also reads
+ * loose text and rolls 30 February over into March.
+ */
+export const expiresAtSchema = z.iso.datetime({ offset: true });
 
 export const orderCreatedSchema = z.object({
   data: z.object({
@@ -20,13 +26,12 @@ export const orderCreatedSchema = z.object({
     amount: z.number().int().positive().max(MAX_AMOUNT),
     currency: z
       .string()
+      // Upper-casing folds some non-ASCII letters into ASCII ones.
+      .regex(/^[A-Za-z]{3}$/)
       .refine((code) => CURRENCIES.has(code.toUpperCase()))
       .nullish()
       .transform((code) => code ?? undefined),
-    expiresAt: z
-      .string()
-      .refine((value) => !Number.isNaN(Date.parse(value)))
-      .optional(),
+    expiresAt: expiresAtSchema.optional(),
   }),
 });
 
