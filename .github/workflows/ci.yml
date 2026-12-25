@@ -10,6 +10,7 @@
 #   payment          — lint → unit → integration → build+scan
 #   proto            — buf lint [+ buf breaking on PRs]
 #   ticket           — vet/lint → unit → integration → build+scan
+#   mcp-package      — build → unit (packages/ticketing-mcp-server)
 #   kong             — build.sh (renders kong.yml) → validate.sh (kong config parse via Docker)
 #   deploy-dev       — helm upgrade to dev namespace (only on main; requires AWS_DEPLOY_ROLE_ARN)
 #   deploy-staging   — helm upgrade to staging namespace (manual approval gate)
@@ -1069,7 +1070,7 @@ jobs:
         ports:
           - 9200:9200
         options: >-
-          --health-cmd "curl -fsS http://localhost:9200/_cluster/health"
+          --health-cmd "curl -fsS 'http://localhost:9200/_cluster/health?wait_for_status=yellow&timeout=3s'"
           --health-interval 10s
           --health-timeout 5s
           --health-retries 12
@@ -1096,14 +1097,13 @@ jobs:
       - name: Unit tests
         run: go test -v -count=1 -run "^Test" ./internal/...
 
-      # -tags integration adds the real-Redis quota suite and the OpenSearch
-      # search/reindex tests; the check script fails if any of them did not run.
+      - name: Integration test runner self-test
+        run: scripts/test-run-integration-tests.sh
+
+      # Runs every package with -tags integration and fails unless each test that
+      # the tag adds to the build passed without skipping.
       - name: Integration tests (Testcontainers — MongoDB + Kafka + Redis, OpenSearch)
-        run: |
-          set -euo pipefail
-          go test -tags integration -v -count=1 -p 1 -parallel 1 -timeout 10m \
-            ./internal/cache ./test/... 2>&1 | tee "$RUNNER_TEMP/integration.log"
-          scripts/check-tagged-tests-ran.sh "$RUNNER_TEMP/integration.log"
+        run: scripts/run-integration-tests.sh
         env:
           TESTCONTAINERS_RYUK_DISABLED: "false"
           OPENSEARCH_TEST_URL: http://localhost:9200

@@ -20,7 +20,7 @@ Production-style e-commerce ticketing platform: polyglot microservices (Go, Java
 | auth, payment, user | `pnpm lint` and `pnpm typecheck` |
 | client | `pnpm codegen`, then `pnpm lint` |
 | mcp-service | `pnpm lint` and `pnpm typecheck` |
-| ticket, expiration, venue, attendance | `go vet ./...` and `golangci-lint run` (may not be installed locally; say so if skipped) |
+| ticket, expiration, venue, attendance | `go vet ./...` (ticket: `go vet -tags integration ./...`) and `golangci-lint run` (may not be installed locally; say so if skipped) |
 | packages/ticketing-mcp-server | `pnpm build` |
 | queue | `dotnet build -c Release` |
 | `proto/` | `buf lint`; on PRs also `buf breaking` against main |
