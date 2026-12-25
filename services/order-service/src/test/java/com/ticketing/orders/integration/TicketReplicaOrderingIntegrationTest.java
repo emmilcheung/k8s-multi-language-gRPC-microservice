@@ -9,6 +9,7 @@ import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.kafka.support.Acknowledgment;
+import org.springframework.test.annotation.DirtiesContext;
 import org.springframework.test.context.DynamicPropertyRegistry;
 import org.springframework.test.context.DynamicPropertySource;
 import org.testcontainers.containers.PostgreSQLContainer;
@@ -39,6 +40,7 @@ import static org.mockito.Mockito.verifyNoInteractions;
  * ticket already copied, so the application's own startup performs the upgrade.
  */
 @SpringBootTest(properties = "spring.kafka.listener.auto-startup=false")
+@DirtiesContext // stops this context from polling its containers once they are gone
 @Testcontainers
 class TicketReplicaOrderingIntegrationTest {
 

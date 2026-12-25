@@ -8,7 +8,9 @@ import org.apache.kafka.clients.admin.AlterConfigOp;
 import org.apache.kafka.clients.admin.ConfigEntry;
 import org.apache.kafka.clients.admin.ConsumerGroupDescription;
 import org.apache.kafka.clients.admin.NewTopic;
+import org.apache.kafka.clients.consumer.ConsumerInterceptor;
 import org.apache.kafka.clients.consumer.ConsumerRecord;
+import org.apache.kafka.clients.consumer.ConsumerRecords;
 import org.apache.kafka.clients.consumer.KafkaConsumer;
 import org.apache.kafka.clients.consumer.OffsetAndMetadata;
 import org.apache.kafka.common.GroupState;
@@ -25,11 +27,15 @@ import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.kafka.config.KafkaListenerEndpointRegistry;
 import org.springframework.kafka.core.KafkaTemplate;
+import org.springframework.kafka.listener.CommonErrorHandler;
 import org.springframework.kafka.listener.MessageListenerContainer;
 import org.springframework.test.annotation.DirtiesContext;
 import org.springframework.test.context.DynamicPropertyRegistry;
 import org.springframework.test.context.DynamicPropertySource;
 import org.springframework.test.context.bean.override.mockito.MockitoBean;
+import org.springframework.test.util.ReflectionTestUtils;
+import org.springframework.util.backoff.BackOff;
+import org.springframework.util.backoff.BackOffExecution;
 import org.testcontainers.containers.KafkaContainer;
 import org.testcontainers.containers.PostgreSQLContainer;
 import org.testcontainers.junit.jupiter.Container;
@@ -44,9 +50,9 @@ import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.CopyOnWriteArrayList;
-import java.util.function.BooleanSupplier;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.awaitility.Awaitility.await;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.times;
@@ -60,6 +66,10 @@ import static org.mockito.Mockito.verify;
  * <p>All listeners take one record at a time, so there is no batch listener to cover; the
  * closest case, a poison record fetched in the same poll as valid ones, is tested.
  *
+ * <p>The retry schedule is read from the application's error handler. Measured delays are
+ * only held to a lower bound, because a pause in the JVM or a slow machine lengthens them.
+ * Every other time limit is a generous guard that fails the test when it is reached.
+ *
  * <p>A dead-letter publish is made to fail by lowering {@code max.message.bytes} on the
  * {@code .dlq} topic, so the broker itself rejects the record.
  */
@@ -67,6 +77,9 @@ import static org.mockito.Mockito.verify;
 @DirtiesContext
 @Testcontainers
 class DeadLetterOffsetIntegrationTest {
+
+    /** Far longer than any step needs; reaching it means something is broken. */
+    private static final Duration GUARD = Duration.ofSeconds(120);
 
     private static final String GROUP = "order-service";
     private static final String EXPIRATION = "expiration.order.expiration_complete";
@@ -91,6 +104,7 @@ class DeadLetterOffsetIntegrationTest {
         registry.add("spring.datasource.username", postgres::getUsername);
         registry.add("spring.datasource.password", postgres::getPassword);
         registry.add("spring.kafka.bootstrap-servers", kafka::getBootstrapServers);
+        registry.add("spring.kafka.consumer.properties.interceptor.classes", PollRecorder.class::getName);
     }
 
     @BeforeAll
@@ -125,6 +139,9 @@ class DeadLetterOffsetIntegrationTest {
 
     @Autowired
     KafkaListenerEndpointRegistry registry;
+
+    @Autowired
+    CommonErrorHandler errorHandler;
 
     @BeforeEach
     void awaitStableGroup() throws Exception {
@@ -163,15 +180,16 @@ class DeadLetterOffsetIntegrationTest {
         }
 
         for (String topic : topics) {
-            await(() -> copiesInDlq(topic, poisons.get(topic)) == 1, 30_000);
+            awaitDlqCopy(topic, poisons.get(topic));
             assertCommitted(topic, partition, 4);
         }
 
-        // Production timing: the first delivery, then three retries after 1, 2 and 4 seconds.
+        // Production schedule: the first delivery, then three retries after 1, 2 and 4 seconds.
+        assertThat(retrySchedule()).containsExactly(1_000L, 2_000L, 4_000L, BackOffExecution.STOP);
         assertThat(deliveries).hasSize(4);
-        assertThat(seconds(deliveries, 1)).isBetween(0.9, 1.9);
-        assertThat(seconds(deliveries, 2)).isBetween(1.9, 3.5);
-        assertThat(seconds(deliveries, 3)).isBetween(3.9, 6.5);
+        assertThat(seconds(deliveries, 1)).isGreaterThanOrEqualTo(0.9);
+        assertThat(seconds(deliveries, 2)).isGreaterThanOrEqualTo(1.9);
+        assertThat(seconds(deliveries, 3)).isGreaterThanOrEqualTo(3.9);
 
         stopListeners();
         for (String topic : topics) {
@@ -208,11 +226,15 @@ class DeadLetterOffsetIntegrationTest {
             valid.put(topic, List.of(before, after));
             poisons.put(topic, poison);
         }
+        PollRecorder.POLLS.clear();
         startListeners();
 
         for (String topic : topics) {
-            await(() -> copiesInDlq(topic, poisons.get(topic)) == 1, 30_000);
+            awaitDlqCopy(topic, poisons.get(topic));
             assertCommitted(topic, partition, 3);
+            assertThat(PollRecorder.firstPollWith(topic, partition, 1))
+                    .as("offsets of %s in the poll that fetched the poison record", topic)
+                    .contains(0L, 1L, 2L);
             assertThat(copiesInDlq(topic, poisons.get(topic))).as("copies in %s.dlq", topic).isEqualTo(1);
         }
         for (UUID id : valid.get(CAPTURED)) {
@@ -249,16 +271,14 @@ class DeadLetterOffsetIntegrationTest {
         send(topic, partition, orderEvent(follower));
 
         // A fifth delivery means the first cycle ended with a failed publish and a new one began.
-        await(() -> deliveries.size() >= 5, 30_000);
-        assertThat(deliveries.size()).isGreaterThanOrEqualTo(5);
+        await("a second retry cycle").atMost(GUARD).until(() -> deliveries.size() >= 5);
         assertCommitted(topic, partition, 1);
 
         stopListeners();
         assertThat(committed(topic, partition)).isEqualTo(1L);
         int beforeRestart = deliveries.size();
         startListeners();
-        await(() -> deliveries.size() > beforeRestart, 30_000);
-        assertThat(deliveries.size()).as("redelivered after restart").isGreaterThan(beforeRestart);
+        await("redelivery after restart").atMost(GUARD).until(() -> deliveries.size() > beforeRestart);
         assertThat(committed(topic, partition)).isEqualTo(1L);
         assertThat(copiesInDlq(topic, poison)).isZero();
         verify(orderService, times(0)).markPaymentFailed(follower);
@@ -325,11 +345,11 @@ class DeadLetterOffsetIntegrationTest {
     private void startListeners() throws Exception {
         Collection<MessageListenerContainer> containers = registry.getListenerContainers();
         containers.stream().filter(c -> !c.isRunning()).forEach(MessageListenerContainer::start);
-        await(() -> {
+        await("a stable consumer group with every listener").atMost(GUARD).untilAsserted(() -> {
             ConsumerGroupDescription group = describeGroup();
-            return group.groupState() == GroupState.STABLE && group.members().size() == containers.size();
-        }, 60_000);
-        assertThat(describeGroup().members()).hasSameSizeAs(containers);
+            assertThat(group.groupState()).isEqualTo(GroupState.STABLE);
+            assertThat(group.members()).hasSameSizeAs(containers);
+        });
     }
 
     private static ConsumerGroupDescription describeGroup() {
@@ -352,11 +372,26 @@ class DeadLetterOffsetIntegrationTest {
         }
     }
 
-    private static void assertCommitted(String topic, int partition, long expected) throws Exception {
-        await(() -> committed(topic, partition) == expected, 15_000);
-        assertThat(committed(topic, partition))
+    private static void assertCommitted(String topic, int partition, long expected) {
+        await("committed offset").atMost(GUARD).untilAsserted(() -> assertThat(committed(topic, partition))
                 .as("committed offset of %s-%d", topic, partition)
-                .isEqualTo(expected);
+                .isEqualTo(expected));
+    }
+
+    private static void awaitDlqCopy(String sourceTopic, String value) {
+        await("record in " + sourceTopic + ".dlq").atMost(GUARD).untilAsserted(() ->
+                assertThat(copiesInDlq(sourceTopic, value)).as("copies in %s.dlq", sourceTopic).isEqualTo(1));
+    }
+
+    /** The waits the application's error handler takes between deliveries, ending in STOP. */
+    private List<Long> retrySchedule() {
+        Object tracker = ReflectionTestUtils.getField(errorHandler, "failureTracker");
+        BackOffExecution execution = ((BackOff) ReflectionTestUtils.getField(tracker, "backOff")).start();
+        List<Long> waits = new ArrayList<>();
+        do {
+            waits.add(execution.nextBackOff());
+        } while (waits.getLast() != BackOffExecution.STOP && waits.size() < 10);
+        return waits;
     }
 
     /** Reads the whole .dlq topic and counts the records carrying exactly this value. */
@@ -371,7 +406,9 @@ class DeadLetterOffsetIntegrationTest {
             consumer.seekToBeginning(partitions);
             Map<TopicPartition, Long> ends = consumer.endOffsets(partitions);
             long copies = 0;
+            long deadline = System.nanoTime() + GUARD.toNanos();
             while (partitions.stream().anyMatch(p -> consumer.position(p) < ends.get(p))) {
+                assertThat(System.nanoTime()).as("reading %s.dlq to its end", sourceTopic).isLessThan(deadline);
                 for (ConsumerRecord<String, String> record : consumer.poll(Duration.ofMillis(200))) {
                     if (value.equals(record.value())) {
                         copies++;
@@ -393,10 +430,40 @@ class DeadLetterOffsetIntegrationTest {
         return (nanos.get(retry) - nanos.get(retry - 1)) / 1e9;
     }
 
-    private static void await(BooleanSupplier condition, long timeoutMs) throws InterruptedException {
-        long deadline = System.currentTimeMillis() + timeoutMs;
-        while (!condition.getAsBoolean() && System.currentTimeMillis() < deadline) {
-            Thread.sleep(100);
+    /** Records which offsets each of the application's consumers fetched in one poll. */
+    public static class PollRecorder implements ConsumerInterceptor<String, String> {
+
+        static final List<Map<TopicPartition, List<Long>>> POLLS = new CopyOnWriteArrayList<>();
+
+        static List<Long> firstPollWith(String topic, int partition, long offset) {
+            TopicPartition key = new TopicPartition(topic, partition);
+            return POLLS.stream()
+                    .map(poll -> poll.getOrDefault(key, List.of()))
+                    .filter(offsets -> offsets.contains(offset))
+                    .findFirst()
+                    .orElse(List.of());
+        }
+
+        @Override
+        public ConsumerRecords<String, String> onConsume(ConsumerRecords<String, String> records) {
+            Map<TopicPartition, List<Long>> poll = new LinkedHashMap<>();
+            records.forEach(record -> poll
+                    .computeIfAbsent(new TopicPartition(record.topic(), record.partition()), p -> new ArrayList<>())
+                    .add(record.offset()));
+            POLLS.add(poll);
+            return records;
+        }
+
+        @Override
+        public void onCommit(Map<TopicPartition, OffsetAndMetadata> offsets) {
+        }
+
+        @Override
+        public void close() {
+        }
+
+        @Override
+        public void configure(Map<String, ?> configs) {
         }
     }
 }
