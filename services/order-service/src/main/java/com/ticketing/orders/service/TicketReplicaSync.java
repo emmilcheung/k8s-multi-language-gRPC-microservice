@@ -8,6 +8,7 @@ import io.grpc.Status;
 import io.micrometer.core.instrument.Counter;
 import io.micrometer.core.instrument.Gauge;
 import io.micrometer.core.instrument.MeterRegistry;
+import jakarta.annotation.PreDestroy;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.scheduling.annotation.Scheduled;
@@ -19,6 +20,9 @@ import java.time.OffsetDateTime;
 import java.time.ZoneOffset;
 import java.util.List;
 import java.util.UUID;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
  * Fills ticket copies from ticket-service's current state ({@code GetTicket}).
@@ -29,7 +33,8 @@ import java.util.UUID;
  * <p>A copy is unverified when its source version is unknown: a row from before
  * {@code ticket_version}, or one made at order placement while the lookup failed. Events are
  * not applied to it. It is filled at the next placement or event for the ticket, or by a
- * periodic pass, so it does not depend on either happening.
+ * periodic pass, so it does not depend on either happening. The pass can take long, so it has
+ * a thread of its own: the other scheduled jobs share one.
  *
  * <p>Never throws. A failed lookup is logged and counted
  * ({@code order.ticket_replica.lookup_failed}); an unverified copy stays unverified for the
@@ -47,6 +52,9 @@ public class TicketReplicaSync {
     private final TicketServiceClient ticketServiceClient;
 
     private final Counter lookupFailed;
+    private final ExecutorService passExecutor = Executors.newSingleThreadExecutor(
+            Thread.ofPlatform().name("ticket-replica-reconcile").daemon().factory());
+    private final AtomicBoolean passRunning = new AtomicBoolean();
 
     public TicketReplicaSync(OrderTicketRepository repository,
                              TicketServiceClient ticketServiceClient,
@@ -76,7 +84,29 @@ public class TicketReplicaSync {
         }
     }
 
+    /** Starts a pass unless one is still running. Returns at once. */
     @Scheduled(fixedDelayString = "${order.ticket-replica.reconcile-interval-ms:60000}")
+    public void startReconcilePass() {
+        if (!passRunning.compareAndSet(false, true)) {
+            return;
+        }
+        passExecutor.execute(() -> {
+            try {
+                reconcileUnverified();
+            } catch (Exception e) {
+                log.warn("Ticket copy pass failed, will retry on next schedule: {}", e.getMessage(), e);
+            } finally {
+                passRunning.set(false);
+            }
+        });
+    }
+
+    @PreDestroy
+    void stop() {
+        passExecutor.shutdownNow();
+    }
+
+    /** Reads every unverified copy from ticket-service once. */
     public void reconcileUnverified() {
         UUID after = new UUID(0, 0);
         int failures = 0;
@@ -86,6 +116,9 @@ public class TicketReplicaSync {
         do {
             page = repository.findUnverifiedIds(after, PAGE_SIZE);
             for (UUID ticketId : page) {
+                if (Thread.currentThread().isInterrupted()) {
+                    return; // shutting down
+                }
                 after = ticketId;
                 try {
                     fill(ticketId);
