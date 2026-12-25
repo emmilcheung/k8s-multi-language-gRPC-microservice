@@ -258,6 +258,18 @@ class TicketReplicaOrderingIntegrationTest {
     }
 
     @Test
+    void eventNewerThanTheCachedSnapshot_isAppliedAfterTheCopyIsFilled() {
+        UUID id = UUID.randomUUID();
+        repository.insertIfAbsent(id, "reserved", new BigDecimal("10.00"));
+        // ticket-service's cache can still answer with the state from before the update.
+        tickets.put(id, snapshot(id, 4, "cached", "40.00", OLD_START));
+
+        deliver(UPDATED, event(id, 5, "updated", "50.00", NEW_START));
+
+        assertCopy(id, "updated", "50.00", NEW_START);
+    }
+
+    @Test
     void failedLookup_isRetriedWithoutAnyEvent() {
         UUID id = UUID.randomUUID();
         placeOrder(id);

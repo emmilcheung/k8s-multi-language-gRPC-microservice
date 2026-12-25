@@ -67,13 +67,20 @@ public class TicketEventConsumer {
                     : null;
             int version = ticketVersion(data);
 
-            if (orderTicketRepository.applyIfNewer(ticketId, title, price, startsAt, version, false) == 1) {
+            boolean written =
+                    orderTicketRepository.applyIfNewer(ticketId, title, price, startsAt, version, false) == 1;
+            if (!written) {
+                // An unverified copy takes no events; fill it from ticket-service, then offer
+                // the event again. The snapshot can be cached and older than this event.
+                ticketReplicaSync.ensureVerified(ticketId);
+                written = orderTicketRepository.applyIfNewer(
+                        ticketId, title, price, startsAt, version, false) == 1;
+            }
+            if (written) {
                 log.info("Ticket replica written ticketId={} ticketVersion={}", ticketId, version);
             } else {
                 log.info("Ticket event not applied to replica ticketId={} ticketVersion={}",
                         ticketId, version);
-                // An unverified copy takes no events; fill it from ticket-service instead.
-                ticketReplicaSync.ensureVerified(ticketId);
             }
 
             ack.acknowledge();

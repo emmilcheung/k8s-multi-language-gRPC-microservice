@@ -115,9 +115,9 @@ src/
 
 - `ticket_version` is the ticket-service version the copy reflects. The copy only moves forward. The two ticket topics have no common order, so an event applies only if its `data.version` is higher. An event without a version is dead-lettered.
 - Every order placement reads the ticket with `GetTicket` (2 s deadline, outside the circuit breaker) before the order transaction. A failed read does not fail the order.
-- `ticket_version = 0` means unverified: a row from before the column, or a copy made while `GetTicket` failed. Events are never applied to it. `TicketReplicaSync` fills it from `GetTicket` at the next placement or event for the ticket, and by a pass every `order.ticket-replica.reconcile-interval-ms` (60 s).
+- `ticket_version = 0` means unverified: a row from before the column, or a copy made while `GetTicket` failed. Events are never applied to it. `TicketReplicaSync` fills it from `GetTicket` at the next placement or event for the ticket, and by a pass every `order.ticket-replica.reconcile-interval-ms` (60 s). After filling a row for an event, the consumer applies that event again, so a cached older snapshot does not replace it. The pass runs on its own thread; every other `@Scheduled` job shares one (no pool size is set), so do not put slow remote calls on it.
 - Watch `order.ticket_replica.unverified` (rows still unverified) and `order.ticket_replica.lookup_failed`. A ticket that ticket-service cannot return stays unverified, with a `WARN` on each pass.
-- ticket-service serves `GetTicket` from a cache (60 s hard TTL) that ticket updates invalidate. If an invalidation is lost, a row filled within that time can hold the previous state.
+- ticket-service serves `GetTicket` from a cache (60 s hard TTL). A load that began before an update can write the old state back after the invalidation, and an invalidation can be lost. An unverified row filled from such an entry holds the previous state if the update's event was already acknowledged (for example while the lookup failed, or by a pod from before `ticket_version`). It stays so until the next event for the ticket, or the next placement that reads a newer state.
 
 ### Refund amount
 
