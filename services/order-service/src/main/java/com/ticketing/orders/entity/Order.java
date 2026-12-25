@@ -83,6 +83,10 @@ public class Order {
     @Column(name = "cancel_reason", length = 40)
     private CancelReason cancelReason;
 
+    /** Amount payment-service charged, in minor units; null if not known. */
+    @Column(name = "captured_amount")
+    private Integer capturedAmount;
+
     @Version
     @Column(nullable = false)
     private int version;
@@ -103,6 +107,14 @@ public class Order {
     @PreUpdate
     void preUpdate() {
         this.updatedAt = OffsetDateTime.now();
+    }
+
+    public Integer getCapturedAmount() {
+        return capturedAmount;
+    }
+
+    public void setCapturedAmount(Integer capturedAmount) {
+        this.capturedAmount = capturedAmount;
     }
 
     // ── constructors ───────────────────────────────────────────────────────────

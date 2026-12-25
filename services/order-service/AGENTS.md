@@ -101,12 +101,35 @@ src/
 
 ### Consumer
 
-- Consumes: `payments.payment.captured`, `expiration.order.expired` (and any other domain events that affect the order lifecycle).
+- Consumes: `payments.payment.captured`, `payments.payment.initiated`, `payments.payment.failed`, `expiration.order.expiration_complete`, `tickets.ticket.created`, `tickets.ticket.updated`.
+- Ticket copy (`order_tickets`): see "Ticket copy" below.
 - Consumer group: `order-service`.
 - **Idempotent handlers** — the same message may arrive more than once. Check for existing state before processing.
 - Commit offsets after successful processing (ack mode `MANUAL_IMMEDIATE`, one record at a time). Acknowledge only after the database transaction has committed.
-- On failure: three retries after the first delivery, with back-off of 1, 2 and 4 s (`DefaultErrorHandler`), then route to `<original-topic>.dlq` (`KafkaConfig`; topics provisioned in `infra/helm/files/topics.yaml`). If the .dlq publish itself fails the record is not skipped: the consumer redelivers it and retries the cycle until the .dlq accepts it. Once the .dlq has accepted a record, its offset is committed. Never silently discard.
-- A `.dlq` can still contain duplicates (for example after a lost acknowledgement): deduplicate by original topic, partition and offset (`kafka_dlt-original-*` headers). During a rollback check both `<topic>.dlq` and `<topic>-dlt`, because the previous version dead-lettered to `-dlt`.
+- On failure: three retries after the first delivery, with back-off of 1, 2 and 4 s (`DefaultErrorHandler`), then route to `<original-topic>.dlq` (`KafkaConfig`; topics provisioned in `infra/helm/files/topics.yaml`). If the .dlq publish itself fails the record is not skipped: the consumer redelivers it and retries the cycle until the .dlq accepts it. Once the .dlq has accepted a record, its offset is committed. Never silently discard. A failing .dlq publish blocks its own partition, and the retries and publish waits run on the consumer thread, so they also delay the other partitions that the same consumer holds.
+- A `.dlq` can still contain duplicates: after a lost acknowledgement, or when the .dlq accepted a record but committing its offset failed and a rebalance or restart redelivers it. Deduplicate by original topic, partition and offset (`kafka_dlt-original-*` headers).
+- Only versions before PR #177 dead-lettered to `<topic>-dlt`. When rolling back to one of those, check both `<topic>.dlq` and `<topic>-dlt`.
+- Failed publishes (.dlq and outbox) are logged without the record's key or payload; keep it that way (`KafkaConfig`).
+
+### Ticket copy (`order_tickets`)
+
+- `ticket_version` is the ticket-service version the copy reflects. The copy only moves forward. The two ticket topics have no common order, so an event applies only if its `data.version` is higher. An event without a version is dead-lettered.
+- Every order placement reads the ticket with `GetTicket` (2 s deadline, outside the circuit breaker) before the order transaction. A failed read does not fail the order.
+- `ticket_version = 0` means unverified: a row from before the column, or a copy made while `GetTicket` failed. Events are never applied to it. `TicketReplicaSync` fills it from `GetTicket` at the next placement or event for the ticket, and by a pass every `order.ticket-replica.reconcile-interval-ms` (60 s). After filling a row for an event, the consumer applies that event again, so a cached older snapshot does not replace it. The pass runs on its own thread; every other `@Scheduled` job shares one (no pool size is set), so do not put slow remote calls on it.
+- Watch `order.ticket_replica.unverified` (rows still unverified) and `order.ticket_replica.lookup_failed`. A ticket that ticket-service cannot return stays unverified, with a `WARN` on each pass.
+- ticket-service serves `GetTicket` from a cache (60 s hard TTL). A load that began before an update can write the old state back after the invalidation, and an invalidation can be lost. An unverified row filled from such an entry holds the previous state if the update's event was already acknowledged (for example while the lookup failed, or by a pod from before `ticket_version`). It stays so until the next event for the ticket, or the next placement that reads a newer state.
+
+### Refund amount
+
+- `orders.captured_amount` is `data.amount` of `payments.payment.captured`, in minor units. `refundEligibility` returns it as `refundableAmount`; it is never worked out from ticket or seat prices.
+- It is null for orders completed before the column (or by an older pod during a rollout). They stay eligible; the amount is just not stated. A redelivered or replayed captured event fills it.
+
+### Rollout of V10 and V11
+
+1. Deploy. Flyway marks every existing ticket copy unverified. While old pods still run, do not replay ticket topics or reset the group's offsets: an old pod applies any event and does not move `ticket_version`, so it can regress a row that a new pod already filled.
+2. When no old pod is left, run `UPDATE order_tickets SET ticket_version = 0;` once. This makes every row be read again from ticket-service, including any an old pod overwrote.
+3. Wait until `SELECT count(*) FROM order_tickets WHERE ticket_version = 0;` is 0, and check the `WARN` log for tickets that cannot be read. Replaying ticket events is safe from step 2 on.
+4. Optional: fill `captured_amount` for older orders by replaying `payments.payment.captured` (as far as retention allows) or from payment-service's records.
 
 ### Producer (via transactional outbox)
 
@@ -174,6 +197,7 @@ Spring Boot reads from `application.yml` which maps to env vars. Startup fails i
 | `KAFKA_BOOTSTRAP_SERVERS` | Kafka broker list |
 | `TICKET_GRPC_HOST` | ticket-service gRPC host |
 | `TICKET_GRPC_PORT` | ticket-service gRPC port |
+| `ORDER_TICKET_REPLICA_RECONCILE_INTERVAL_MS` | How often unverified ticket copies are re-read (default 60000) |
 | `OTEL_EXPORTER_OTLP_ENDPOINT` | OTel Collector endpoint |
 | `SPRING_PROFILES_ACTIVE` | Spring profile (`local`, `prod`) |
 
