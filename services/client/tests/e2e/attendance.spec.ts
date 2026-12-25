@@ -160,6 +160,34 @@ async function waitForOrderComplete(
   );
 }
 
+/** Creates a general-admission event with one ticket and returns its id. */
+async function createSingleTicketEvent(page: Page, titlePrefix: string) {
+  await page.goto("/tickets/new");
+  await page
+    .getByRole("button", { name: /general admission/i })
+    .waitFor({ state: "visible", timeout: 5_000 });
+  await page.getByRole("button", { name: /general admission/i }).click();
+
+  await page.locator("#title").waitFor({ state: "visible", timeout: 5_000 });
+  await fillInput(page, "#title", `${titlePrefix} ${Date.now()}`);
+  await fillInput(page, "#price", "10.00");
+  await fillInput(page, "#startsAt", "2026-12-01T18:00");
+  await fillInput(page, "#quota", "1");
+  await fillInput(page, "#maxPerUser", "1");
+  await page
+    .locator("form", { has: page.locator("#title") })
+    .getByRole("button", { name: /create ticket/i })
+    .click();
+  await page.waitForURL((url) => !url.pathname.endsWith("/new"), {
+    timeout: 15_000,
+  });
+
+  // Extract UUID from /tickets/<uuid>
+  const ticketId = page.url().split("/tickets/")[1]!.split("/")[0]!;
+  expect(ticketId).toMatch(/^[0-9a-f-]{36}$/);
+  return ticketId;
+}
+
 // ---------------------------------------------------------------------------
 // Test
 // ---------------------------------------------------------------------------
@@ -182,29 +210,9 @@ test(
     await signup(page, organizerEmail);
     await createOrganizerAccount(page, `Attendance Org ${Date.now()}`);
 
-    await page.goto("/tickets/new");
-    await page
-      .getByRole("button", { name: /general admission/i })
-      .waitFor({ state: "visible", timeout: 5_000 });
-    await page.getByRole("button", { name: /general admission/i }).click();
-
-    await page.locator("#title").waitFor({ state: "visible", timeout: 5_000 });
-    await fillInput(page, "#title", `Attendance E2E ${Date.now()}`);
-    await fillInput(page, "#price", "10.00");
-    await fillInput(page, "#startsAt", "2026-12-01T18:00");
-    await fillInput(page, "#quota", "1");
-    await fillInput(page, "#maxPerUser", "1");
-    await page
-      .locator("form", { has: page.locator("#title") })
-      .getByRole("button", { name: /create ticket/i })
-      .click();
-    await page.waitForURL((url) => !url.pathname.endsWith("/new"), {
-      timeout: 15_000,
-    });
-
-    // Extract UUID from /tickets/<uuid>
-    const ticketId = page.url().split("/tickets/")[1]!.split("/")[0]!;
-    expect(ticketId).toMatch(/^[0-9a-f-]{36}$/);
+    const ticketId = await createSingleTicketEvent(page, "Attendance E2E");
+    // A second event of the same organizer, to scan the ticket at the wrong door.
+    const otherEventId = await createSingleTicketEvent(page, "Attendance Other Door");
 
     // Manual email fallback is policy-gated; enable it before purchase.
     await page.goto(`/organizer/events/${ticketId}/attendance`);
@@ -308,6 +316,18 @@ test(
     // Phase 4 — Organizer: scanner console check-in flow
     // ────────────────────────────────────────────────────────────────────────
     await signin(page, organizerEmail);
+
+    // The station for another event refuses the ticket and leaves it unused:
+    // the right door below still admits it.
+    expect(qrToken).toBeTruthy();
+    await page.goto(`/scan?eventId=${otherEventId}`);
+    await page.getByRole("button", { name: /enter token manually/i }).click();
+    await page.locator("#scanner-token").fill(qrToken!);
+    await page.getByRole("button", { name: /check in attendee/i }).click();
+    await expect(page.locator("aside").getByText(/^wrong event$/i)).toBeVisible({
+      timeout: 15_000,
+    });
+    await expect(page.getByRole("status")).toContainText(/different event/i);
 
     await page.goto(`/scan?eventId=${ticketId}`);
     await expect(page.getByRole("button", { name: /start camera scan/i })).toBeVisible({

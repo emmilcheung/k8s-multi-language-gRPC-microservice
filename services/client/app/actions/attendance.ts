@@ -5,42 +5,55 @@
 
 import type { ScannerRequest, ScannerResponse, ScannerResultClass } from "@/lib/types";
 import { executeMutation, executeQuery } from "@/lib/graphql/execute";
+import { ApiError } from "@/lib/api-error";
 import {
-  ValidateScanDocument,
-  RecordCheckinDocument,
+  CheckInScanDocument,
   RecordCheckinByUserIdDocument,
   UserLookupDocument,
 } from "@/lib/graphql/generated";
 
+const SCAN_OUTCOMES: Record<string, ScannerResultClass> = {
+  VALID: "valid",
+  ALREADY_USED: "already_used",
+  REVOKED: "revoked",
+  INVALID_SIGNATURE: "invalid_signature",
+  WRONG_EVENT: "wrong_event",
+  NOT_FOUND: "not_found",
+  POLICY_BLOCK: "policy_block",
+};
+
+// The attendance service checks the event and consumes the credential in one
+// call. Anything it does not answer with a known outcome is thrown, so the
+// scanner can never read it as an admission.
 export async function scanCheckIn(
   input: ScannerRequest
 ): Promise<ScannerResponse> {
-  // Step 1: validate the QR token to get ticketId and confirm it is unused.
-  const { validateScan: scan } = await executeMutation(ValidateScanDocument, {
-    token: input.token,
+  const { checkInScan } = await executeMutation(CheckInScanDocument, {
+    input: { token: input.token, eventId: input.eventId, deviceId: input.deviceId },
   });
 
-  if (!scan.valid) {
-    return {
-      result: (scan.reason ?? "invalid_signature") as ScannerResultClass,
-      eventId: scan.eventId ?? undefined,
-    };
+  const result = SCAN_OUTCOMES[checkInScan.outcome];
+  if (!result) {
+    throw new Error("Unrecognised check-in outcome.");
   }
-
-  if (!scan.ticketId) {
-    return { result: "invalid_signature" };
-  }
-
-  // Step 2: record the check-in with QR source.
-  const { recordCheckin: checkin } = await executeMutation(RecordCheckinDocument, {
-    input: { ticketId: scan.ticketId, source: "QR_SCAN" },
-  });
 
   return {
-    result: "valid",
-    credentialId: checkin.id,
-    eventId: checkin.eventId,
+    result,
+    eventId: input.eventId,
+    ...(checkInScan.credentialId ? { credentialId: checkInScan.credentialId } : {}),
+    ...(result === "valid" || result === "already_used" ? { status: "USED" as const } : {}),
   };
+}
+
+// A refusal the service states in words. Server Action errors are masked in
+// production builds, so these are returned as results for staff to read.
+function emailRefusal(error: unknown): ScannerResultClass | null {
+  if (!(error instanceof ApiError)) return null;
+  if (error.message === "forbidden: manual override disabled by organizer policy") {
+    return "policy_block";
+  }
+  const match = /^check-in failed: (already_used|not_found|revoked)$/.exec(error.message);
+  return match ? (match[1] as ScannerResultClass) : null;
 }
 
 export async function scanCheckInByEmail(input: {
@@ -54,13 +67,20 @@ export async function scanCheckInByEmail(input: {
     throw new Error("Buyer account not found for the provided email.");
   }
 
-  const { recordCheckinByUserId: checkin } = await executeMutation(
-    RecordCheckinByUserIdDocument,
-    { input: { eventId: input.eventId, userId: buyerUserId } }
-  );
+  try {
+    const { recordCheckinByUserId: checkin } = await executeMutation(
+      RecordCheckinByUserIdDocument,
+      { input: { eventId: input.eventId, userId: buyerUserId } }
+    );
 
-  return {
-    result: "valid",
-    eventId: checkin.eventId,
-  };
+    return {
+      result: "valid",
+      eventId: checkin.eventId,
+      status: "USED",
+    };
+  } catch (error) {
+    const refusal = emailRefusal(error);
+    if (!refusal) throw error;
+    return { result: refusal, eventId: input.eventId };
+  }
 }

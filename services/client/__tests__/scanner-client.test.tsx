@@ -92,4 +92,56 @@ describe("ScannerClient", () => {
       })
     );
   });
+
+  async function submitToken(user: ReturnType<typeof userEvent.setup>, value: string) {
+    const input = screen.getByLabelText(/qr token/i);
+    await user.clear(input);
+    await user.type(input, value);
+    await user.click(screen.getByRole("button", { name: /check in attendee|checking in/i }));
+  }
+
+  async function admitThenScanAgain() {
+    scanCheckInMock.mockReset();
+    scanCheckInMock.mockResolvedValueOnce({ result: "valid", status: "USED" });
+    const user = userEvent.setup();
+    render(<ScannerClient eventId="event-1" />);
+    await user.click(screen.getByRole("button", { name: /enter token manually/i }));
+    await submitToken(user, "first");
+    await waitFor(() => expect(screen.getByRole("status")).toHaveTextContent("ADMITTED"));
+    return user;
+  }
+
+  it("clears the previous admission as soon as the next scan starts", async () => {
+    const user = await admitThenScanAgain();
+    scanCheckInMock.mockReturnValueOnce(new Promise(() => {}));
+
+    await submitToken(user, "second");
+
+    expect(screen.getByRole("status")).toHaveTextContent("CHECKING");
+    expect(screen.queryByText("ADMITTED")).not.toBeInTheDocument();
+    expect(screen.queryByText("USED")).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /start camera scan/i })).toBeDisabled();
+  });
+
+  it("shows a failed request as not confirmed, never as admitted or ready", async () => {
+    const user = await admitThenScanAgain();
+    scanCheckInMock.mockRejectedValueOnce(new Error("fetch failed"));
+
+    await submitToken(user, "second");
+
+    await waitFor(() => expect(screen.getByRole("status")).toHaveTextContent("NOT CONFIRMED"));
+    expect(screen.getByRole("status")).toHaveTextContent(/do not admit/i);
+    expect(screen.queryByText("ADMITTED")).not.toBeInTheDocument();
+    expect(screen.queryByText("READY")).not.toBeInTheDocument();
+  });
+
+  it("tells staff a ticket is for a different event", async () => {
+    const user = await admitThenScanAgain();
+    scanCheckInMock.mockResolvedValueOnce({ result: "wrong_event" });
+
+    await submitToken(user, "second");
+
+    await waitFor(() => expect(screen.getByRole("status")).toHaveTextContent("WRONG EVENT"));
+    expect(screen.getByRole("status")).toHaveTextContent(/different event.*not been used/i);
+  });
 });
