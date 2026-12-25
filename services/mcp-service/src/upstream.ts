@@ -15,6 +15,8 @@ export type FailureCode =
   | 'IDEMPOTENCY_KEY_EXHAUSTED'
   | 'IDEMPOTENCY_KEY_REUSED'
   | 'NO_DEFAULT_PAYMENT_METHOD'
+  | 'SEATING_PLAN_IS_AUTO_ASSIGN'
+  | 'SEATING_PLAN_IS_MANUAL'
   | 'UPSTREAM_ERROR';
 
 const MESSAGES: Record<FailureCode, string> = {
@@ -34,6 +36,10 @@ const MESSAGES: Record<FailureCode, string> = {
     'This idempotency key was already used with different arguments. Use a new idempotencyKey for a different request.',
   NO_DEFAULT_PAYMENT_METHOD:
     'No default payment method is set. Ask the user to set one in Settings, or use pay_for_order with a savedPaymentMethodId from list_payment_methods.',
+  SEATING_PLAN_IS_AUTO_ASSIGN:
+    'This seating plan assigns seats automatically. Call create_seated_order with sectionId and quantity, not seatIds.',
+  SEATING_PLAN_IS_MANUAL:
+    'This seating plan requires choosing seats. Call create_seated_order with seatIds, not sectionId and quantity.',
   UPSTREAM_ERROR: 'The platform had an internal error. Try again later.',
 };
 

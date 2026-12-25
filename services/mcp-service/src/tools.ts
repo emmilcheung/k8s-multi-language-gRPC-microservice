@@ -146,6 +146,32 @@ const creates = {
 };
 const destructive = { destructiveHint: true, idempotentHint: true };
 
+/**
+ * After order-service refused a seated order as invalid, returns the failure
+ * that names the shape the plan needs, or undefined when the plan's assignment
+ * mode is not the reason. Only the mode value is read from the plan; no
+ * upstream text reaches the result.
+ */
+async function seatingModeMismatch(
+  env: Env,
+  seatingPlanId: string,
+  sentSeatIds: boolean,
+): Promise<ToolFailure | undefined> {
+  let mode: unknown;
+  try {
+    const plan = await get(env, `/api/seating-plans/${seg(seatingPlanId)}`);
+    mode = (plan as { assignmentMode?: unknown } | null)?.assignmentMode;
+  } catch {
+    // The refusal is still the answer if the plan cannot be read.
+    return undefined;
+  }
+  if (mode === 'auto' && sentSeatIds)
+    return new ToolFailure('SEATING_PLAN_IS_AUTO_ASSIGN');
+  if (mode === 'manual' && !sentSeatIds)
+    return new ToolFailure('SEATING_PLAN_IS_MANUAL');
+  return undefined;
+}
+
 /** Order plus whether this was an idempotent replay of an earlier identical call. */
 const created = (res: UpstreamResponse): Record<string, unknown> => ({
   ...asObject(res.data),
@@ -258,7 +284,7 @@ const TOOLS = [
   defineTool({
     name: 'create_seated_order',
     description:
-      'Reserve specific seats (seatIds) or auto-assign seats from a section (sectionId + quantity) for a seated event. seatingPlanId comes from get_event. Payment is a separate step. Safe to retry: identical arguments within about 15 minutes return the existing order (replayed: true) instead of creating another. If the replayed order is CANCELLED or EXPIRED, or you deliberately want another identical order, pass a new idempotencyKey.',
+      'Reserve specific seats (seatIds) or auto-assign seats from a section (sectionId + quantity) for a seated event. The seating plan decides which: get_event ticketType SEATED_MANUAL takes seatIds, SEATED_AUTO takes sectionId + quantity. seatingPlanId comes from get_event. Payment is a separate step. Safe to retry: identical arguments within about 15 minutes return the existing order (replayed: true) instead of creating another. If the replayed order is CANCELLED or EXPIRED, or you deliberately want another identical order, pass a new idempotencyKey.',
     input: z
       .object({
         ticketId: uuid('The ticket/event ID'),
@@ -308,15 +334,27 @@ const TOOLS = [
       const body = seatIds
         ? { ticketId, planId: seatingPlanId, seatIds, quantity: seatIds.length }
         : { ticketId, planId: seatingPlanId, sectionId, quantity };
-      return created(
-        await env.send({
-          method: 'POST',
-          path: '/api/orders/seated',
-          body,
-          idempotencyKey:
-            key ?? deriveIdempotencyKey(env.sub, 'create_seated_order', body),
-        }),
-      );
+      try {
+        return created(
+          await env.send({
+            method: 'POST',
+            path: '/api/orders/seated',
+            body,
+            idempotencyKey:
+              key ?? deriveIdempotencyKey(env.sub, 'create_seated_order', body),
+          }),
+        );
+      } catch (err) {
+        if (err instanceof ToolFailure && err.code === 'INVALID_REQUEST') {
+          const mismatch = await seatingModeMismatch(
+            env,
+            seatingPlanId,
+            seatIds !== undefined,
+          );
+          if (mismatch) throw mismatch;
+        }
+        throw err;
+      }
     },
   }),
   defineTool({
