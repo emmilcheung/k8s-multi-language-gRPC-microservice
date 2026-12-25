@@ -66,6 +66,29 @@ enum CheckinSource {
   USER_ID_LOOKUP
 }
 
+enum ScanCheckInOutcome {
+  VALID
+  ALREADY_USED
+  REVOKED
+  INVALID_SIGNATURE
+  WRONG_EVENT
+  NOT_FOUND
+  POLICY_BLOCK
+}
+
+# credentialId is set only when the token names a pass of the station's event.
+type ScanCheckInResult {
+  outcome: ScanCheckInOutcome!
+  credentialId: ID
+}
+
+# eventId is the event the scanning station is admitting for.
+input CheckInScanInput {
+  token: String!
+  eventId: ID!
+  deviceId: String!
+}
+
 input UpdateAttendancePolicyInput {
   requireQrForEntry: Boolean
   allowManualOverride: Boolean
@@ -105,6 +128,9 @@ type Query {
 type Mutation {
   updateAttendancePolicy(eventId: ID!, input: UpdateAttendancePolicyInput!): AttendancePolicy!
   validateScan(token: String!): ScanValidationResult!
+  # Admit the holder of a QR token at one event. The event match and the
+  # admission happen together: a token for another event changes nothing.
+  checkInScan(input: CheckInScanInput!): ScanCheckInResult!
   recordCheckin(input: RecordCheckinInput!): EventCheckin!
   recordCheckinByUserId(input: RecordCheckinByUserIdInput!): EventCheckin!
   transferAdmissionCredential(input: TransferAdmissionCredentialInput!): TransferResult!

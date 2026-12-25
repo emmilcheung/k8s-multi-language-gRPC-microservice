@@ -81,6 +81,7 @@ type ComplexityRoot struct {
 
 	Mutation struct {
 		AcceptTransfer              func(childComplexity int, pendingTransferID string) int
+		CheckInScan                 func(childComplexity int, input CheckInScanInput) int
 		RecallTransfer              func(childComplexity int, credentialID string) int
 		RecordCheckin               func(childComplexity int, input RecordCheckinInput) int
 		RecordCheckinByUserID       func(childComplexity int, input RecordCheckinByUserIDInput) int
@@ -96,6 +97,11 @@ type ComplexityRoot struct {
 		EventCheckins      func(childComplexity int, eventID string, first *int, after *string) int
 		__resolve__service func(childComplexity int) int
 		__resolve_entities func(childComplexity int, representations []map[string]any) int
+	}
+
+	ScanCheckInResult struct {
+		CredentialID func(childComplexity int) int
+		Outcome      func(childComplexity int) int
 	}
 
 	ScanValidationResult struct {
@@ -122,6 +128,7 @@ type EntityResolver interface {
 type MutationResolver interface {
 	UpdateAttendancePolicy(ctx context.Context, eventID string, input UpdateAttendancePolicyInput) (*AttendancePolicy, error)
 	ValidateScan(ctx context.Context, token string) (*ScanValidationResult, error)
+	CheckInScan(ctx context.Context, input CheckInScanInput) (*ScanCheckInResult, error)
 	RecordCheckin(ctx context.Context, input RecordCheckinInput) (*EventCheckin, error)
 	RecordCheckinByUserID(ctx context.Context, input RecordCheckinByUserIDInput) (*EventCheckin, error)
 	TransferAdmissionCredential(ctx context.Context, input TransferAdmissionCredentialInput) (*TransferResult, error)
@@ -326,6 +333,17 @@ func (e *executableSchema) Complexity(ctx context.Context, typeName, field strin
 		}
 
 		return e.ComplexityRoot.Mutation.AcceptTransfer(childComplexity, args["pendingTransferId"].(string)), true
+	case "Mutation.checkInScan":
+		if e.ComplexityRoot.Mutation.CheckInScan == nil {
+			break
+		}
+
+		args, err := ec.field_Mutation_checkInScan_args(ctx, rawArgs)
+		if err != nil {
+			return 0, false
+		}
+
+		return e.ComplexityRoot.Mutation.CheckInScan(childComplexity, args["input"].(CheckInScanInput)), true
 	case "Mutation.recallTransfer":
 		if e.ComplexityRoot.Mutation.RecallTransfer == nil {
 			break
@@ -456,6 +474,19 @@ func (e *executableSchema) Complexity(ctx context.Context, typeName, field strin
 
 		return e.ComplexityRoot.Query.__resolve_entities(childComplexity, args["representations"].([]map[string]any)), true
 
+	case "ScanCheckInResult.credentialId":
+		if e.ComplexityRoot.ScanCheckInResult.CredentialID == nil {
+			break
+		}
+
+		return e.ComplexityRoot.ScanCheckInResult.CredentialID(childComplexity), true
+	case "ScanCheckInResult.outcome":
+		if e.ComplexityRoot.ScanCheckInResult.Outcome == nil {
+			break
+		}
+
+		return e.ComplexityRoot.ScanCheckInResult.Outcome(childComplexity), true
+
 	case "ScanValidationResult.eventId":
 		if e.ComplexityRoot.ScanValidationResult.EventID == nil {
 			break
@@ -515,6 +546,7 @@ func (e *executableSchema) Exec(ctx context.Context) graphql.ResponseHandler {
 	opCtx := graphql.GetOperationContext(ctx)
 	ec := newExecutionContext(opCtx, e, make(chan graphql.DeferredResult))
 	inputUnmarshalMap := graphql.BuildUnmarshalerMap(
+		ec.unmarshalInputCheckInScanInput,
 		ec.unmarshalInputRecordCheckinByUserIdInput,
 		ec.unmarshalInputRecordCheckinInput,
 		ec.unmarshalInputTransferAdmissionCredentialInput,
@@ -756,6 +788,16 @@ func (ec *executionContext) childFields_EventCheckin(ctx context.Context, field 
 	return nil, fmt.Errorf("no field named %q was found under type EventCheckin", field.Name)
 }
 
+func (ec *executionContext) childFields_ScanCheckInResult(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
+	switch field.Name {
+	case "outcome":
+		return ec.fieldContext_ScanCheckInResult_outcome(ctx, field)
+	case "credentialId":
+		return ec.fieldContext_ScanCheckInResult_credentialId(ctx, field)
+	}
+	return nil, fmt.Errorf("no field named %q was found under type ScanCheckInResult", field.Name)
+}
+
 func (ec *executionContext) childFields_ScanValidationResult(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
 	switch field.Name {
 	case "valid":
@@ -931,6 +973,20 @@ func (ec *executionContext) field_Mutation_acceptTransfer_args(ctx context.Conte
 		return nil, err
 	}
 	args["pendingTransferId"] = arg0
+	return args, nil
+}
+
+func (ec *executionContext) field_Mutation_checkInScan_args(ctx context.Context, rawArgs map[string]any) (map[string]any, error) {
+	var err error
+	args := map[string]any{}
+	arg0, err := graphql.ProcessArgField(ctx, rawArgs, "input",
+		func(ctx context.Context, v any) (CheckInScanInput, error) {
+			return ec.unmarshalNCheckInScanInput2githubᚗcomᚋacmeᚋattendanceᚑserviceᚋinternalᚋgraphqlᚐCheckInScanInput(ctx, v)
+		})
+	if err != nil {
+		return nil, err
+	}
+	args["input"] = arg0
 	return args, nil
 }
 
@@ -1905,6 +1961,50 @@ func (ec *executionContext) fieldContext_Mutation_validateScan(ctx context.Conte
 	return fc, nil
 }
 
+func (ec *executionContext) _Mutation_checkInScan(ctx context.Context, field graphql.CollectedField) (ret graphql.Marshaler) {
+	return graphql.ResolveField(
+		ctx,
+		ec.OperationContext,
+		field,
+		func(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
+			return ec.fieldContext_Mutation_checkInScan(ctx, field)
+		},
+		func(ctx context.Context) (any, error) {
+			fc := graphql.GetFieldContext(ctx)
+			return ec.Resolvers.Mutation().CheckInScan(ctx, fc.Args["input"].(CheckInScanInput))
+		},
+		nil,
+		func(ctx context.Context, selections ast.SelectionSet, v *ScanCheckInResult) graphql.Marshaler {
+			return ec.marshalNScanCheckInResult2ᚖgithubᚗcomᚋacmeᚋattendanceᚑserviceᚋinternalᚋgraphqlᚐScanCheckInResult(ctx, selections, v)
+		},
+		true,
+		true,
+	)
+}
+func (ec *executionContext) fieldContext_Mutation_checkInScan(ctx context.Context, field graphql.CollectedField) (fc *graphql.FieldContext, err error) {
+	fc = &graphql.FieldContext{
+		Object:     "Mutation",
+		Field:      field,
+		IsMethod:   true,
+		IsResolver: true,
+		Child: func(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
+			return ec.childFields_ScanCheckInResult(ctx, field)
+		},
+	}
+	defer func() {
+		if r := recover(); r != nil {
+			err = ec.Recover(ctx, r)
+			ec.Error(ctx, err)
+		}
+	}()
+	ctx = graphql.WithFieldContext(ctx, fc)
+	if fc.Args, err = ec.field_Mutation_checkInScan_args(ctx, field.ArgumentMap(ec.Variables)); err != nil {
+		ec.Error(ctx, err)
+		return fc, err
+	}
+	return fc, nil
+}
+
 func (ec *executionContext) _Mutation_recordCheckin(ctx context.Context, field graphql.CollectedField) (ret graphql.Marshaler) {
 	return graphql.ResolveField(
 		ctx,
@@ -2451,6 +2551,52 @@ func (ec *executionContext) fieldContext_Query___schema(_ context.Context, field
 		},
 	}
 	return fc, nil
+}
+
+func (ec *executionContext) _ScanCheckInResult_outcome(ctx context.Context, field graphql.CollectedField, obj *ScanCheckInResult) (ret graphql.Marshaler) {
+	return graphql.ResolveField(
+		ctx,
+		ec.OperationContext,
+		field,
+		func(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
+			return ec.fieldContext_ScanCheckInResult_outcome(ctx, field)
+		},
+		func(ctx context.Context) (any, error) {
+			return obj.Outcome, nil
+		},
+		nil,
+		func(ctx context.Context, selections ast.SelectionSet, v ScanCheckInOutcome) graphql.Marshaler {
+			return ec.marshalNScanCheckInOutcome2githubᚗcomᚋacmeᚋattendanceᚑserviceᚋinternalᚋgraphqlᚐScanCheckInOutcome(ctx, selections, v)
+		},
+		true,
+		true,
+	)
+}
+func (ec *executionContext) fieldContext_ScanCheckInResult_outcome(_ context.Context, field graphql.CollectedField) (fc *graphql.FieldContext, err error) {
+	return graphql.NewScalarFieldContext("ScanCheckInResult", field, false, false, errors.New("field of type ScanCheckInOutcome does not have child fields"))
+}
+
+func (ec *executionContext) _ScanCheckInResult_credentialId(ctx context.Context, field graphql.CollectedField, obj *ScanCheckInResult) (ret graphql.Marshaler) {
+	return graphql.ResolveField(
+		ctx,
+		ec.OperationContext,
+		field,
+		func(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
+			return ec.fieldContext_ScanCheckInResult_credentialId(ctx, field)
+		},
+		func(ctx context.Context) (any, error) {
+			return obj.CredentialID, nil
+		},
+		nil,
+		func(ctx context.Context, selections ast.SelectionSet, v *string) graphql.Marshaler {
+			return ec.marshalOID2ᚖstring(ctx, selections, v)
+		},
+		true,
+		false,
+	)
+}
+func (ec *executionContext) fieldContext_ScanCheckInResult_credentialId(_ context.Context, field graphql.CollectedField) (fc *graphql.FieldContext, err error) {
+	return graphql.NewScalarFieldContext("ScanCheckInResult", field, false, false, errors.New("field of type ID does not have child fields"))
 }
 
 func (ec *executionContext) _ScanValidationResult_valid(ctx context.Context, field graphql.CollectedField, obj *ScanValidationResult) (ret graphql.Marshaler) {
@@ -3705,6 +3851,50 @@ func (ec *executionContext) fieldContext___Type_isOneOf(_ context.Context, field
 
 // region    **************************** input.gotpl *****************************
 
+func (ec *executionContext) unmarshalInputCheckInScanInput(ctx context.Context, obj any) (CheckInScanInput, error) {
+	var it CheckInScanInput
+	if obj == nil {
+		return it, nil
+	}
+
+	asMap := map[string]any{}
+	for k, v := range obj.(map[string]any) {
+		asMap[k] = v
+	}
+
+	fieldsInOrder := [...]string{"token", "eventId", "deviceId"}
+	for _, k := range fieldsInOrder {
+		v, ok := asMap[k]
+		if !ok {
+			continue
+		}
+		switch k {
+		case "token":
+			ctx := graphql.WithPathContext(ctx, graphql.NewPathWithField("token"))
+			data, err := ec.unmarshalNString2string(ctx, v)
+			if err != nil {
+				return it, err
+			}
+			it.Token = data
+		case "eventId":
+			ctx := graphql.WithPathContext(ctx, graphql.NewPathWithField("eventId"))
+			data, err := ec.unmarshalNID2string(ctx, v)
+			if err != nil {
+				return it, err
+			}
+			it.EventID = data
+		case "deviceId":
+			ctx := graphql.WithPathContext(ctx, graphql.NewPathWithField("deviceId"))
+			data, err := ec.unmarshalNString2string(ctx, v)
+			if err != nil {
+				return it, err
+			}
+			it.DeviceID = data
+		}
+	}
+	return it, nil
+}
+
 func (ec *executionContext) unmarshalInputRecordCheckinByUserIdInput(ctx context.Context, obj any) (RecordCheckinByUserIDInput, error) {
 	var it RecordCheckinByUserIDInput
 	if obj == nil {
@@ -4224,6 +4414,13 @@ func (ec *executionContext) _Mutation(ctx context.Context, sel ast.SelectionSet)
 			if out.Values[i] == graphql.Null {
 				out.Invalids++
 			}
+		case "checkInScan":
+			out.Values[i] = ec.OperationContext.RootResolverMiddleware(innerCtx, func(ctx context.Context) (res graphql.Marshaler) {
+				return ec._Mutation_checkInScan(ctx, field)
+			})
+			if out.Values[i] == graphql.Null {
+				out.Invalids++
+			}
 		case "recordCheckin":
 			out.Values[i] = ec.OperationContext.RootResolverMiddleware(innerCtx, func(ctx context.Context) (res graphql.Marshaler) {
 				return ec._Mutation_recordCheckin(ctx, field)
@@ -4432,6 +4629,47 @@ func (ec *executionContext) _Query(ctx context.Context, sel ast.SelectionSet) gr
 			out.Values[i] = ec.OperationContext.RootResolverMiddleware(innerCtx, func(ctx context.Context) (res graphql.Marshaler) {
 				return ec._Query___schema(ctx, field)
 			})
+		default:
+			panic("unknown field " + strconv.Quote(field.Name))
+		}
+	}
+	out.Dispatch(ctx)
+	if out.Invalids > 0 {
+		return graphql.Null
+	}
+
+	atomic.AddInt32(&ec.Deferred, int32(min(len(deferred), math.MaxInt32)))
+
+	for label, dfs := range deferred {
+		ec.ProcessDeferredGroup(graphql.DeferredGroup{
+			Label:    label,
+			Path:     graphql.GetPath(ctx),
+			FieldSet: dfs,
+			Context:  ctx,
+		})
+	}
+
+	return out
+}
+
+var scanCheckInResultImplementors = []string{"ScanCheckInResult"}
+
+func (ec *executionContext) _ScanCheckInResult(ctx context.Context, sel ast.SelectionSet, obj *ScanCheckInResult) graphql.Marshaler {
+	fields := graphql.CollectFields(ec.OperationContext, sel, scanCheckInResultImplementors)
+
+	out := graphql.NewFieldSet(fields)
+	deferred := make(map[string]*graphql.FieldSet)
+	for i, field := range fields {
+		switch field.Name {
+		case "__typename":
+			out.Values[i] = graphql.MarshalString("ScanCheckInResult")
+		case "outcome":
+			out.Values[i] = ec._ScanCheckInResult_outcome(ctx, field, obj)
+			if out.Values[i] == graphql.Null {
+				out.Invalids++
+			}
+		case "credentialId":
+			out.Values[i] = ec._ScanCheckInResult_credentialId(ctx, field, obj)
 		default:
 			panic("unknown field " + strconv.Quote(field.Name))
 		}
@@ -4961,6 +5199,11 @@ func (ec *executionContext) marshalNBoolean2bool(ctx context.Context, sel ast.Se
 	return res
 }
 
+func (ec *executionContext) unmarshalNCheckInScanInput2githubᚗcomᚋacmeᚋattendanceᚑserviceᚋinternalᚋgraphqlᚐCheckInScanInput(ctx context.Context, v any) (CheckInScanInput, error) {
+	res, err := ec.unmarshalInputCheckInScanInput(ctx, v)
+	return res, graphql.ErrorOnPath(ctx, err)
+}
+
 func (ec *executionContext) unmarshalNCheckinSource2githubᚗcomᚋacmeᚋattendanceᚑserviceᚋinternalᚋgraphqlᚐCheckinSource(ctx context.Context, v any) (CheckinSource, error) {
 	var res CheckinSource
 	err := res.UnmarshalGQL(v)
@@ -5067,6 +5310,30 @@ func (ec *executionContext) unmarshalNRecordCheckinByUserIdInput2githubᚗcomᚋ
 func (ec *executionContext) unmarshalNRecordCheckinInput2githubᚗcomᚋacmeᚋattendanceᚑserviceᚋinternalᚋgraphqlᚐRecordCheckinInput(ctx context.Context, v any) (RecordCheckinInput, error) {
 	res, err := ec.unmarshalInputRecordCheckinInput(ctx, v)
 	return res, graphql.ErrorOnPath(ctx, err)
+}
+
+func (ec *executionContext) unmarshalNScanCheckInOutcome2githubᚗcomᚋacmeᚋattendanceᚑserviceᚋinternalᚋgraphqlᚐScanCheckInOutcome(ctx context.Context, v any) (ScanCheckInOutcome, error) {
+	var res ScanCheckInOutcome
+	err := res.UnmarshalGQL(v)
+	return res, graphql.ErrorOnPath(ctx, err)
+}
+
+func (ec *executionContext) marshalNScanCheckInOutcome2githubᚗcomᚋacmeᚋattendanceᚑserviceᚋinternalᚋgraphqlᚐScanCheckInOutcome(ctx context.Context, sel ast.SelectionSet, v ScanCheckInOutcome) graphql.Marshaler {
+	return v
+}
+
+func (ec *executionContext) marshalNScanCheckInResult2githubᚗcomᚋacmeᚋattendanceᚑserviceᚋinternalᚋgraphqlᚐScanCheckInResult(ctx context.Context, sel ast.SelectionSet, v ScanCheckInResult) graphql.Marshaler {
+	return ec._ScanCheckInResult(ctx, sel, &v)
+}
+
+func (ec *executionContext) marshalNScanCheckInResult2ᚖgithubᚗcomᚋacmeᚋattendanceᚑserviceᚋinternalᚋgraphqlᚐScanCheckInResult(ctx context.Context, sel ast.SelectionSet, v *ScanCheckInResult) graphql.Marshaler {
+	if v == nil {
+		if !graphql.HasFieldError(ctx, graphql.GetFieldContext(ctx)) {
+			graphql.AddErrorf(ctx, "the requested element is null which the schema does not allow")
+		}
+		return graphql.Null
+	}
+	return ec._ScanCheckInResult(ctx, sel, v)
 }
 
 func (ec *executionContext) marshalNScanValidationResult2githubᚗcomᚋacmeᚋattendanceᚑserviceᚋinternalᚋgraphqlᚐScanValidationResult(ctx context.Context, sel ast.SelectionSet, v ScanValidationResult) graphql.Marshaler {

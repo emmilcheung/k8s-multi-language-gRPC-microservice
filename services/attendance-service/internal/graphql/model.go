@@ -38,6 +38,12 @@ type AttendanceSummary struct {
 	TotalCheckedIn int    `json:"totalCheckedIn"`
 }
 
+type CheckInScanInput struct {
+	Token    string `json:"token"`
+	EventID  string `json:"eventId"`
+	DeviceID string `json:"deviceId"`
+}
+
 type EventCheckin struct {
 	ID          string        `json:"id"`
 	EventID     string        `json:"eventId"`
@@ -62,6 +68,11 @@ type RecordCheckinByUserIDInput struct {
 type RecordCheckinInput struct {
 	TicketID string        `json:"ticketId"`
 	Source   CheckinSource `json:"source"`
+}
+
+type ScanCheckInResult struct {
+	Outcome      ScanCheckInOutcome `json:"outcome"`
+	CredentialID *string            `json:"credentialId,omitempty"`
 }
 
 type ScanValidationResult struct {
@@ -198,6 +209,71 @@ func (e *CredentialStatus) UnmarshalJSON(b []byte) error {
 }
 
 func (e CredentialStatus) MarshalJSON() ([]byte, error) {
+	var buf bytes.Buffer
+	e.MarshalGQL(&buf)
+	return buf.Bytes(), nil
+}
+
+type ScanCheckInOutcome string
+
+const (
+	ScanCheckInOutcomeValid            ScanCheckInOutcome = "VALID"
+	ScanCheckInOutcomeAlreadyUsed      ScanCheckInOutcome = "ALREADY_USED"
+	ScanCheckInOutcomeRevoked          ScanCheckInOutcome = "REVOKED"
+	ScanCheckInOutcomeInvalidSignature ScanCheckInOutcome = "INVALID_SIGNATURE"
+	ScanCheckInOutcomeWrongEvent       ScanCheckInOutcome = "WRONG_EVENT"
+	ScanCheckInOutcomeNotFound         ScanCheckInOutcome = "NOT_FOUND"
+	ScanCheckInOutcomePolicyBlock      ScanCheckInOutcome = "POLICY_BLOCK"
+)
+
+var AllScanCheckInOutcome = []ScanCheckInOutcome{
+	ScanCheckInOutcomeValid,
+	ScanCheckInOutcomeAlreadyUsed,
+	ScanCheckInOutcomeRevoked,
+	ScanCheckInOutcomeInvalidSignature,
+	ScanCheckInOutcomeWrongEvent,
+	ScanCheckInOutcomeNotFound,
+	ScanCheckInOutcomePolicyBlock,
+}
+
+func (e ScanCheckInOutcome) IsValid() bool {
+	switch e {
+	case ScanCheckInOutcomeValid, ScanCheckInOutcomeAlreadyUsed, ScanCheckInOutcomeRevoked, ScanCheckInOutcomeInvalidSignature, ScanCheckInOutcomeWrongEvent, ScanCheckInOutcomeNotFound, ScanCheckInOutcomePolicyBlock:
+		return true
+	}
+	return false
+}
+
+func (e ScanCheckInOutcome) String() string {
+	return string(e)
+}
+
+func (e *ScanCheckInOutcome) UnmarshalGQL(v any) error {
+	str, ok := v.(string)
+	if !ok {
+		return fmt.Errorf("enums must be strings")
+	}
+
+	*e = ScanCheckInOutcome(str)
+	if !e.IsValid() {
+		return fmt.Errorf("%s is not a valid ScanCheckInOutcome", str)
+	}
+	return nil
+}
+
+func (e ScanCheckInOutcome) MarshalGQL(w io.Writer) {
+	fmt.Fprint(w, strconv.Quote(e.String()))
+}
+
+func (e *ScanCheckInOutcome) UnmarshalJSON(b []byte) error {
+	s, err := strconv.Unquote(string(b))
+	if err != nil {
+		return err
+	}
+	return e.UnmarshalGQL(s)
+}
+
+func (e ScanCheckInOutcome) MarshalJSON() ([]byte, error) {
 	var buf bytes.Buffer
 	e.MarshalGQL(&buf)
 	return buf.Bytes(), nil

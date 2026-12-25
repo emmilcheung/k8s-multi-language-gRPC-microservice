@@ -101,6 +101,46 @@ func (r *mutationResolver) ValidateScan(ctx context.Context, token string) (*Sca
 	return result, nil
 }
 
+// CheckInScan is the resolver for the checkInScan field.
+func (r *mutationResolver) CheckInScan(ctx context.Context, input CheckInScanInput) (*ScanCheckInResult, error) {
+	scannerUserID := userIDFromContext(ctx)
+	if scannerUserID == "" {
+		return nil, fmt.Errorf("unauthorized: scanner identity required")
+	}
+	parsedEventID, err := uuid.Parse(input.EventID)
+	if err != nil {
+		return nil, fmt.Errorf("invalid input: eventId must be a UUID")
+	}
+	eventID := parsedEventID.String()
+	token := strings.TrimSpace(input.Token)
+	if token == "" || len(token) > maxScanTokenLength {
+		return nil, fmt.Errorf("invalid input: token is required and at most %d characters", maxScanTokenLength)
+	}
+	deviceID := strings.TrimSpace(input.DeviceID)
+	if deviceID == "" || len(deviceID) > maxDeviceIDLength {
+		return nil, fmt.Errorf("invalid input: deviceId is required and at most %d characters", maxDeviceIDLength)
+	}
+	if _, _, err := r.authorizeEvent(ctx, service.PermAttendanceScan, eventID, scannerUserID); err != nil {
+		return nil, err
+	}
+
+	// Same rule as the REST scanner and the scanner page: QR admission must be
+	// enabled for the event. No policy row means it is not.
+	policy, err := r.Svc.GetAttendancePolicy(ctx, eventID)
+	if err != nil && !errors.Is(err, repository.ErrNotFound) {
+		return nil, err
+	}
+	if err != nil || policy == nil || !policy.RequireQRForEntry {
+		return &ScanCheckInResult{Outcome: ScanCheckInOutcomePolicyBlock}, nil
+	}
+
+	outcome, err := r.ScanSvc.CheckIn(ctx, token, eventID, scannerUserID, deviceID, nil)
+	if err != nil {
+		return nil, err
+	}
+	return mapScanCheckIn(outcome)
+}
+
 // RecordCheckin is the resolver for the recordCheckin field.
 func (r *mutationResolver) RecordCheckin(ctx context.Context, input RecordCheckinInput) (*EventCheckin, error) {
 	scannerUserID := userIDFromContext(ctx)
@@ -109,6 +149,11 @@ func (r *mutationResolver) RecordCheckin(ctx context.Context, input RecordChecki
 	}
 	if input.Source == CheckinSourceUserIDLookup {
 		return nil, fmt.Errorf("invalid source USER_ID_LOOKUP for recordCheckin; use recordCheckinByUserId")
+	}
+	// This mutation names neither the scanned token nor the station's event, so
+	// it cannot tell a QR for another event apart. Refuse instead of admitting.
+	if input.Source == CheckinSourceQRScan {
+		return nil, fmt.Errorf("invalid source QR_SCAN for recordCheckin; use checkInScan with the station's eventId")
 	}
 
 	// Look up the credential to get eventId and buyerUserId.
