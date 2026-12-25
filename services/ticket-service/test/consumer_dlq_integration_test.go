@@ -102,8 +102,8 @@ func TestOrderConsumer_FailedMessageRoutedToDLQ(t *testing.T) {
 	payload, err := json.Marshal(map[string]interface{}{
 		"type": "orders.order.created",
 		"data": map[string]string{
-			"orderId":  "order-dlq-test-001",
-			"ticketId": "ticket-dlq-test-001",
+			"orderId":  "fb9e6a25-c4f0-57c0-b8ed-bdc761b34d98",
+			"ticketId": "8a98a2ef-2c45-556d-a269-2dedb07513d1",
 		},
 	})
 	require.NoError(t, err)
@@ -112,7 +112,7 @@ func TestOrderConsumer_FailedMessageRoutedToDLQ(t *testing.T) {
 	deliveryChan := make(chan confluent.Event, 1)
 	require.NoError(t, rawProducer.Produce(&confluent.Message{
 		TopicPartition: confluent.TopicPartition{Topic: &topic, Partition: confluent.PartitionAny},
-		Key:            []byte("order-dlq-test-001"),
+		Key:            []byte("fb9e6a25-c4f0-57c0-b8ed-bdc761b34d98"),
 		Value:          payload,
 	}, deliveryChan))
 	e := <-deliveryChan
@@ -155,7 +155,7 @@ func TestOrderConsumer_FailedMessageRoutedToDLQ(t *testing.T) {
 
 	require.NotNil(t, dlqMsg, "expected message to appear on DLQ topic %q within 30 seconds", dlqTopic)
 	assert.Equal(t, payload, dlqMsg.Value, "DLQ message payload should be the original unmodified bytes")
-	assert.Equal(t, []byte("order-dlq-test-001"), dlqMsg.Key, "DLQ message key should match original")
+	assert.Equal(t, []byte("fb9e6a25-c4f0-57c0-b8ed-bdc761b34d98"), dlqMsg.Key, "DLQ message key should match original")
 
 	// Verify the DLQ headers contain error context.
 	var foundSourceHeader, foundErrorHeader bool

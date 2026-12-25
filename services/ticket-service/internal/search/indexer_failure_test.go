@@ -87,7 +87,7 @@ func validPayload(t *testing.T) []byte {
 		Title   string `json:"title"`
 		Price   string `json:"price"`
 	}
-	inner, err := json.Marshal(data{ID: "tk-1", Version: 1, Title: "Test Ticket", Price: "10.00"})
+	inner, err := json.Marshal(data{ID: "3f0f8a52-0000-4000-8000-000000000002", Version: 1, Title: "Test Ticket", Price: "10.00"})
 	require.NoError(t, err)
 	outer, err := json.Marshal(envelope{Data: inner})
 	require.NoError(t, err)
