@@ -3,6 +3,7 @@ package kafka
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math/rand"
 	"strings"
@@ -17,6 +18,7 @@ import (
 type kafkaReader interface {
 	ReadMessage(timeout time.Duration) (*confluent.Message, error)
 	CommitMessage(msg *confluent.Message) ([]confluent.TopicPartition, error)
+	partitionController
 }
 
 // dlqPublisher publishes raw bytes to a dead-letter topic.
@@ -127,6 +129,7 @@ func (c *OrderConsumer) Start(ctx context.Context) {
 // loop is the consume-process-commit cycle. Extracted to allow unit testing
 // against the kafkaReader interface without a real broker.
 func (c *OrderConsumer) loop(ctx context.Context, reader kafkaReader) {
+	held := heldPartitions{}
 	for {
 		select {
 		case <-ctx.Done():
@@ -135,6 +138,7 @@ func (c *OrderConsumer) loop(ctx context.Context, reader kafkaReader) {
 		default:
 		}
 
+		held.release(reader, c.log)
 		msg, err := reader.ReadMessage(100 * time.Millisecond)
 		if err != nil {
 			if kafkaErr, ok := err.(confluent.Error); ok && kafkaErr.Code() == confluent.ErrTimedOut {
@@ -145,15 +149,21 @@ func (c *OrderConsumer) loop(ctx context.Context, reader kafkaReader) {
 		}
 
 		if processErr := c.processMessage(ctx, msg); processErr != nil {
+			// A shutdown cut the retries short: leave the record for the next run.
+			if ctx.Err() != nil {
+				continue
+			}
 			c.log.Error("kafka consumer: processing failed, sending to DLQ",
 				zap.Error(processErr),
 				zap.String("topic", *msg.TopicPartition.Topic),
 			)
 			if dlqErr := c.producer.Publish(TopicOrderCompletedDLQ, msg.Key, msg.Value); dlqErr != nil {
-				c.log.Error("kafka consumer: DLQ publish failed, not committing offset", zap.Error(dlqErr))
-				continue // do not commit — offset will be redelivered
+				c.log.Error("kafka consumer: DLQ publish failed, record will be read again", zap.Error(dlqErr))
+				held.hold(reader, msg, c.log)
+				continue
 			}
 		}
+		held.forget(msg.TopicPartition)
 
 		if _, commitErr := reader.CommitMessage(msg); commitErr != nil {
 			c.log.Error("kafka consumer: commit failed", zap.Error(commitErr))
@@ -164,12 +174,13 @@ func (c *OrderConsumer) loop(ctx context.Context, reader kafkaReader) {
 func (c *OrderConsumer) processMessage(ctx context.Context, msg *confluent.Message) error {
 	var envelope CloudEvent
 	if err := json.Unmarshal(msg.Value, &envelope); err != nil {
-		return fmt.Errorf("unmarshal cloud event: %w", err)
+		// The decoder's error can quote the payload, so it is not passed on.
+		return errors.New("unmarshal cloud event: invalid JSON or field type")
 	}
 
 	var data OrderCompletedData
 	if err := json.Unmarshal(envelope.Data, &data); err != nil {
-		return fmt.Errorf("unmarshal order completed data: %w", err)
+		return errors.New("unmarshal order completed data: invalid JSON or field type")
 	}
 
 	var lastErr error

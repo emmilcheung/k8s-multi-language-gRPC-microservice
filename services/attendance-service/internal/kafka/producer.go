@@ -30,6 +30,9 @@ func NewProducer(brokers []string, log *zap.Logger, security ...SecurityConfig) 
 		"bootstrap.servers":  strings.Join(brokers, ","),
 		"acks":               "all",
 		"enable.idempotence": true,
+		// Bounds a publish, so that a failing .dlq cannot hold the consumer
+		// past its poll interval (librdkafka waits 5 minutes by default).
+		"message.timeout.ms": 10000,
 	}
 	sec := SecurityConfig{SecurityProtocol: "PLAINTEXT"}
 	if len(security) > 0 {
