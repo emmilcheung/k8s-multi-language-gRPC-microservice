@@ -388,8 +388,11 @@ owed marker on the ticket, like the pending holds of section 5.4.
 **Flow** (one extra write and one extra read compared with the previous
 conditional update plus counter update):
 
-1. Ticket: `$push` an entry `{_id: token, reservationId, quantity, sold, at}` to
-   `pendingEnds`. No counter changes.
+1. Ticket: `$push` an entry
+   `{_id: token, reservationId, quantity, sold, at, epoch}` to `pendingEnds`. No
+   counter changes. `epoch` is the row's `endEpoch` as the attempt read it,
+   written also when it is 0: an entry without it counts as one from a replica
+   without `endEpoch` (see below).
 2. Ledger: compare-and-set `RESERVED` to the target status, only if the row's
    `endEpoch` has not passed the value recorded in the entry and `endAborted`
    does not contain the token; store `endToken` (finalize also stores the order
@@ -415,9 +418,11 @@ resolves it against the ledger row:
 **Fence size.** Rejecting an entry raises the row's `endEpoch` to one above the
 value the entry recorded (`$max`, so repeating it changes nothing). This is one
 64-bit field, 18 bytes, however many attempts are rejected. It also rejects the
-other attempts that read the same value: they get the "fenced, retry" error and
-a new call succeeds. A push that fails or loses its reply needs no fence,
-because that attempt never goes on to step 2.
+other attempts that read the same value: they get the "fenced, retry" error. A
+new call can succeed, though recovery may reject it again. A push that fails or
+loses its reply needs no fence, because that attempt never goes on to step 2.
+It drops its entry, but a failed push can still land after that clean-up;
+recovery then settles the entry like any other.
 
 Replicas without `endEpoch` keep a list of rejected tokens, `endAborted`. An
 entry with no epoch is theirs and is still rejected by adding its token to the
@@ -428,14 +433,18 @@ Rows that are still `RESERVED` keep the entries they already have.
 
 A delayed step 2 therefore cannot end a row after its entry was dropped, and a
 delayed step 3 finds no entry. An attempt only reaches step 2 after step 1 was
-acknowledged, so a dropped entry never reappears. Time only decides when the
+acknowledged, so its entry cannot reappear after being dropped. Time only decides when the
 reconciler first looks at an entry (`at` older than the pending-hold retry age);
 it never decides whether to apply.
 
 **Availability.** Counters change only after the row has ended, so any
-uncertain state leaves `reserved` too high and availability too low, never the
-other way. Redis is credited only by the call whose own apply matched; every
-other path drops the hold and lets the reconciler recompute from MongoDB.
+uncertain state leaves `reserved` too high and MongoDB availability
+(`quota - reserved - sold`) too low, never the other way. Redis is credited only
+by the call whose own apply matched; every other path drops the hold and lets
+the reconciler recompute from MongoDB. Redis can read too high for a while: if a
+recompute runs between that call's apply and its Redis release, the units are
+credited twice until the next pass. The MongoDB quota check on reserve still
+prevents overselling.
 
 **Recovery bound.** Each pass looks at up to 50 tickets and 100 entries per
 ticket, runs before the availability recompute, and moves its position (Redis
@@ -460,7 +469,7 @@ cycle step, as the entries ahead of it are removed.
 
 **Redis availability.** When another caller or a retry applies the counters,
 this call does not credit Redis; availability stays too low until the next
-reconciler pass recomputes it from MongoDB (too low, never too high).
+reconciler pass recomputes it from MongoDB.
 
 **Rolling upgrade and rollback.** A row ended by a replica without this change
 carries no `endToken`, so a new replica never applies it a second time. What is
