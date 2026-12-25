@@ -16,7 +16,8 @@ import { Kafka, type Consumer } from 'kafkajs';
 import { v4 as uuidv4 } from 'uuid';
 
 import { GlobalExceptionFilter } from '../src/common/filters/global-exception.filter';
-import { DatabaseModule } from '../src/database/database.module';
+import { DatabaseModule, PG_POOL } from '../src/database/database.module';
+import { endPool } from './end-pool';
 import { PaymentsModule } from '../src/modules/payments/payments.module';
 import { OutboxRelayService } from '../src/modules/payments/outbox-relay.service';
 import { HealthModule } from '../src/modules/health/health.module';
@@ -150,8 +151,8 @@ beforeAll(async () => {
 }, 120_000);
 
 afterAll(async () => {
-  await app?.close();
-  await pool?.end();
+  if (app) await endPool(app.get<Pool>(PG_POOL), () => app.close());
+  if (pool) await endPool(pool);
   await kafkaContainer?.stop();
   await pgContainer?.stop();
 });
