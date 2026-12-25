@@ -314,24 +314,23 @@ func (h *PlanHandler) Update(c echo.Context) error {
 		return err
 	}
 
-	// Start from the stored plan so that omitted fields are not reset.
-	updated := *existing
-	p := &updated
-	p.Name = req.Name
-	if req.MaxSeatsPerOrder != nil {
-		p.MaxSeatsPerOrder = *req.MaxSeatsPerOrder
-	}
+	changes := repository.PlanChanges{Name: &req.Name, MaxSeatsPerOrder: req.MaxSeatsPerOrder}
 	if req.AssignmentMode != "" {
-		p.AssignmentMode = req.AssignmentMode
+		changes.AssignmentMode = &req.AssignmentMode
 	}
 	if req.PricingMode != "" {
-		p.PricingMode = req.PricingMode
+		changes.PricingMode = &req.PricingMode
 	}
 
 	ctx := c.Request().Context()
+	var before, updated *repository.SeatingPlan
 	err = h.access.org.Audited(ctx, func() audit.Entry {
-		return service.ChangeEntry(ctx, actorUser, actorAccount, service.ActionPlanUpdate, "seating_plan:"+id, service.PlanFields(existing), service.PlanFields(p))
-	}, func(ctx context.Context) error { return h.planRepo.Update(ctx, p) })
+		return service.ChangeEntry(ctx, actorUser, actorAccount, service.ActionPlanUpdate, "seating_plan:"+id, service.PlanFields(before), service.PlanFields(updated))
+	}, func(ctx context.Context) error {
+		var err error
+		before, updated, err = h.planRepo.Update(ctx, id, existing.OrganizerID, changes)
+		return err
+	})
 	if err != nil {
 		if errors.Is(err, repository.ErrPlanNotFound) {
 			return c.JSON(http.StatusNotFound, errorResponse("seating plan not found"))
@@ -340,7 +339,7 @@ func (h *PlanHandler) Update(c echo.Context) error {
 		return c.JSON(http.StatusInternalServerError, errorResponse("internal error"))
 	}
 
-	return c.JSON(http.StatusOK, p)
+	return c.JSON(http.StatusOK, updated)
 }
 
 // Activate handles POST /api/seating-plans/:id/activate.

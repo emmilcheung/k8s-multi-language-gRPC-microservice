@@ -114,6 +114,14 @@ type SeatingPlan struct {
 	UpdatedAt     time.Time `db:"updated_at"      json:"updatedAt"`
 }
 
+// PlanChanges lists the editable plan fields; nil means "leave unchanged".
+type PlanChanges struct {
+	Name             *string
+	MaxSeatsPerOrder *int
+	AssignmentMode   *string // "manual" or "auto"
+	PricingMode      *string // "single", "section" or "seat"
+}
+
 // VenueSection is a reusable seating layout template attached to a venue.
 // It defines the physical structure (rows, columns, capacity) but carries no
 // inventory state.  When a seating plan is provisioned for an event, each
@@ -229,7 +237,11 @@ type PlanRepository interface {
 	ListActivePlans(ctx context.Context) ([]*SeatingPlan, error)
 	Activate(ctx context.Context, planID string, expectedVersion int) error
 	Deactivate(ctx context.Context, planID, organizerID string) error
-	Update(ctx context.Context, p *SeatingPlan) error
+	// Update writes the supplied changes to the plan owned by organizerID and
+	// returns the plan as it was just before and just after that write. A field
+	// left nil keeps whatever is stored when the write happens, so concurrent
+	// updates of different fields do not undo each other.
+	Update(ctx context.Context, planID, organizerID string, changes PlanChanges) (before, after *SeatingPlan, err error)
 	// SaveLayout persists the free-form layout_json blob for the given plan.
 	// Only allowed while the plan is in 'draft' status.
 	SaveLayout(ctx context.Context, planID, organizerID string, layoutJSON json.RawMessage) error
