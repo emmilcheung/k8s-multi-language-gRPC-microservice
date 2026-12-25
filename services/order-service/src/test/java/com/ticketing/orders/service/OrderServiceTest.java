@@ -81,6 +81,7 @@ class OrderServiceTest {
     @Mock OutboxRepository outboxRepository;
     @Mock TicketServiceClient ticketServiceClient;
     @Mock VenueServiceClient venueServiceClient;
+    @Mock TicketReplicaSync ticketReplicaSync;
 
     // The two collaborating services — constructed manually so we can wire them together
     private OrderTransactionService orderTransactionService;
@@ -111,7 +112,7 @@ class OrderServiceTest {
         orderService = new OrderService(
                 orderRepository, orderSeatRepository, outboxRepository, ticketServiceClient,
                 venueServiceClient, objectMapper, orderTransactionService,
-                seatedOrderTransactionService, meterRegistry, 45);
+                seatedOrderTransactionService, meterRegistry, ticketReplicaSync, 45);
         ReflectionTestUtils.setField(orderService, "expirationMinutes", 15);
         ReflectionTestUtils.setField(orderService, "entityManager", entityManager);
 
@@ -234,14 +235,15 @@ class OrderServiceTest {
         UUID reservationId = UUID.randomUUID();
         ReserveQuotaResponse reserveResponse = buildReserveResponse(reservationId, 1);
 
-        when(orderTicketRepository.findById(ticketId)).thenReturn(Optional.empty());
-        when(orderTicketRepository.save(any(OrderTicket.class))).thenAnswer(inv -> inv.getArgument(0));
+        when(orderTicketRepository.findById(ticketId))
+                .thenReturn(Optional.empty(), Optional.of(ticket));
         when(orderRepository.save(any(Order.class))).thenAnswer(inv -> inv.getArgument(0));
 
         OrderResponse response = orderTransactionService.createOrderTransactional(
                 userId, ticketId, reserveResponse, reservationId, 1, null);
 
-        verify(orderTicketRepository).save(any(OrderTicket.class));
+        verify(orderTicketRepository).insertIfAbsent(ticketId, reserveResponse.getTitle(),
+                new BigDecimal(reserveResponse.getPrice()));
         verify(orderRepository).save(any(Order.class));
         assertThat(response.getStatus()).isEqualTo(OrderStatus.CREATED);
     }
@@ -440,13 +442,14 @@ class OrderServiceTest {
                 OffsetDateTime.now().plusDays(2)
         );
         Order order = new Order(userId, OrderStatus.COMPLETE, OffsetDateTime.now().plusMinutes(15), futureTicket);
+        order.setCapturedAmount(5649);
         when(orderRepository.findByIdWithTicket(orderId)).thenReturn(Optional.of(order));
 
         RefundEligibilityResponse response = orderService.refundEligibility(orderId, userId);
 
         assertThat(response.eligible()).isTrue();
         assertThat(response.reason()).isNull();
-        assertThat(response.refundableAmount()).isEqualTo(4999);
+        assertThat(response.refundableAmount()).isEqualTo(5649);
         assertThat(response.cutoffAt()).isNotNull();
     }
 
@@ -564,7 +567,7 @@ class OrderServiceTest {
         assertThatThrownBy(() -> new OrderService(
                 orderRepository, orderSeatRepository, outboxRepository, ticketServiceClient,
                 venueServiceClient, new ObjectMapper(), orderTransactionService,
-                seatedOrderTransactionService, meterRegistry, 46))
+                seatedOrderTransactionService, meterRegistry, ticketReplicaSync, 46))
                 .isInstanceOf(IllegalStateException.class)
                 .hasMessageContaining("order.payment-grace-seconds")
                 .hasMessageContaining("45");
@@ -575,7 +578,7 @@ class OrderServiceTest {
         new OrderService(
                 orderRepository, orderSeatRepository, outboxRepository, ticketServiceClient,
                 venueServiceClient, new ObjectMapper(), orderTransactionService,
-                seatedOrderTransactionService, meterRegistry, 45);
+                seatedOrderTransactionService, meterRegistry, ticketReplicaSync, 45);
     }
 
     @Test
@@ -583,7 +586,7 @@ class OrderServiceTest {
         assertThatThrownBy(() -> new OrderService(
                 orderRepository, orderSeatRepository, outboxRepository, ticketServiceClient,
                 venueServiceClient, new ObjectMapper(), orderTransactionService,
-                seatedOrderTransactionService, meterRegistry, -1))
+                seatedOrderTransactionService, meterRegistry, ticketReplicaSync, -1))
                 .isInstanceOf(IllegalStateException.class)
                 .hasMessageContaining("order.payment-grace-seconds");
     }
@@ -618,7 +621,7 @@ class OrderServiceTest {
         when(venueServiceClient.finalizeSeatReservation(eq(order.getReservationId()), anyString()))
                 .thenReturn(true);
 
-        orderService.markComplete(orderId);
+        orderService.markComplete(orderId, null);
 
         assertThat(order.getStatus()).isEqualTo(OrderStatus.COMPLETE);
         assertThat(order.getCancelReason()).isNull();
@@ -632,7 +635,7 @@ class OrderServiceTest {
         when(ticketServiceClient.finalizeReservation(eq(order.getReservationId()), anyString()))
                 .thenReturn(true);
 
-        orderService.markComplete(orderId);
+        orderService.markComplete(orderId, null);
 
         assertThat(order.getStatus()).isEqualTo(OrderStatus.COMPLETE);
         verify(venueServiceClient, never()).finalizeSeatReservation(any(), anyString());
@@ -649,7 +652,7 @@ class OrderServiceTest {
         when(venueServiceClient.finalizeSeatReservation(eq(order.getReservationId()), anyString()))
                 .thenReturn(false);
 
-        orderService.markComplete(orderId);
+        orderService.markComplete(orderId, null);
 
         assertThat(order.getStatus()).isEqualTo(OrderStatus.CANCELLED);
         assertThat(order.getCancelReason()).isEqualTo(CancelReason.UNFULFILLABLE_REFUNDED);
@@ -664,7 +667,7 @@ class OrderServiceTest {
         when(ticketServiceClient.finalizeReservation(eq(order.getReservationId()), anyString()))
                 .thenReturn(false);
 
-        orderService.markComplete(orderId);
+        orderService.markComplete(orderId, null);
 
         assertThat(order.getStatus()).isEqualTo(OrderStatus.CANCELLED);
         assertThat(order.getCancelReason()).isEqualTo(CancelReason.UNFULFILLABLE_REFUNDED);
@@ -679,7 +682,7 @@ class OrderServiceTest {
         order.setCancelReason(CancelReason.EXPIRED);
         lockReturns(order);
 
-        orderService.markComplete(orderId);
+        orderService.markComplete(orderId, null);
 
         assertThat(order.getStatus()).isEqualTo(OrderStatus.CANCELLED);
         assertThat(order.getCancelReason()).isEqualTo(CancelReason.UNFULFILLABLE_REFUNDED);
@@ -696,7 +699,7 @@ class OrderServiceTest {
         when(venueServiceClient.finalizeSeatReservation(eq(order.getReservationId()), anyString()))
                 .thenThrow(new StatusRuntimeException(Status.UNAVAILABLE));
 
-        assertThatThrownBy(() -> orderService.markComplete(orderId))
+        assertThatThrownBy(() -> orderService.markComplete(orderId, null))
                 .isInstanceOf(StatusRuntimeException.class);
 
         assertThat(order.getStatus()).isEqualTo(OrderStatus.AWAITING_PAYMENT);
@@ -714,7 +717,7 @@ class OrderServiceTest {
                 .thenReturn(true);
 
         for (int i = 0; i < 5; i++) {
-            orderService.markComplete(orderId);
+            orderService.markComplete(orderId, null);
         }
 
         verify(venueServiceClient, times(1))
@@ -729,7 +732,7 @@ class OrderServiceTest {
         lockReturns(order);
 
         for (int i = 0; i < 5; i++) {
-            orderService.markComplete(orderId);
+            orderService.markComplete(orderId, null);
         }
 
         assertThat(outboxTopics()).containsExactly("orders.order.unfulfillable");

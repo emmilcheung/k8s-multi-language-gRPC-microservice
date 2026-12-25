@@ -57,6 +57,7 @@ class DeadLetterRoutingIntegrationTest {
     static KafkaContainer kafka = new KafkaContainer(DockerImageName.parse("confluentinc/cp-kafka:7.6.1"))
             .withEnv("KAFKA_AUTO_CREATE_TOPICS_ENABLE", "false");
 
+    private static DefaultKafkaProducerFactory<String, String> producerFactory;
     private static KafkaTemplate<String, String> template;
     private static final List<ConcurrentMessageListenerContainer<String, String>> containers = new ArrayList<>();
 
@@ -72,21 +73,24 @@ class DeadLetterRoutingIntegrationTest {
             admin.createTopics(topics).all().get();
         }
         // Short timeouts so a missing .dlq topic fails the publish in seconds, not minutes.
-        template = new KafkaTemplate<>(new DefaultKafkaProducerFactory<>(Map.of(
+        producerFactory = new DefaultKafkaProducerFactory<>(Map.of(
                 ProducerConfig.BOOTSTRAP_SERVERS_CONFIG, kafka.getBootstrapServers(),
                 ProducerConfig.KEY_SERIALIZER_CLASS_CONFIG, StringSerializer.class,
                 ProducerConfig.VALUE_SERIALIZER_CLASS_CONFIG, StringSerializer.class,
                 ProducerConfig.ACKS_CONFIG, "all",
                 ProducerConfig.MAX_BLOCK_MS_CONFIG, 2_000,
                 ProducerConfig.REQUEST_TIMEOUT_MS_CONFIG, 2_000,
-                ProducerConfig.DELIVERY_TIMEOUT_MS_CONFIG, 4_000)));
+                ProducerConfig.DELIVERY_TIMEOUT_MS_CONFIG, 4_000));
+        template = new KafkaTemplate<>(producerFactory);
     }
 
     @AfterAll
     static void stop() {
         containers.forEach(ConcurrentMessageListenerContainer::stop);
-        if (template != null) {
-            template.destroy();
+        // The factory owns the producer. Left open, it keeps contacting the stopped broker
+        // while later test classes run.
+        if (producerFactory != null) {
+            producerFactory.destroy();
         }
     }
 

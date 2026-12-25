@@ -6,6 +6,6 @@ public record RefundEligibilityResponse(
         UUID orderId,
         boolean eligible,
         String reason,
-        int refundableAmount,
+        Integer refundableAmount,
         String cutoffAt
 ) {}

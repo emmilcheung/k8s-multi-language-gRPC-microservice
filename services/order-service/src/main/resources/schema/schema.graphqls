@@ -51,7 +51,10 @@ type RefundEligibility {
   orderId: ID!
   eligible: Boolean!
   reason: String
-  refundableAmount: Int!
+  """
+  Minor units. Null on an eligible order whose charged amount is not known.
+  """
+  refundableAmount: Int
   cutoffAt: String
 }
 

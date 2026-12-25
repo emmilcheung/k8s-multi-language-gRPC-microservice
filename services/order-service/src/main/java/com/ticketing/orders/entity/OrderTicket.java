@@ -36,6 +36,10 @@ public class OrderTicket {
     @Column(nullable = false)
     private int version;
 
+    /** ticket-service version this copy reflects; 0 if unverified. Written only by SQL. */
+    @Column(name = "ticket_version", nullable = false, insertable = false, updatable = false)
+    private int ticketVersion;
+
     @Column(name = "created_at", nullable = false, updatable = false)
     private OffsetDateTime createdAt;
 
@@ -81,6 +85,7 @@ public class OrderTicket {
     public OffsetDateTime getStartsAt() { return startsAt; }
     public void setStartsAt(OffsetDateTime startsAt) { this.startsAt = startsAt; }
     public int getVersion() { return version; }
+    public int getTicketVersion() { return ticketVersion; }
     public OffsetDateTime getCreatedAt() { return createdAt; }
     public OffsetDateTime getUpdatedAt() { return updatedAt; }
 }
