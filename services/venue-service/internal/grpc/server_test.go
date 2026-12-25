@@ -3,6 +3,7 @@ package grpcserver_test
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"strings"
 	"testing"
 	"time"
@@ -29,6 +30,21 @@ type stubReservationRepo struct {
 	releaseReservFn     func(ctx context.Context, reservationID, reason string) error
 	finalizeReservFn    func(ctx context.Context, reservationID, orderID string) error
 	createReservationFn func(ctx context.Context, r *repository.SeatReservation) error
+	// freeSeats is what AutoAssignAndCreate offers its chooser.
+	freeSeats []*repository.Seat
+}
+
+// AutoAssignAndCreate runs the chooser over freeSeats and shares
+// atomicReserveAndFn for the outcome of the reserve itself.
+func (s *stubReservationRepo) AutoAssignAndCreate(ctx context.Context, r *repository.SeatReservation, ticketBasePrice string, maxPerUser int, choose repository.SeatChooser) error {
+	var seatIDs []string
+	if s.freeSeats != nil {
+		var err error
+		if seatIDs, err = choose(s.freeSeats); err != nil {
+			return err
+		}
+	}
+	return s.AtomicReserveAndCreate(ctx, seatIDs, r, ticketBasePrice, maxPerUser)
 }
 
 func (s *stubReservationRepo) FindReservationByID(ctx context.Context, id string) (*repository.SeatReservation, error) {
@@ -617,6 +633,7 @@ func TestAutoAssignAndReserve_ShouldSucceed_WhenSeatsAvailable(t *testing.T) {
 			}
 			return nil
 		},
+		freeSeats: seats,
 	}
 
 	srv := newTestServerWithSection(stub, secRepo)
@@ -669,11 +686,13 @@ func TestAutoAssignAndReserve_ShouldReturnSuccessFalse_WhenRaceConditionOnReserv
 			return seats, nil
 		},
 	}
+	attempts := 0
 	stub := &stubReservationRepo{
 		findByIDFn: func(_ context.Context, _ string) (*repository.SeatReservation, error) {
 			return nil, repository.ErrReservationNotFound
 		},
 		atomicReserveAndFn: func(_ context.Context, _ []string, _ *repository.SeatReservation, _ string) error {
+			attempts++
 			return repository.ErrSeatNotAvailable // concurrent reservation took the seats
 		},
 	}
@@ -689,6 +708,7 @@ func TestAutoAssignAndReserve_ShouldReturnSuccessFalse_WhenRaceConditionOnReserv
 	})
 	require.NoError(t, err)
 	assert.False(t, resp.Success)
+	assert.Equal(t, 3, attempts, "retries after a collision are bounded")
 }
 
 func TestAutoAssignAndReserve_ShouldReturnInternal_WhenAtomicReserveFails(t *testing.T) {
@@ -754,4 +774,30 @@ func TestReserveRpcs_ShouldCarryReleasedSuffix_WhenReservationReleasedOrExpired(
 				"%s/%s message %q", name, st, status.Convert(err).Message())
 		}
 	}
+}
+
+func TestAutoAssignAndReserve_ShouldNotReportSuccessWithoutSeats_WhenADuplicateCannotBeReloaded(t *testing.T) {
+	lookups := 0
+	rr := &stubReservationRepo{
+		findByIDFn: func(_ context.Context, _ string) (*repository.SeatReservation, error) {
+			lookups++
+			if lookups == 1 {
+				return nil, repository.ErrReservationNotFound
+			}
+			return nil, errors.New("connection reset")
+		},
+		atomicReserveAndFn: func(_ context.Context, _ []string, _ *repository.SeatReservation, _ string) error {
+			return repository.ErrReservationAlreadyDone
+		},
+	}
+	sr := &nopSectionRepo{getAvailableFn: func(context.Context, string) ([]*repository.Seat, error) {
+		return []*repository.Seat{{ID: "seat-1", RowLabel: "A", ColumnNumber: 1, Status: repository.SeatStatusAvailable}}, nil
+	}}
+
+	resp, err := newTestServerWithSection(rr, sr).AutoAssignAndReserve(context.Background(), &venuev1.AutoAssignAndReserveRequest{
+		PlanId: "plan-1", TicketId: "ticket-1", SectionId: "section-1", ReservationId: "res-1", UserId: "user-1", Quantity: 1,
+	})
+
+	require.Error(t, err, "got response %v", resp)
+	assert.Equal(t, codes.Internal, status.Code(err))
 }

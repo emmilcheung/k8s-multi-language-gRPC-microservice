@@ -194,9 +194,11 @@ func (s *VenueGrpcServer) ReserveHeldSeats(ctx context.Context, req *venuev1.Res
 //  1. Validate required fields.
 //  2. Idempotency: if reservationId already exists and is RESERVED, return success.
 //  3. Load all AVAILABLE seats in the section via GetAvailableSeatsInSection.
-//  4. Run the auto-assign algorithm to find the best contiguous block.
-//  5. Atomically reserve the chosen seats via AtomicReserveAndCreate.
-//  6. Return success, reservationId, and snapshotted seat details.
+//  4. Refuse at once if the section is already too small.
+//  5. Choose and reserve in one step via AutoAssignAndCreate, one request per
+//     section at a time, so simultaneous buyers do not pick the same block.
+//  6. Return success, reservationId, and snapshotted seat details, or
+//     success=false when the section cannot supply the quantity.
 func (s *VenueGrpcServer) AutoAssignAndReserve(ctx context.Context, req *venuev1.AutoAssignAndReserveRequest) (*venuev1.AutoAssignAndReserveResponse, error) {
 	if req.PlanId == "" || req.TicketId == "" || req.SectionId == "" || req.ReservationId == "" || req.UserId == "" {
 		return nil, status.Error(codes.InvalidArgument,
@@ -207,29 +209,12 @@ func (s *VenueGrpcServer) AutoAssignAndReserve(ctx context.Context, req *venuev1
 	}
 
 	// Idempotency: check whether a reservation for this ID already exists.
-	existing, err := s.reservationRepo.FindReservationByID(ctx, req.ReservationId)
-	if err == nil {
-		switch existing.Status {
-		case repository.ReservationStatusReserved:
-			return &venuev1.AutoAssignAndReserveResponse{
-				Success:       true,
-				ReservationId: existing.ID,
-				Seats:         toSeatDetails(existing.Items),
-			}, nil
-		case repository.ReservationStatusReleased, repository.ReservationStatusExpired:
-			return nil, status.Errorf(codes.FailedPrecondition,
-				"reservation %s %s", req.ReservationId, ReservationReleasedSuffix)
-		case repository.ReservationStatusSold:
-			return nil, status.Errorf(codes.FailedPrecondition,
-				"reservation %s was already sold", req.ReservationId)
-		}
-	} else if err != repository.ErrReservationNotFound {
-		s.log.Error("AutoAssignAndReserve: lookup failed", zap.Error(err),
-			zap.String("reservationId", req.ReservationId))
-		return nil, status.Error(codes.Internal, "internal error")
+	if resp, err := s.existingAutoAssignment(ctx, req.ReservationId); resp != nil || err != nil {
+		return resp, err
 	}
 
-	// Load available seats in the section.
+	// Refuse a section that is already too small straight away, without the
+	// ticket lookup or a place in the section's queue.
 	availableSeats, err := s.sectionRepo.GetAvailableSeatsInSection(ctx, req.SectionId)
 	if err != nil {
 		if err == repository.ErrSectionNotFound {
@@ -239,14 +224,12 @@ func (s *VenueGrpcServer) AutoAssignAndReserve(ctx context.Context, req *venuev1
 			zap.String("sectionId", req.SectionId))
 		return nil, status.Error(codes.Internal, "internal error")
 	}
-
-	// Run the auto-assign algorithm.
-	chosenSeatIDs, err := autoassign.FindBestBlock(availableSeats, int(req.Quantity))
-	if err != nil {
+	choose := func(seats []*repository.Seat) ([]string, error) {
+		return autoassign.FindBestBlock(seats, int(req.Quantity))
+	}
+	if _, err := choose(availableSeats); err != nil {
 		if err == autoassign.ErrNotEnoughSeats {
-			return &venuev1.AutoAssignAndReserveResponse{
-				Success: false,
-			}, nil
+			return s.refuseAutoAssign(ctx, req.ReservationId)
 		}
 		s.log.Error("AutoAssignAndReserve: FindBestBlock failed", zap.Error(err))
 		return nil, status.Error(codes.Internal, "internal error")
@@ -287,30 +270,30 @@ func (s *VenueGrpcServer) AutoAssignAndReserve(ctx context.Context, req *venuev1
 		return nil, status.Error(codes.Internal, "internal error")
 	}
 
-	// Atomic: lock seats, transition AVAILABLE → RESERVED, write ledger.
-	// ticketResp.Price is passed for price fallback resolution.
-	if err := s.reservationRepo.AtomicReserveAndCreate(ctx, chosenSeatIDs, res, ticketResp.Price, s.seatLimit(ticketResp)); err != nil {
-		switch err {
-		case repository.ErrSeatLimitExceeded:
+	// Choose and reserve in one step. ticketResp.Price is passed for price
+	// fallback resolution.
+	for attempt := 1; ; attempt++ {
+		err = s.reservationRepo.AutoAssignAndCreate(ctx, res, ticketResp.Price, s.seatLimit(ticketResp), choose)
+		if !errors.Is(err, repository.ErrSeatNotAvailable) || attempt == autoAssignAttempts {
+			break
+		}
+	}
+	if err != nil {
+		switch {
+		case errors.Is(err, autoassign.ErrNotEnoughSeats), errors.Is(err, repository.ErrSeatNotAvailable):
+			return s.refuseAutoAssign(ctx, req.ReservationId)
+		case errors.Is(err, repository.ErrSeatLimitExceeded):
 			return nil, status.Error(codes.FailedPrecondition, SeatLimitExceededMessage)
-		case repository.ErrSeatNotAvailable:
-			// Race condition — seats were taken between query and reserve.
-			return &venuev1.AutoAssignAndReserveResponse{
-				Success: false,
-			}, nil
-		case repository.ErrReservationAlreadyDone:
-			// Concurrent duplicate — reload and return success idempotently.
-			if loaded, loadErr := s.reservationRepo.FindReservationByID(ctx, req.ReservationId); loadErr == nil {
-				return &venuev1.AutoAssignAndReserveResponse{
-					Success:       true,
-					ReservationId: loaded.ID,
-					Seats:         toSeatDetails(loaded.Items),
-				}, nil
+		case errors.Is(err, repository.ErrReservationAlreadyDone):
+			// Concurrent duplicate: answer with what it reserved, never a bare success.
+			if resp, err := s.existingAutoAssignment(ctx, req.ReservationId); resp != nil || err != nil {
+				return resp, err
 			}
-			return &venuev1.AutoAssignAndReserveResponse{
-				Success:       true,
-				ReservationId: req.ReservationId,
-			}, nil
+			s.log.Error("AutoAssignAndReserve: duplicate reservation not found",
+				zap.String("reservationId", req.ReservationId))
+			return nil, status.Error(codes.Internal, "internal error")
+		case ctx.Err() != nil:
+			return nil, status.FromContextError(ctx.Err()).Err()
 		default:
 			s.log.Error("AutoAssignAndReserve: atomic reserve failed", zap.Error(err),
 				zap.String("reservationId", req.ReservationId),
@@ -331,6 +314,46 @@ func (s *VenueGrpcServer) AutoAssignAndReserve(ctx context.Context, req *venuev1
 		ReservationId: res.ID,
 		Seats:         toSeatDetails(res.Items),
 	}, nil
+}
+
+// autoAssignAttempts bounds the retries when a hold or manual reserve takes a
+// chosen seat first. Other auto-assigns cannot: they wait their turn.
+const autoAssignAttempts = 3
+
+// existingAutoAssignment answers for a reservationId that already exists. It
+// returns nil, nil when there is none.
+func (s *VenueGrpcServer) existingAutoAssignment(ctx context.Context, reservationID string) (*venuev1.AutoAssignAndReserveResponse, error) {
+	existing, err := s.reservationRepo.FindReservationByID(ctx, reservationID)
+	if err != nil {
+		if err == repository.ErrReservationNotFound {
+			return nil, nil
+		}
+		s.log.Error("AutoAssignAndReserve: lookup failed", zap.Error(err),
+			zap.String("reservationId", reservationID))
+		return nil, status.Error(codes.Internal, "internal error")
+	}
+	switch existing.Status {
+	case repository.ReservationStatusReleased, repository.ReservationStatusExpired:
+		return nil, status.Errorf(codes.FailedPrecondition,
+			"reservation %s %s", reservationID, ReservationReleasedSuffix)
+	case repository.ReservationStatusSold:
+		return nil, status.Errorf(codes.FailedPrecondition,
+			"reservation %s was already sold", reservationID)
+	}
+	return &venuev1.AutoAssignAndReserveResponse{
+		Success:       true,
+		ReservationId: existing.ID,
+		Seats:         toSeatDetails(existing.Items),
+	}, nil
+}
+
+// refuseAutoAssign reports that the section cannot supply the seats, unless a
+// duplicate of this request is what took them.
+func (s *VenueGrpcServer) refuseAutoAssign(ctx context.Context, reservationID string) (*venuev1.AutoAssignAndReserveResponse, error) {
+	if resp, err := s.existingAutoAssignment(ctx, reservationID); resp != nil || err != nil {
+		return resp, err
+	}
+	return &venuev1.AutoAssignAndReserveResponse{Success: false}, nil
 }
 
 // ReleaseSeatReservation transitions a reservation RESERVED → RELEASED and
