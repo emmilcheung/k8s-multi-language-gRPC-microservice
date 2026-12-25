@@ -5,10 +5,29 @@ import { useActionState } from "react";
 import { Loader2 } from "lucide-react";
 import { initiateTransfer } from "@/app/actions/orders";
 
-export function TransferForm({ orderId, credentialId }: { orderId: string; credentialId: string }) {
+export function TransferForm({
+  orderId,
+  credentialId,
+  blockedReason,
+}: {
+  orderId: string;
+  credentialId: string;
+  /** Why this pass cannot be sent; shown instead of the form. */
+  blockedReason?: string;
+}) {
   const [state, formAction, pending] = useActionState(initiateTransfer.bind(null, orderId), {});
   const [note, setNote] = useState("");
   const notePreview = useMemo(() => note.trim(), [note]);
+
+  // A send that just succeeded keeps its own message rather than the reason
+  // the refreshed pass now gives.
+  if (blockedReason) {
+    return (
+      <p role="status" className={state?.success ? "text-sm text-ok" : "text-sm text-mute"}>
+        {state?.success ?? blockedReason}
+      </p>
+    );
+  }
 
   return (
     <form action={formAction} className="flex flex-col gap-4">

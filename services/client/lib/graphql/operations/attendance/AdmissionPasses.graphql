@@ -1,0 +1,21 @@
+query AdmissionPasses($ticketId: ID!, $orderId: ID) {
+  admissionPasses(ticketId: $ticketId, orderId: $orderId) {
+    issuedCount
+    notHeld
+    passes {
+      number
+      seatId
+      pass {
+        id
+        orderId
+        eventId
+        ticketId
+        status
+        issuedAt
+        usedAt
+        qrToken
+        transferState
+      }
+    }
+  }
+}
