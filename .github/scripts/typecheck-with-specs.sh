@@ -6,8 +6,10 @@
 # them, so first require every spec file to be part of the program.
 set -euo pipefail
 
-specs=$(find . \( -name node_modules -o -name dist \) -prune -o \
-  -type f \( -name '*.spec.ts' -o -name '*.test.ts' \) -print | sed 's|^\./||' | LC_ALL=C sort)
+# Only the root build output and installed packages are left out: a `dist`
+# directory further down is source, and vitest runs the specs in it.
+specs=$(find . \( -path ./dist -o -name node_modules \) -prune -o -type f -print |
+  sed -nE 's#^\./(.*[.-](spec|test)\.[cm]?tsx?)$#\1#p' | LC_ALL=C sort)
 if [ -z "$specs" ]; then
   echo "FAIL: no spec files found under $PWD"
   exit 1
@@ -27,5 +29,6 @@ if [ -n "$missing" ]; then
   exit 1
 fi
 
-pnpm exec tsc -p tsconfig.json --noEmit --incremental false
+# --noCheck false: tsconfig must not be able to turn the type check off.
+pnpm exec tsc -p tsconfig.json --noEmit --noCheck false --incremental false
 echo "OK: type check passed, including $(echo "$specs" | wc -l | tr -d ' ') spec files"

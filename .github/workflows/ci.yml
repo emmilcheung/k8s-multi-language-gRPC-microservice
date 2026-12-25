@@ -84,6 +84,7 @@ jobs:
             auth:
               - 'services/auth-service/**'
               - '.github/scripts/typecheck-with-specs.sh'
+              - '.github/scripts/test-typecheck-with-specs.sh'
               - '.github/workflows/ci.yml'
             client:
               - 'services/client/**'
@@ -197,6 +198,9 @@ jobs:
 
       - name: Lint
         run: pnpm lint
+
+      - name: Typecheck script self-test
+        run: bash ../../.github/scripts/test-typecheck-with-specs.sh
 
       - name: Typecheck (including tests)
         run: pnpm typecheck
