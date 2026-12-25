@@ -19,7 +19,10 @@
 // lease; a stranded entry is therefore removed within one interval plus 2
 // minutes normally and within two intervals plus 2 minutes after a missed tick
 // or a change of leader. A ticket needing k turns of 1,000 reads while every
-// ticket stays busy adds k·(floor((N-2)/9)+1) passes for N tickets (see the
+// ticket stays busy adds k·max(1, floor((N-2)/9)+1) passes for N tickets. This
+// assumes the position is read and written successfully, passes do not overlap
+// and the ticket order is stable; overlapping leaders can overwrite the position
+// and a cancellation during the write may still leave it applied (see the
 // design document, section 5.4, for the derivation and its assumptions).
 package reconciler
 
@@ -53,6 +56,10 @@ const (
 	// may lead the next pass.
 	holdResumeKey = "ticket-service:reconciler:hold-resume"
 	holdResumeTTL = 24 * time.Hour
+
+	// endResumeKey holds the last ticket whose pending ends the previous pass
+	// looked at, for the same reason.
+	endResumeKey = "ticket-service:reconciler:end-resume"
 )
 
 // releaseLeaderScript deletes the leader lock only if it still holds our token,
@@ -82,6 +89,13 @@ type BuyerHoldRecoverer interface {
 	RecoverBuyerHolds(ctx context.Context, ticketID string, limit int) (repository.BuyerHoldStats, error)
 }
 
+// PendingEndRecoverer settles reservation ends whose counter update was lost
+// (see MongoTicketRepository.RecoverPendingEnds). It looks at a bounded number
+// of tickets after the given id and returns the id to continue from.
+type PendingEndRecoverer interface {
+	RecoverPendingEnds(ctx context.Context, after string, tickets int, retryAfter time.Duration) (string, int, error)
+}
+
 const (
 	// holdBatch is how many entries one check call examines; their ledger rows
 	// are read with one query.
@@ -107,6 +121,8 @@ type Reconciler struct {
 	// ones with many entries are reached in later passes. Empty means start from
 	// the top.
 	holdResume string
+	// endResume is the same fallback for endResumeKey.
+	endResume string
 }
 
 // New creates a new Reconciler. interval must be > 0; if zero the
@@ -218,6 +234,14 @@ func (r *Reconciler) Run(ctx context.Context) error {
 		}
 	}
 
+	// Apply the counter changes of reservations that ended without their ticket
+	// update, for the same reason: before availability is recomputed. Whatever
+	// this bounded pass leaves keeps `reserved` too high, so availability stays
+	// too low, never too high.
+	if rec, ok := r.sweeper.(PendingEndRecoverer); ok {
+		r.recoverPendingEnds(ctx, rec)
+	}
+
 	// ── Phase 2 & 3: paginate tickets and reconcile Redis ─────────────────────
 	// Availability is recomputed first and without any slow work in between, so
 	// the MongoDB values written to Redis are as fresh as they always were.
@@ -256,6 +280,24 @@ func (r *Reconciler) Run(ctx context.Context) error {
 		r.recoverAllBuyerHolds(ctx, holds, gaTickets)
 	}
 	return nil
+}
+
+// recoverPendingEnds runs one bounded step of pending-end recovery, continuing
+// where the previous pass (on any replica) stopped.
+func (r *Reconciler) recoverPendingEnds(ctx context.Context, rec PendingEndRecoverer) {
+	after := r.loadResume(ctx, endResumeKey, r.endResume)
+	next, n, err := rec.RecoverPendingEnds(ctx, after, 0, repository.DefaultPendingHoldRetryAfter)
+	if err != nil {
+		r.log.Error("reconciler: recover pending ends failed", zap.Error(err))
+	}
+	if n > 0 {
+		r.log.Warn("reconciler: settled pending reservation ends", zap.Int("ends", n))
+	}
+	if ctx.Err() != nil {
+		return // keep the position this pass started from
+	}
+	r.endResume = next
+	r.saveResume(ctx, endResumeKey, next)
 }
 
 // recoverAllBuyerHolds checks due entries ticket by ticket within the pass
@@ -305,14 +347,18 @@ func (r *Reconciler) recoverAllBuyerHolds(ctx context.Context, holds BuyerHoldRe
 // loadHoldResume returns the ticket the previous pass stopped at, wherever that
 // pass ran. Empty if there is none or it cannot be read.
 func (r *Reconciler) loadHoldResume(ctx context.Context) string {
+	return r.loadResume(ctx, holdResumeKey, r.holdResume)
+}
+
+func (r *Reconciler) loadResume(ctx context.Context, key, local string) string {
 	if r.redis == nil {
-		return r.holdResume
+		return local
 	}
-	id, err := r.redis.Get(ctx, holdResumeKey).Result()
+	id, err := r.redis.Get(ctx, key).Result()
 	if err != nil {
 		if !errors.Is(err, redis.Nil) {
-			r.log.Warn("reconciler: read buyer-entry resume position", zap.Error(err))
-			return r.holdResume
+			r.log.Warn("reconciler: read resume position", zap.String("key", key), zap.Error(err))
+			return local
 		}
 		return ""
 	}
@@ -324,17 +370,21 @@ func (r *Reconciler) loadHoldResume(ctx context.Context) string {
 // replica's own position if it leads again).
 func (r *Reconciler) storeHoldResume(ctx context.Context, id string) {
 	r.holdResume = id
+	r.saveResume(ctx, holdResumeKey, id)
+}
+
+func (r *Reconciler) saveResume(ctx context.Context, key, id string) {
 	if r.redis == nil {
 		return
 	}
 	var err error
 	if id == "" {
-		err = r.redis.Del(ctx, holdResumeKey).Err()
+		err = r.redis.Del(ctx, key).Err()
 	} else {
-		err = r.redis.Set(ctx, holdResumeKey, id, holdResumeTTL).Err()
+		err = r.redis.Set(ctx, key, id, holdResumeTTL).Err()
 	}
 	if err != nil {
-		r.log.Warn("reconciler: store buyer-entry resume position", zap.Error(err))
+		r.log.Warn("reconciler: store resume position", zap.String("key", key), zap.Error(err))
 	}
 }
 

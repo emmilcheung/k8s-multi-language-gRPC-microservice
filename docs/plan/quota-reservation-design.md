@@ -325,14 +325,18 @@ boundary that is read again for up to another `A`. If X is passed over for `p`
 whole passes, those passes read `p·B` in total, so
 `p·B <= (N-1)·A + (p-1)·A`, i.e. `p <= (N-2)·A / (B-A)`. With the defaults
 that is `p <= floor((N-2)/9)`. X therefore gets a turn at least every
-`floor((N-2)/9) + 1` passes (1 pass for up to 10 tickets, 2 for 11 to 19) and
-its stranded entry is checked within `k · (floor((N-2)/9) + 1)` passes. Add the
+`max(1, floor((N-2)/9) + 1)` passes (1 pass for up to 10 tickets, 2 for 11 to
+19; for one ticket `floor((N-2)/9)` is negative, so the `max` keeps it at 1) and
+its stranded entry is checked within `k · max(1, floor((N-2)/9) + 1)` passes. Add the
 latency bound above for the tick and leader-change cost of each pass. When the
 tickets are not all busy a pass finishes the list early, so this is an upper
-bound. Assumptions: the ticket list stays the same between the passes
-concerned, no pass is interrupted, and the position write succeeds (a failed
-write restarts from the first ticket or this replica's own position, which can
-delay a ticket by one more cycle). The position lives in Redis, so it survives a
+bound. Assumptions: the ticket list and its order stay the same between the
+passes concerned, no pass is interrupted, passes do not overlap, the position
+is read successfully at the start of a pass, and the position write succeeds (a
+failed read or write restarts from the first ticket or this replica's own
+position, which can delay a ticket by one more cycle). Overlapping leaders can
+overwrite each other's position, and a pass cancelled during the position write
+may still leave that write applied. The position lives in Redis, so it survives a
 change of leader; if its ticket no longer exists the next pass starts from the
 first one. Example: 11 tickets of which the first ten stay busy and the last
 has a stranded entry behind three live ones: pass 1 gives the last ticket the
@@ -365,6 +369,90 @@ overselling. If the reconciler recomputes availability between a release's Mongo
 change and its Redis credit, availability is too high by those units until the
 next pass (MongoDB still blocks an oversell); the same gap exists without this
 change.
+
+### 5.5 Counter update of an ended reservation
+
+Releasing or finalizing a reservation changes two documents: the ledger row
+(`RESERVED` to `RELEASED`/`SOLD`) and the ticket counters (`reserved`, `sold`).
+The expiry sweep releases through the same path. If the second write was lost
+(error, crash, cancelled context), a retry saw the ended row, reported success
+and never touched the ticket, so the counters stayed wrong for good.
+
+**Choice.** A multi-document transaction would close the gap, but the root
+compose file runs a standalone `mongo:7` (no replica set) and the service
+standard is single-document atomicity, so it is not available everywhere the
+service runs. Applying the counters before the row ends was rejected: it frees
+units before the ledger agrees and can oversell. The service instead uses an
+owed marker on the ticket, like the pending holds of section 5.4.
+
+**Flow** (one extra write and one extra read compared with the previous
+conditional update plus counter update):
+
+1. Ticket: `$push` an entry `{_id: token, reservationId, quantity, sold, at}` to
+   `pendingEnds`. No counter changes.
+2. Ledger: compare-and-set `RESERVED` to the target status, only if the row's
+   `endAborted` does not contain the token, and store `endToken` (finalize also
+   stores the order id).
+3. Ticket: one update that matches only while the entry is present and, in the
+   same write, `$pull`s the entry, decrements `reserved` and (finalize) raises
+   `sold`. Exactly-once comes from the entry being present.
+
+The caller's context may end after step 2; step 3 and each clean-up run on a
+context detached from the caller's cancellation, with its full short timeout
+counted from the moment that write starts.
+
+**Fencing, without clocks.** Whoever finds an entry (a retry, the reconciler)
+resolves it against the ledger row:
+
+| Row | Action |
+|---|---|
+| `RESERVED` | add the token to `endAborted`, then drop the entry (the transition can no longer land) |
+| ended with this entry's token | apply it (step 3) |
+| ended with another token, or by a replica without tokens | drop the entry |
+| missing | drop the entry |
+
+A delayed step 2 therefore cannot end a row after its entry was dropped, and a
+delayed step 3 finds no entry. An attempt only reaches step 2 after step 1 was
+acknowledged, so a dropped entry never reappears. Time only decides when the
+reconciler first looks at an entry (`at` older than the pending-hold retry age);
+it never decides whether to apply.
+
+**Availability.** Counters change only after the row has ended, so any
+uncertain state leaves `reserved` too high and availability too low, never the
+other way. Redis is credited only by the call whose own apply matched; every
+other path drops the hold and lets the reconciler recompute from MongoDB.
+
+**Recovery bound.** Each pass looks at up to 50 tickets and 100 entries per
+ticket, runs before the availability recompute, and moves its position (Redis
+key `ticket-service:reconciler:end-resume`, in memory without Redis) past every
+ticket it visited whether or not it succeeded, so one failing ticket cannot
+starve the rest. The pass reads one ticket more than it handles to know whether
+a further page exists, so the position is empty after the last page even when
+the ticket count is a multiple of 50. Let `M` be the number of tickets with
+entries older than the retry age at the time of the pass: a cycle over them
+takes `max(1, ceil(M/50))` passes. Assumptions: `M` and the ticket order stay
+the same during the cycle, passes do not overlap, the position is read and
+written successfully, and the entries are older than the retry age when their
+ticket is reached (a pass cut short or a leader change adds the latency bound of
+section 5.4 for each pass).
+
+Limit: within one ticket a pass takes the first 100 due entries, and an entry
+that fails still uses one of those places. If 100 entries of one ticket kept
+failing, later entries on that ticket would not be reached. Failures there are
+MongoDB errors rather than properties of an entry, so this is not expected to
+last; a ticket with more than 100 due entries otherwise needs more than one
+cycle step, as the entries ahead of it are removed.
+
+**Redis availability.** When another caller or a retry applies the counters,
+this call does not credit Redis; availability stays too low until the next
+reconciler pass recomputes it from MongoDB (too low, never too high).
+
+**Rolling upgrade and rollback.** A row ended by a replica without this change
+carries no `endToken`, so a new replica never applies it a second time. What is
+not recovered: a counter update lost by an old replica, and counters stuck
+before this change, have no marker and are not repaired. After a rollback an
+entry left by a new replica stays unapplied until a new replica runs again and
+is never applied twice; old replicas ignore `pendingEnds`.
 
 ---
 

@@ -232,8 +232,14 @@ type TicketReservation struct {
 	// HoldToken ties the row to the CreateReservation attempt that wrote it;
 	// AbortToken marks a terminal row written by recovery for an attempt that
 	// never committed. Both are empty on rows written by older versions.
-	HoldToken  string     `bson:"holdToken,omitempty"`
-	AbortToken string     `bson:"abortToken,omitempty"`
+	HoldToken  string `bson:"holdToken,omitempty"`
+	AbortToken string `bson:"abortToken,omitempty"`
+	// EndToken names the pending end (see mongo_reservation_end.go) whose
+	// transition made the row RELEASED or SOLD; EndAborted lists attempts that
+	// recovery fenced so they can never end the row. Both are empty on rows
+	// ended by older versions, whose counter update is never repeated.
+	EndToken   string     `bson:"endToken,omitempty"`
+	EndAborted []string   `bson:"endAborted,omitempty"`
 	ExpiresAt  *time.Time `bson:"expiresAt,omitempty"` // nil means no expiry
 	CreatedAt  time.Time  `bson:"createdAt"`
 	UpdatedAt  time.Time  `bson:"updatedAt"`
@@ -364,6 +370,7 @@ type MongoTicketRepository struct {
 	quota        cache.QuotaManager // optional; nil means no Redis quota gate
 	log          *zap.Logger        // never nil; defaults to a no-op logger
 	ownsClient   bool               // true when this repository dialled the client and may disconnect it
+	followUp     time.Duration      // time each follow-up write of an ended reservation gets; 0 means postIncrementTimeout
 }
 
 // Option is a functional option for NewMongoTicketRepository.
@@ -374,6 +381,13 @@ type Option func(*MongoTicketRepository)
 // Redis Lua scripts as the hot-path gate; Mongo remains the source of truth.
 func WithQuotaManager(qm cache.QuotaManager) Option {
 	return func(r *MongoTicketRepository) { r.quota = qm }
+}
+
+// WithFollowUpTimeout sets how long each follow-up write after a reservation
+// ended (counter update, clean-up) may take. It exists so tests can use a short
+// time; the default is postIncrementTimeout.
+func WithFollowUpTimeout(d time.Duration) Option {
+	return func(r *MongoTicketRepository) { r.followUp = d }
 }
 
 // WithLogger attaches a structured logger used to surface compensation and
@@ -620,6 +634,11 @@ func ensureIndexes(ctx context.Context, coll *mongo.Collection) error {
 		{
 			Keys:    bson.D{{Key: "pendingHolds.at", Value: 1}},
 			Options: options.Index().SetName("idx_pendingHolds_at").SetSparse(true),
+		},
+		// Lets the reconciler find tickets with unsettled pending ends.
+		{
+			Keys:    bson.D{{Key: "pendingEnds.at", Value: 1}},
+			Options: options.Index().SetName("idx_pendingEnds_at").SetSparse(true),
 		},
 		// Multikey index backing ClaimPendingOutboxEvents. Without it every claim
 		// is a COLLSCAN of the whole tickets collection, ~2×/sec per relay replica
@@ -1340,116 +1359,20 @@ func (r *MongoTicketRepository) FindReservationByID(ctx context.Context, reserva
 	return &res, nil
 }
 
-// ReleaseReservation transitions a RESERVED reservation to RELEASED and
-// decrements the ticket's reserved counter. Uses atomic findOneAndUpdate on the
-// reservation document (status filter: RESERVED→RELEASED) to guard against
-// concurrent releases; no multi-document transaction is required.
-// Idempotent for RELEASED or EXPIRED.
+// ReleaseReservation transitions a RESERVED reservation to RELEASED and gives
+// its units back on the ticket, exactly once; see endReservation for how a lost
+// or interrupted counter update is recovered. Idempotent for RELEASED or
+// EXPIRED; ErrReservationConflict for SOLD.
 func (r *MongoTicketRepository) ReleaseReservation(ctx context.Context, reservationID string) error {
-	now := time.Now().UTC()
-
-	// Atomically transition the reservation from RESERVED to RELEASED.
-	// The filter on status:"RESERVED" means only one concurrent caller succeeds;
-	// the other sees MatchedCount==0 and treats it as an idempotent no-op.
-	resvFilter := bson.M{"_id": reservationID, "status": ReservationStatusReserved}
-	resvUpdate := bson.M{"$set": bson.M{"status": ReservationStatusReleased, "updatedAt": now}}
-	opts := options.FindOneAndUpdate().SetReturnDocument(options.After)
-
-	var updated TicketReservation
-	err := r.reservations.FindOneAndUpdate(ctx, resvFilter, resvUpdate, opts).Decode(&updated)
-	if errors.Is(err, mongo.ErrNoDocuments) {
-		// Either the reservation does not exist, or it is not in RESERVED state.
-		// Check what state it is actually in to give the right error.
-		res, findErr := r.FindReservationByID(ctx, reservationID)
-		if errors.Is(findErr, ErrReservationNotFound) {
-			return ErrReservationNotFound
-		}
-		if findErr != nil {
-			return findErr
-		}
-		switch res.Status {
-		case ReservationStatusReleased, ReservationStatusExpired:
-			return nil // already released — idempotent no-op
-		case ReservationStatusSold:
-			return ErrReservationConflict
-		}
-		return nil // should not reach here
-	}
-	if err != nil {
-		return fmt.Errorf("update reservation to RELEASED: %w", err)
-	}
-
-	// The reservation was successfully transitioned. Now decrement the ticket counter.
-	ticketUpdate := bson.M{
-		"$inc": bson.M{"reserved": -updated.Quantity, "version": 1},
-		"$set": bson.M{"updatedAt": now},
-	}
-	if _, updErr := r.collection.UpdateOne(ctx, bson.M{"_id": updated.TicketID}, ticketUpdate); updErr != nil {
-		return fmt.Errorf("decrement ticket reserved counter on release: %w", updErr)
-	}
-
-	// Restore the Redis availability counter after successful Mongo release.
-	r.releaseHold(ctx, ledgerHold(&updated))
-
-	return nil
+	return r.endReservation(ctx, reservationID, ReservationStatusReleased, "")
 }
 
 // FinalizeReservation transitions a RESERVED reservation to SOLD, sets orderId,
-// and moves quantity from reserved to sold on the ticket. Uses atomic
-// findOneAndUpdate on the reservation document (status filter: RESERVED→SOLD)
-// to guard against concurrent finalization; no multi-document transaction is
-// required. Idempotent for SOLD.
+// and moves its units from reserved to sold on the ticket, exactly once; see
+// endReservation. Idempotent for SOLD; ErrReservationConflict for RELEASED or
+// EXPIRED.
 func (r *MongoTicketRepository) FinalizeReservation(ctx context.Context, reservationID, orderID string) error {
-	now := time.Now().UTC()
-
-	// Atomically transition the reservation from RESERVED to SOLD.
-	resvFilter := bson.M{"_id": reservationID, "status": ReservationStatusReserved}
-	resvUpdate := bson.M{
-		"$set": bson.M{
-			"status":    ReservationStatusSold,
-			"orderId":   orderID,
-			"updatedAt": now,
-		},
-	}
-	opts := options.FindOneAndUpdate().SetReturnDocument(options.After)
-
-	var updated TicketReservation
-	err := r.reservations.FindOneAndUpdate(ctx, resvFilter, resvUpdate, opts).Decode(&updated)
-	if errors.Is(err, mongo.ErrNoDocuments) {
-		// Either the reservation does not exist, or it is not in RESERVED state.
-		res, findErr := r.FindReservationByID(ctx, reservationID)
-		if errors.Is(findErr, ErrReservationNotFound) {
-			return ErrReservationNotFound
-		}
-		if findErr != nil {
-			return findErr
-		}
-		switch res.Status {
-		case ReservationStatusSold:
-			return nil // already finalized — idempotent no-op
-		case ReservationStatusReleased, ReservationStatusExpired:
-			return ErrReservationConflict
-		}
-		return nil // should not reach here
-	}
-	if err != nil {
-		return fmt.Errorf("update reservation to SOLD: %w", err)
-	}
-
-	// Move quantity from reserved to sold on the ticket document.
-	ticketUpdate := bson.M{
-		"$inc": bson.M{"reserved": -updated.Quantity, "sold": updated.Quantity, "version": 1},
-		"$set": bson.M{"updatedAt": now},
-	}
-	if _, updErr := r.collection.UpdateOne(ctx, bson.M{"_id": updated.TicketID}, ticketUpdate); updErr != nil {
-		return fmt.Errorf("update ticket counters on finalize: %w", updErr)
-	}
-
-	// Clear the per-user reserved counter in Redis. Availability is NOT restored —
-	// the quantity was permanently sold.
-	r.dropHold(ctx, ledgerHold(&updated))
-
-	return nil
+	return r.endReservation(ctx, reservationID, ReservationStatusSold, orderID)
 }
 
 // ─── Reconciliation helpers ────────────────────────────────────────────────────
