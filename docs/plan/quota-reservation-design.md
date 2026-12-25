@@ -397,8 +397,9 @@ conditional update plus counter update):
    same write, `$pull`s the entry, decrements `reserved` and (finalize) raises
    `sold`. Exactly-once comes from the entry being present.
 
-The caller's context may end after step 2; step 3 and any clean-up run on a
-detached context with a short timeout.
+The caller's context may end after step 2; step 3 and each clean-up run on a
+context detached from the caller's cancellation, with its full short timeout
+counted from the moment that write starts.
 
 **Fencing, without clocks.** Whoever finds an entry (a retry, the reconciler)
 resolves it against the ledger row:
@@ -425,8 +426,26 @@ other path drops the hold and lets the reconciler recompute from MongoDB.
 ticket, runs before the availability recompute, and moves its position (Redis
 key `ticket-service:reconciler:end-resume`, in memory without Redis) past every
 ticket it visited whether or not it succeeded, so one failing ticket cannot
-starve the rest. A cycle over `M` tickets with entries takes `ceil(M/50)`
-passes; a ticket with more than 100 due entries needs more than one visit.
+starve the rest. The pass reads one ticket more than it handles to know whether
+a further page exists, so the position is empty after the last page even when
+the ticket count is a multiple of 50. Let `M` be the number of tickets with
+entries older than the retry age at the time of the pass: a cycle over them
+takes `max(1, ceil(M/50))` passes. Assumptions: `M` and the ticket order stay
+the same during the cycle, passes do not overlap, the position is read and
+written successfully, and the entries are older than the retry age when their
+ticket is reached (a pass cut short or a leader change adds the latency bound of
+section 5.4 for each pass).
+
+Limit: within one ticket a pass takes the first 100 due entries, and an entry
+that fails still uses one of those places. If 100 entries of one ticket kept
+failing, later entries on that ticket would not be reached. Failures there are
+MongoDB errors rather than properties of an entry, so this is not expected to
+last; a ticket with more than 100 due entries otherwise needs more than one
+cycle step, as the entries ahead of it are removed.
+
+**Redis availability.** When another caller or a retry applies the counters,
+this call does not credit Redis; availability stays too low until the next
+reconciler pass recomputes it from MongoDB (too low, never too high).
 
 **Rolling upgrade and rollback.** A row ended by a replica without this change
 carries no `endToken`, so a new replica never applies it a second time. What is
