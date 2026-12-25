@@ -53,6 +53,9 @@ func TestOrderConsumerDeadLetters(t *testing.T) {
 			completed(id, id, payloadMarker, `"quantity":1`),
 			completed(id, id, id, `"seatIds":["`+payloadMarker+`"]`),
 			completed(id, id, id, `"seatIds":["`+payloadMarker+`","`+payloadMarker+`"]`),
+			// Refused by the issuance service, not by decoding.
+			completed(id, id, id, `"seatIds":["`+id+`","`+id+`"],"quantity":2`),
+			completed(id, id, id, `"quantity":0`),
 		},
 		valid: []string{idGood},
 		validValues: []string{
@@ -68,7 +71,7 @@ func TestOrderConsumerDeadLetters(t *testing.T) {
 			issuance := service.NewIssuanceService(quotingCredentials{}, nil, 0, log)
 			consumer, err := appkafka.NewOrderConsumer([]string{brokers}, group,
 				completedHandler(func(ctx context.Context, data appkafka.OrderCompletedData) error {
-					if strings.Contains(fmt.Sprint(data), payloadMarker) {
+					if strings.Contains(fmt.Sprint(data), payloadMarker) || data.Quantity < 1 || data.OrderID == id && len(data.SeatIDs) > 1 {
 						return issuance.OnOrderCompleted(ctx, data)
 					}
 					return handle(data.OrderID)

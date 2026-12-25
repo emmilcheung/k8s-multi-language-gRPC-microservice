@@ -22,10 +22,13 @@ type kafkaReader interface {
 	partitionController
 }
 
-// dlqPublisher publishes raw bytes to a dead-letter topic.
+// dlqPublisher copies a record that cannot be processed to its dead-letter topic.
 type dlqPublisher interface {
-	Publish(topic string, key, value []byte) error
+	PublishToDLQ(source *confluent.Message, processingErr error) error
 }
+
+// ErrMalformedEvent marks a record that no retry can fix.
+var ErrMalformedEvent = errors.New("malformed event")
 
 const (
 	maxRetries     = 3
@@ -65,12 +68,12 @@ func (d OrderCompletedData) validateIDs() error {
 		{"orderId", d.OrderID}, {"ticketId", d.TicketID}, {"userId", d.UserID},
 	} {
 		if !isUUID(id.value) {
-			return fmt.Errorf("malformed event: %s is not a UUID", id.field)
+			return fmt.Errorf("%w: %s is not a UUID", ErrMalformedEvent, id.field)
 		}
 	}
 	for _, seatID := range d.SeatIDs {
 		if !isUUID(seatID) {
-			return errors.New("malformed event: seatIds has an entry that is not a UUID")
+			return fmt.Errorf("%w: seatIds has an entry that is not a UUID", ErrMalformedEvent)
 		}
 	}
 	return nil
@@ -183,9 +186,15 @@ func (c *OrderConsumer) loop(ctx context.Context, reader kafkaReader) {
 			c.log.Error("kafka consumer: processing failed, sending to DLQ",
 				zap.Error(processErr),
 				zap.String("topic", *msg.TopicPartition.Topic),
+				zap.Int32("partition", msg.TopicPartition.Partition),
+				zap.Int64("offset", int64(msg.TopicPartition.Offset)),
 			)
-			if dlqErr := c.producer.Publish(TopicOrderCompletedDLQ, msg.Key, msg.Value); dlqErr != nil {
-				c.log.Error("kafka consumer: DLQ publish failed, record will be read again", zap.Error(dlqErr))
+			if dlqErr := c.producer.PublishToDLQ(msg, processErr); dlqErr != nil {
+				c.log.Error("kafka consumer: DLQ publish failed, record will be read again", zap.Error(dlqErr),
+					zap.String("topic", *msg.TopicPartition.Topic),
+					zap.Int32("partition", msg.TopicPartition.Partition),
+					zap.Int64("offset", int64(msg.TopicPartition.Offset)),
+				)
 				held.hold(reader, msg, c.log)
 				continue
 			}
@@ -227,6 +236,9 @@ func (c *OrderConsumer) processMessage(ctx context.Context, msg *confluent.Messa
 			delay = min(delay*2, maxRetryDelay)
 		}
 		if err := c.handler.OnOrderCompleted(ctx, data); err != nil {
+			if errors.Is(err, ErrMalformedEvent) {
+				return fmt.Errorf("kafka consumer: %w", err)
+			}
 			lastErr = err
 			c.log.Warn("kafka consumer: handler error, retrying",
 				zap.Error(err),

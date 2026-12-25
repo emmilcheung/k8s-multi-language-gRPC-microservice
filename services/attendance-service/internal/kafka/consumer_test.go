@@ -57,7 +57,7 @@ type fakePublisher struct {
 	failed    func() // called after a failed publish
 }
 
-func (p *fakePublisher) Publish(_ string, _, _ []byte) error {
+func (p *fakePublisher) PublishToDLQ(_ *confluent.Message, _ error) error {
 	p.published++
 	if p.err != nil && p.failed != nil {
 		p.failed()
