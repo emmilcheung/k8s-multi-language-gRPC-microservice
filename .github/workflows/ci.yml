@@ -607,26 +607,25 @@ jobs:
         run: mvn --no-transfer-progress test -Dgroups="!integration" -DskipITs
         working-directory: services/order-service
 
+      # Keeps the integration-step check honest: it must reject skipped, truncated, stale,
+      # wrong-suite and failing reports.
+      - name: Integration report check self-test
+        run: scripts/test-check-failsafe-report.sh
+        working-directory: services/order-service
+
       - name: Integration tests (Testcontainers — PostgreSQL + Kafka)
         # Failsafe runs *IntegrationTest / *IT classes (see pom.xml); surefire (the unit step)
-        # excludes them. Maven exits 0 when failsafe finds no tests, so the step also checks
-        # that OrderIntegrationTest produced a report with at least one test. A failing test
-        # still fails the step through failsafe:verify.
+        # excludes them. Maven exits 0 when failsafe finds no tests or skips them all, so the
+        # step parses the fresh OrderIntegrationTest report and fails unless at least one test
+        # was executed (not skipped). A failing test also fails through failsafe:verify.
         run: |
           set -euo pipefail
           rm -rf target/failsafe-reports
+          marker=$(mktemp)
           mvn --no-transfer-progress test-compile failsafe:integration-test failsafe:verify
-          report=target/failsafe-reports/TEST-com.ticketing.orders.integration.OrderIntegrationTest.xml
-          if [ ! -f "$report" ]; then
-            echo "::error::OrderIntegrationTest did not run: no failsafe report at $report"
-            exit 1
-          fi
-          tests=$(sed -n 's/.*<testsuite [^>]*[ ]tests="\([0-9]*\)".*/\1/p' "$report" | head -n1)
-          echo "OrderIntegrationTest ran ${tests:-0} tests"
-          if [ "${tests:-0}" -lt 1 ]; then
-            echo "::error::OrderIntegrationTest ran 0 tests"
-            exit 1
-          fi
+          python3 scripts/check-failsafe-report.py \
+            target/failsafe-reports/TEST-com.ticketing.orders.integration.OrderIntegrationTest.xml \
+            com.ticketing.orders.integration.OrderIntegrationTest "$marker"
         working-directory: services/order-service
         env:
           TESTCONTAINERS_RYUK_DISABLED: "false"
