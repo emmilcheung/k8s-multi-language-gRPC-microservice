@@ -101,12 +101,15 @@ src/
 
 ### Consumer
 
-- Consumes: `payments.payment.captured`, `expiration.order.expired` (and any other domain events that affect the order lifecycle).
+- Consumes: `payments.payment.captured`, `payments.payment.initiated`, `payments.payment.failed`, `expiration.order.expiration_complete`, `tickets.ticket.created`, `tickets.ticket.updated`.
+- Ticket copy (`order_tickets`): the two ticket topics have no common order, so an event is applied only if its `data.version` is higher than the row's `ticket_version`. An event without a version is dead-lettered. Rows from before that column count as version 1.
 - Consumer group: `order-service`.
 - **Idempotent handlers** — the same message may arrive more than once. Check for existing state before processing.
 - Commit offsets after successful processing (ack mode `MANUAL_IMMEDIATE`, one record at a time). Acknowledge only after the database transaction has committed.
-- On failure: three retries after the first delivery, with back-off of 1, 2 and 4 s (`DefaultErrorHandler`), then route to `<original-topic>.dlq` (`KafkaConfig`; topics provisioned in `infra/helm/files/topics.yaml`). If the .dlq publish itself fails the record is not skipped: the consumer redelivers it and retries the cycle until the .dlq accepts it. Once the .dlq has accepted a record, its offset is committed. Never silently discard.
-- A `.dlq` can still contain duplicates (for example after a lost acknowledgement): deduplicate by original topic, partition and offset (`kafka_dlt-original-*` headers). During a rollback check both `<topic>.dlq` and `<topic>-dlt`, because the previous version dead-lettered to `-dlt`.
+- On failure: three retries after the first delivery, with back-off of 1, 2 and 4 s (`DefaultErrorHandler`), then route to `<original-topic>.dlq` (`KafkaConfig`; topics provisioned in `infra/helm/files/topics.yaml`). If the .dlq publish itself fails the record is not skipped: the consumer redelivers it and retries the cycle until the .dlq accepts it. Once the .dlq has accepted a record, its offset is committed. Never silently discard. A failing .dlq publish blocks its own partition, and the retries and publish waits run on the consumer thread, so they also delay the other partitions that the same consumer holds.
+- A `.dlq` can still contain duplicates: after a lost acknowledgement, or when the .dlq accepted a record but committing its offset failed and a rebalance or restart redelivers it. Deduplicate by original topic, partition and offset (`kafka_dlt-original-*` headers).
+- Only versions before PR #177 dead-lettered to `<topic>-dlt`. When rolling back to one of those, check both `<topic>.dlq` and `<topic>-dlt`.
+- Failed publishes (.dlq and outbox) are logged without the record's key or payload; keep it that way (`KafkaConfig`).
 
 ### Producer (via transactional outbox)
 

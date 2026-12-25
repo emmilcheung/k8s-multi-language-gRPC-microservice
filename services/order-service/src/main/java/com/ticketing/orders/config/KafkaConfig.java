@@ -124,14 +124,15 @@ public class KafkaConfig {
      * when a later record on the same partition is processed. Spring applies it only with
      * ack mode {@code MANUAL_IMMEDIATE} (set in {@code application.yml}) and ignores it
      * otherwise. A .dlq can still hold duplicates, for example when an acknowledgement is
-     * lost or the service stops between the publish and the commit; deduplicate by the
-     * original topic, partition and offset.
+     * lost, or the offset commit fails or the service stops after the publish and a rebalance
+     * redelivers the record; deduplicate by the original topic, partition and offset.
      *
      * <p>If publishing to the .dlq topic fails (broker down, topic missing, no acknowledgement
      * within {@link #DLQ_SEND_TIMEOUT}), the recoverer throws. The error handler then does not
      * commit the record: it seeks back to it and runs the retry cycle again, logging the
      * failure each time. The record is never skipped, so nothing is lost; the partition stays
-     * blocked until the .dlq topic accepts the record. That is deliberate: a missing .dlq
+     * blocked until the .dlq topic accepts the record, and the other partitions of the same
+     * consumer are delayed while this one retries. That is deliberate: a missing .dlq
      * topic is an operations fault that should be visible as consumer lag and error logs.
      */
     public static DefaultErrorHandler deadLetterErrorHandler(KafkaOperations<String, String> operations,
