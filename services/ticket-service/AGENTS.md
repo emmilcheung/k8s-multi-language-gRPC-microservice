@@ -14,7 +14,7 @@
 | **Module** | `github.com/acme/ticket-service` |
 | **Test tooling** | `testify` + `testcontainers-go` |
 | **Database** | MongoDB (official Go driver v2) |
-| **Messaging** | Kafka producer (`confluent-kafka-go/v2`) |
+| **Messaging** | Kafka producer + consumers (`confluent-kafka-go/v2`) |
 | **gRPC** | Server — exposes `TicketService` (proto: `/proto/tickets/v1/`) |
 | **HTTP port** | 3001 |
 
@@ -55,7 +55,7 @@ internal/
   handler/              ← Echo HTTP handlers (thin — delegate to service layer)
   service/              ← business logic
   repository/           ← MongoDB data access (mongo-driver) + caching decorator
-  kafka/                ← Kafka producer setup + message publishing
+  kafka/                ← Kafka producer, order-events consumer, redelivery of held partitions
   grpc/                 ← gRPC server implementation (generated interface)
   cache/                ← Redis cache helpers
   middleware/           ← Echo middleware (logging, tracing, metrics, recovery)
@@ -99,6 +99,17 @@ test/                   ← integration tests (Testcontainers)
 - Producer config: `acks=all`, `enable.idempotence=true`.
 - Event envelope must follow CloudEvents v1.0 (see [§04](../../docs/04-asynchronous-messaging.md)).
 - On producer failure: log at `ERROR` with the failing message payload (no PII), then surface a `500` to the caller — **never silently discard**.
+
+---
+
+## Kafka — Consumer Rules
+
+- Two consumers: order events (`internal/kafka/consumer.go`, group `ticket-service`: `orders.order.created`, `.cancelled`, `.completed`) and, with `SEARCH_BACKEND=opensearch`, the search indexer (`internal/search/indexer.go`, group `ticket-service-search-indexer`: `tickets.ticket.created`, `.updated`).
+- Seated orders: a `.cancelled` or `.completed` event with `seatIds` carries a venue-service reservation id, so it is committed with no work here. Without `seatIds`, a reservation that cannot be released or finalized is a failure.
+- A failing record is tried three times with back-off and then published to `<topic>.dlq`; its offset is committed once the `.dlq` has accepted it. The indexer sends a record it cannot decode straight to the `.dlq`.
+- If the `.dlq` publish fails, the partition is paused, then rewound to that record and tried again, until the `.dlq` accepts it. Nothing behind it is read or committed; other partitions go on (see [§04](../../docs/04-asynchronous-messaging.md)).
+- A record cut short by shutdown is neither dead-lettered nor committed.
+- Errors and logs on these paths never include the event payload.
 
 ---
 
