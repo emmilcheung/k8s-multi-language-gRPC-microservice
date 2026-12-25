@@ -118,6 +118,23 @@ type holdResolution struct {
 // resolvers, a creator finishing late, or a crash between the two steps
 // (the marker row records that units still have to be returned) all converge.
 func (r *MongoTicketRepository) resolvePendingHold(ctx context.Context, ticketID string, h pendingHold) (holdResolution, error) {
+	outcome, status, err := r.fenceHold(ctx, ticketID, h)
+	switch outcome {
+	case holdAborted:
+		settled, settleErr := r.settlePendingHold(ctx, ticketID, h, true)
+		return holdResolution{Outcome: holdAborted, Settled: settled}, settleErr
+	case holdCommitted:
+		settled, settleErr := r.settlePendingHold(ctx, ticketID, h, false)
+		return holdResolution{Outcome: holdCommitted, Status: status, Settled: settled}, settleErr
+	}
+	return holdResolution{Outcome: holdUnknown}, err
+}
+
+// fenceHold is the ledger fence shared by pending-hold recovery and buyer-count
+// recovery. It tries to insert a terminal row under the hold's reservation ID
+// marked with the hold's token; the unique _id decides whether the attempt can
+// still commit (see resolvePendingHold). It changes nothing on the ticket.
+func (r *MongoTicketRepository) fenceHold(ctx context.Context, ticketID string, h pendingHold) (holdOutcome, ReservationStatus, error) {
 	now := time.Now().UTC()
 	marker := &TicketReservation{
 		ID: h.ReservationID, TicketID: ticketID, UserID: h.UserID, Quantity: h.Quantity,
@@ -126,22 +143,19 @@ func (r *MongoTicketRepository) resolvePendingHold(ctx context.Context, ticketID
 	_, insErr := r.reservations.InsertOne(ctx, marker)
 	switch {
 	case insErr == nil:
-		settled, err := r.settlePendingHold(ctx, ticketID, h, true)
-		return holdResolution{Outcome: holdAborted, Settled: settled}, err
+		return holdAborted, "", nil
 	case mongo.IsDuplicateKeyError(insErr):
 		var row TicketReservation
 		if err := r.reservations.FindOne(ctx, bson.M{"_id": h.ReservationID}).Decode(&row); err != nil {
 			// Not knowing who owns the row: leave the entry for a later pass.
-			return holdResolution{Outcome: holdUnknown}, fmt.Errorf("read reservation holding id: %w", err)
+			return holdUnknown, "", fmt.Errorf("read reservation holding id: %w", err)
 		}
 		if row.HoldToken == h.ID {
-			settled, err := r.settlePendingHold(ctx, ticketID, h, false)
-			return holdResolution{Outcome: holdCommitted, Status: row.Status, Settled: settled}, err
+			return holdCommitted, row.Status, nil
 		}
-		settled, err := r.settlePendingHold(ctx, ticketID, h, true)
-		return holdResolution{Outcome: holdAborted, Settled: settled}, err
+		return holdAborted, "", nil
 	default:
-		return holdResolution{Outcome: holdUnknown}, fmt.Errorf("insert abort marker: %w", insErr)
+		return holdUnknown, "", fmt.Errorf("insert abort marker: %w", insErr)
 	}
 }
 

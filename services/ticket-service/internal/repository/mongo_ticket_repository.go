@@ -1058,6 +1058,11 @@ func (r *MongoTicketRepository) CreateReservation(ctx context.Context, res *Tick
 	//
 	// If the availability key is not initialised (ErrKeyNotInitialised) we fall
 	// through to Mongo — the reservation ledger is authoritative.
+	// The attempt's token exists before the Redis step so the Redis entry, the
+	// pending hold and the ledger row all carry it.
+	holdToken := uuid.NewString()
+	res.HoldToken = holdToken
+	qh := cache.Hold{Token: holdToken, TicketID: res.TicketID, UserID: res.UserID, ReservationID: res.ID, Quantity: res.Quantity}
 	var redisReserved bool
 	if r.quota != nil {
 		var maxPerUser int
@@ -1067,7 +1072,7 @@ func (r *MongoTicketRepository) CreateReservation(ctx context.Context, res *Tick
 		// maxPerUser == 0 means the ticket was not found; Mongo will return
 		// ErrTicketNotFound below — no need to call Redis.
 		if maxPerUser > 0 {
-			redisErr := r.quota.Reserve(ctx, res.TicketID, res.UserID, res.Quantity, maxPerUser)
+			redisErr := r.quota.Reserve(ctx, qh, maxPerUser, now.Add(DefaultPendingHoldRetryAfter))
 			switch {
 			case errors.Is(redisErr, cache.ErrKeyNotInitialised):
 				// Key absent — fall through to Mongo; do not set redisReserved.
@@ -1076,6 +1081,10 @@ func (r *MongoTicketRepository) CreateReservation(ctx context.Context, res *Tick
 			case errors.Is(redisErr, cache.ErrUserLimitExceeded):
 				return ErrPerUserLimitExceeded
 			case redisErr != nil:
+				// The script may have run even though the reply was lost, and may
+				// still run later. Remove the entry by token now; if it is applied
+				// after this, recovery finds an entry no attempt can commit.
+				r.releaseHold(ctx, qh)
 				return fmt.Errorf("redis reserve: %w", redisErr)
 			default:
 				redisReserved = true
@@ -1092,7 +1101,7 @@ func (r *MongoTicketRepository) CreateReservation(ctx context.Context, res *Tick
 	ticket, findErr := r.FindByID(ctx, res.TicketID)
 	if findErr != nil {
 		if redisReserved {
-			_ = r.quota.Release(ctx, res.TicketID, res.UserID, res.Quantity)
+			r.releaseHold(ctx, qh)
 		}
 		return findErr // ErrTicketNotFound or wrapped error
 	}
@@ -1102,7 +1111,7 @@ func (r *MongoTicketRepository) CreateReservation(ctx context.Context, res *Tick
 	available := ticket.Quota - ticket.Reserved - ticket.Sold
 	if available < res.Quantity {
 		if redisReserved {
-			_ = r.quota.Release(ctx, res.TicketID, res.UserID, res.Quantity)
+			r.releaseHold(ctx, qh)
 		}
 		return ErrInsufficientQuota
 	}
@@ -1110,13 +1119,13 @@ func (r *MongoTicketRepository) CreateReservation(ctx context.Context, res *Tick
 	userActive, sumErr := r.sumUserActiveReservations(ctx, res.TicketID, res.UserID)
 	if sumErr != nil {
 		if redisReserved {
-			_ = r.quota.Release(ctx, res.TicketID, res.UserID, res.Quantity)
+			r.releaseHold(ctx, qh)
 		}
 		return fmt.Errorf("check per-user limit: %w", sumErr)
 	}
 	if userActive+res.Quantity > ticket.MaxPerUser {
 		if redisReserved {
-			_ = r.quota.Release(ctx, res.TicketID, res.UserID, res.Quantity)
+			r.releaseHold(ctx, qh)
 		}
 		return ErrPerUserLimitExceeded
 	}
@@ -1137,8 +1146,6 @@ func (r *MongoTicketRepository) CreateReservation(ctx context.Context, res *Tick
 	// The same atomic update records a pending hold describing these units. It is
 	// removed once the ledger row exists, or settled by compensation/recovery,
 	// so the counter increment is never left without an owner.
-	holdToken := uuid.NewString()
-	res.HoldToken = holdToken
 	hold := newPendingHold(holdToken, res, now)
 	ticketUpdate := bson.M{
 		"$inc":  bson.M{"reserved": res.Quantity, "version": 1},
@@ -1150,13 +1157,13 @@ func (r *MongoTicketRepository) CreateReservation(ctx context.Context, res *Tick
 		if redisReserved {
 			if definiteWriteFailure(updErr) {
 				// The server rejected the update: nothing was added to `reserved`.
-				_ = r.quota.Release(ctx, res.TicketID, res.UserID, res.Quantity)
+				r.releaseHold(ctx, qh)
 			} else {
 				// The update may have landed, and its pending entry may already be
 				// recovered with availability rebuilt from the counter. Crediting
 				// availability here could count the units twice, so only the buyer's
 				// count is cleared; the reconciler restores availability.
-				r.releaseBuyerCount(ctx, res)
+				r.dropHold(ctx, qh)
 			}
 		}
 		return fmt.Errorf("increment ticket reserved counter: %w", updErr)
@@ -1164,7 +1171,7 @@ func (r *MongoTicketRepository) CreateReservation(ctx context.Context, res *Tick
 	if result.MatchedCount == 0 {
 		// Filter did not match — either the ticket disappeared or quota is now exhausted.
 		if redisReserved {
-			_ = r.quota.Release(ctx, res.TicketID, res.UserID, res.Quantity)
+			r.releaseHold(ctx, qh)
 		}
 		return ErrInsufficientQuota
 	}
@@ -1233,35 +1240,62 @@ func (r *MongoTicketRepository) CreateReservation(ctx context.Context, res *Tick
 		if settled && settleErr == nil {
 			// This call moved the units out of `reserved` itself, so it also
 			// returns them to Redis availability.
-			if relErr := r.quota.Release(ctx, res.TicketID, res.UserID, res.Quantity); relErr != nil {
-				r.log.Error("failed to release Redis quota after reservation insert failure",
-					zap.String("ticketId", res.TicketID),
-					zap.String("userId", res.UserID),
-					zap.Int("quantity", res.Quantity),
-					zap.Error(relErr))
-			}
+			r.releaseHold(ctx, qh)
 		} else {
 			// Someone else already settled the entry (availability was rebuilt
 			// from the counter since) or settling failed (the counter still
 			// holds the units). Either way availability is the reconciler's:
-			// only the buyer's count is cleared here.
-			r.releaseBuyerCount(ctx, res)
+			// only the buyer's entry is removed here.
+			r.dropHold(ctx, qh)
 		}
 	}
 	return fmt.Errorf("insert reservation: %w", insErr)
 }
 
-// releaseBuyerCount lowers only the buyer's Redis count for a reservation that
-// was never created, leaving availability to whoever moved the units in MongoDB.
-// It uses the finalize script, which decrements exactly that count.
-func (r *MongoTicketRepository) releaseBuyerCount(ctx context.Context, res *TicketReservation) {
-	if err := r.quota.Finalize(ctx, res.TicketID, res.UserID, res.Quantity); err != nil {
-		r.log.Error("failed to clear buyer's Redis count after failed reservation",
-			zap.String("ticketId", res.TicketID),
-			zap.String("userId", res.UserID),
-			zap.Int("quantity", res.Quantity),
+// redisCleanupTimeout bounds a Redis clean-up that must run even when the
+// caller's context is already cancelled.
+const redisCleanupTimeout = 5 * time.Second
+
+// releaseHold removes the attempt's Redis entry and returns its units to
+// availability, but only if this call removed the entry. Use it only when this
+// attempt itself is the one that gives the units back.
+func (r *MongoTicketRepository) releaseHold(ctx context.Context, h cache.Hold) {
+	r.removeHold(ctx, h, true)
+}
+
+// dropHold removes the attempt's Redis entry and leaves availability to the
+// reconciler. Use it whenever someone else may already have moved the units.
+func (r *MongoTicketRepository) dropHold(ctx context.Context, h cache.Hold) {
+	r.removeHold(ctx, h, false)
+}
+
+// removeHold runs on a context a cancelled caller cannot strand. A failure is
+// logged and left to recovery, which removes the entry once the ledger shows
+// the attempt can no longer commit.
+func (r *MongoTicketRepository) removeHold(ctx context.Context, h cache.Hold, credit bool) {
+	if r.quota == nil || h.Token == "" {
+		return
+	}
+	cctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), redisCleanupTimeout)
+	defer cancel()
+	var err error
+	if credit {
+		_, err = r.quota.Release(cctx, h)
+	} else {
+		_, err = r.quota.Finalize(cctx, h)
+	}
+	if err != nil {
+		r.log.Error("failed to remove Redis hold; recovery will settle it",
+			zap.String("ticketId", h.TicketID),
+			zap.String("userId", h.UserID),
+			zap.String("holdToken", h.Token),
 			zap.Error(err))
 	}
+}
+
+// ledgerHold builds the Redis hold a ledger row's units were recorded under.
+func ledgerHold(row *TicketReservation) cache.Hold {
+	return cache.Hold{Token: row.HoldToken, TicketID: row.TicketID, UserID: row.UserID, ReservationID: row.ID, Quantity: row.Quantity}
 }
 
 // sumUserActiveReservations returns the total quantity of RESERVED reservations
@@ -1355,9 +1389,7 @@ func (r *MongoTicketRepository) ReleaseReservation(ctx context.Context, reservat
 	}
 
 	// Restore the Redis availability counter after successful Mongo release.
-	if r.quota != nil {
-		_ = r.quota.Release(ctx, updated.TicketID, updated.UserID, updated.Quantity)
-	}
+	r.releaseHold(ctx, ledgerHold(&updated))
 
 	return nil
 }
@@ -1415,9 +1447,7 @@ func (r *MongoTicketRepository) FinalizeReservation(ctx context.Context, reserva
 
 	// Clear the per-user reserved counter in Redis. Availability is NOT restored —
 	// the quantity was permanently sold.
-	if r.quota != nil {
-		_ = r.quota.Finalize(ctx, updated.TicketID, updated.UserID, updated.Quantity)
-	}
+	r.dropHold(ctx, ledgerHold(&updated))
 
 	return nil
 }

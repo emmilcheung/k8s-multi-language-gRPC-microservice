@@ -199,48 +199,172 @@ Both operations are idempotent:
 
 ### 5.1 Key Structure
 
-Use Redis hash tags so the design remains compatible with Redis Cluster.
+Use Redis hash tags so the design remains compatible with Redis Cluster. IDs are
+URL-escaped inside the keys, so an ID containing `:`, `{` or `}` cannot collide
+with another key, and IDs are never parsed back out of a key.
 
 ```text
-ticket-service:{ticketId}:available                  -> STRING int
-ticket-service:{ticketId}:user-reserved:{userId}    -> STRING int
+ticket-service:{ticketId}:available             -> STRING int   quota - reserved - sold
+ticket-service:{ticketId}:buyer-holds:{userId}  -> HASH         holdToken -> "<qty>:<reservationId>"   (one hash per buyer)
+ticket-service:{ticketId}:hold-index            -> ZSET         "<len(user)>:<user><holdToken>" scored by the time it is next due for a check (ms)
 ```
 
 Notes:
 
-- Both keys share the `{ticketId}` hash tag and can participate in one Lua script.
+- All keys share the `{ticketId}` hash tag and can participate in one Lua script.
 - Keys are persistent inventory keys by design. This is one of the rare intentional exceptions to the default TTL guideline.
+- There is one entry per create attempt, keyed by the attempt's `holdToken`
+  (generated before the Redis step and also stored on the ledger row), in the
+  hash of the buyer who made it. **No sum is stored.** A buyer's count is the sum
+  of the quantities in their own hash, added up by the reserve script (a buyer has
+  few entries, since each holds at least one unit of a capped total). The count
+  therefore cannot disagree with the entries behind it, and losing any single key
+  cannot make one hold's removal lower another's count: removal is by token in
+  that buyer's hash and subtracts nothing when the token is not there.
+- The index member names the buyer as well as the token, so recovery finds an
+  entry without a ticket-wide hash.
+- The earlier per-buyer integer `ticket-service:{ticketId}:user-reserved:{userId}`
+  is no longer read or written. Leftover keys are inert and may be deleted with
+  `SCAN MATCH 'ticket-service:*:user-reserved:*'` + `DEL`.
 
 ### 5.2 Reserve Lua Script
 
 Inputs:
 
-- availability key
-- per-user reserved key
-- requested quantity
-- maxPerUser
+- availability, the buyer's `buyer-holds` hash and `hold-index` keys
+- holdToken, requested quantity, maxPerUser, first check time, encoded entry, the buyer's part of the index member
 
 Behavior:
 
-1. fail if `available < quantity`
-2. fail if `userReserved + quantity > maxPerUser`
-3. decrement availability
-4. increment user reserved count
-5. return remaining inventory
+1. add up the buyer's own entries, and add any of their index members that are
+   missing back to `hold-index` (due at this attempt's first check time, existing
+   members keep their time). This happens before any refusal below, so an attempt
+   that is refused repairs the index too
+2. if the token is already in the buyer's hash, succeed without debiting again (a retry of the same attempt)
+3. fail if the availability key is absent (the caller reseeds from MongoDB and retries)
+4. fail if `available < quantity`
+5. fail if `sum + quantity > maxPerUser`
+6. decrement availability, add the entry to the buyer's hash and its member to `hold-index`
+7. return remaining inventory
 
 ### 5.3 Release / Finalize Lua Scripts
 
+Both take the token from the ledger row and act on that one entry:
+
 `ReleaseReservation`:
 
-- increments availability
-- decrements per-user reserved count
+- if the entry exists in that buyer's hash: removes it and its index member and
+  returns its units to availability, all in the one script
+- if the entry is gone (already released, recovered, or never recorded): does nothing
 
 `FinalizeReservation`:
 
-- decrements per-user reserved count only
+- removes the entry and its index member only
 - does not change availability because the quantity was already removed at reserve time
 
-These scripts are only executed after the reservation ledger state transition is validated.
+Because removal is by token and happens at most once, a release or finalize that
+is repeated, delayed, or arrives after recovery cannot lower another hold's
+units. These scripts are only executed after the reservation ledger state
+transition is validated.
+
+### 5.4 Recovery of stranded entries
+
+If a release, finalize or sweep loses its Redis step, the entry stays and the
+buyer's count is too high. The reconciler checks due entries (via `hold-index`, reading each entry from its buyer's hash)
+against the reservation ledger, one entry at a time:
+
+| Ledger | Action |
+|---|---|
+| row carries this token and is `RESERVED` | keep (live) |
+| row carries this token and has ended | remove |
+| row carries another token (or none) | remove (this attempt can never commit) |
+| no row | write the abort marker under the reservation ID (the fence a pending-hold recovery uses), then remove |
+| ledger unreadable or unfenceable | keep |
+
+Removal is by token and never credits availability, so recovery runs after the
+pass has recomputed availability for every ticket; the time it takes cannot make
+the MongoDB values written to Redis old. Ledger rows of a batch (200 entries)
+are read with one query; an ended row never becomes active again, so acting on
+that read is safe, and entries with no row are fenced one at a time.
+
+Time only decides **when** an entry is checked, never whether removing it is
+safe. A new entry is first checked 2 minutes after it was created. An entry found
+live is checked again 1 minute later, i.e. in every pass.
+
+Latency: a stranded entry is removed by the first pass after its first check
+becomes due, however often it was seen live before. When every tick leads to a
+pass that is **one reconcile interval plus 2 minutes** (5 + 2 minutes by
+default). The pass only runs on the replica that wins the leader lease, which
+lasts one interval and is not released after a successful pass (unchanged from
+main). A tick that arrives just before the lease expires finds it held, so a
+pass can be missed, and when the leader crashes mid-pass the next pass waits for
+the lease to expire. The bound that includes a missed tick or a leader change is
+therefore **two reconcile intervals plus 2 minutes** (12 minutes by default);
+each further missed tick adds one interval.
+
+Work per pass is bounded: the index members read (including ones whose entry is
+already gone, which are dropped as they are found) count against 1,000 per
+ticket and 10,000 per pass. Whether another batch is read depends on how many
+members the last batch read, not on how many still had an entry. If a ticket has
+more due entries than one turn reads, each turn reads the ones that have been
+due longest. Let `A` = 1,000 (reads per ticket turn), `B` = 10,000 (reads per
+pass), `N` = the number of tickets and `k` = the number of turns a ticket needs
+to reach its stranded entry (`ceil((due entries ahead of it + 1) / A)`).
+
+A pass stops in one of two ways: it completes the whole ticket list, or it
+spends its budget. It stores where the next pass continues: the first ticket it
+did not reach, or, if the budget cut a ticket's turn short, that same ticket,
+which then gets a full allowance. A ticket that used its full `A` does not hold
+the position. The position is written only when the pass ends with a known
+outcome, so a pass that is cancelled keeps the position it started from.
+
+Bound, in the worst case where every ticket always has due entries (live
+entries become due again before each pass). Between two turns of a ticket X,
+every other ticket reads at most `A`, plus at most one cut ticket per pass
+boundary that is read again for up to another `A`. If X is passed over for `p`
+whole passes, those passes read `p·B` in total, so
+`p·B <= (N-1)·A + (p-1)·A`, i.e. `p <= (N-2)·A / (B-A)`. With the defaults
+that is `p <= floor((N-2)/9)`. X therefore gets a turn at least every
+`floor((N-2)/9) + 1` passes (1 pass for up to 10 tickets, 2 for 11 to 19) and
+its stranded entry is checked within `k · (floor((N-2)/9) + 1)` passes. Add the
+latency bound above for the tick and leader-change cost of each pass. When the
+tickets are not all busy a pass finishes the list early, so this is an upper
+bound. Assumptions: the ticket list stays the same between the passes
+concerned, no pass is interrupted, and the position write succeeds (a failed
+write restarts from the first ticket or this replica's own position, which can
+delay a ticket by one more cycle). The position lives in Redis, so it survives a
+change of leader; if its ticket no longer exists the next pass starts from the
+first one. Example: 11 tickets of which the first ten stay busy and the last
+has a stranded entry behind three live ones: pass 1 gives the last ticket the
+rest of the budget, pass 2 starts there with a full allowance and removes it.
+
+Losing one Redis key (the keys have no TTL, but Redis can lose data on a
+failover or a flush) is handled without manual action:
+
+| Key lost | What happens |
+|---|---|
+| availability | reserve answers "reseed required" and reseeds from MongoDB; the pass recomputes it |
+| a buyer's hash | those holds are forgotten: the count drops to what is left (never above), index members without an entry are dropped when found, and a later release of a forgotten hold removes nothing and lowers nothing else; the pass recomputes availability |
+| the index | the entries stay and count, but are not checked until the buyer's next attempt (accepted or **refused**) puts the members back; they are then checked within the latency bound above |
+
+What a buyer can do while their entries are lost: after their hash is lost they
+can reserve up to the cap again, so for a while they may hold more than the cap
+(for example the forgotten live holds plus a new cap's worth). MongoDB's quota
+guard still bounds the inventory, and the extra holds end by release, finalize or
+expiry like any other. They are never refused for good: a count that is too high
+can only come from entries that exist, and those are removed by the recovery
+above; after an index loss the buyer's own next attempt starts that recovery.
+
+Known limits: after total Redis loss buyer counts restart at zero (MongoDB's
+quota guard still bounds inventory); a buyer whose index was lost and who never
+tries again keeps a stranded entry unchecked (it only affects that buyer, and
+their next attempt repairs it); during a rolling upgrade, old replicas keep using
+the old key family, so a buyer's count can be briefly under- or over-stated until
+they are replaced; MongoDB's conditional update remains the authority against
+overselling. If the reconciler recomputes availability between a release's MongoDB
+change and its Redis credit, availability is too high by those units until the
+next pass (MongoDB still blocks an oversell); the same gap exists without this
+change.
 
 ---
 
@@ -449,7 +573,7 @@ Run a periodic job in `ticket-service`:
 1. scan all active reservations
 2. recompute per-ticket `reserved`
 3. compare with ticket document counters
-4. compare with Redis availability and per-user reserved counts
+4. compare with Redis availability, and check the per-buyer entries against the ledger (section 5.4)
 5. correct Redis drift to match Mongo
 6. alert on durable drift rather than silently rewriting Mongo
 

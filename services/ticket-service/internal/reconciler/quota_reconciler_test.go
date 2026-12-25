@@ -2,6 +2,7 @@ package reconciler_test
 
 import (
 	"context"
+	"fmt"
 	"testing"
 	"time"
 
@@ -330,4 +331,251 @@ func TestRun_ShouldNotWriteAvailability_WhenMongoReadFailsTransiently(t *testing
 
 	require.Error(t, rec.Run(context.Background()))
 	assert.Empty(t, qm.seeds, "a failed Mongo read must not write any availability")
+}
+
+// hungrySweeper reports every ticket as having more due entries than any batch,
+// so one ticket always uses its whole allowance.
+type hungrySweeper struct {
+	stubSweeper
+	checked map[string]int
+}
+
+func (h *hungrySweeper) RecoverBuyerHolds(_ context.Context, ticketID string, limit int) (repository.BuyerHoldStats, error) {
+	h.checked[ticketID] += limit
+	return repository.BuyerHoldStats{Checked: limit, Kept: limit}, nil
+}
+
+// Entries of tickets with a lot of due work must not starve the tickets behind
+// them: when a pass runs out of budget, the next one resumes where it stopped.
+func TestReconciler_Run_ShouldResumeBuyerHoldChecks_WhenPassRunsOutOfBudget(t *testing.T) {
+	qm, rdb, cleanup := newTestRedisQuotaManager(t)
+	defer cleanup()
+
+	var tickets []*repository.Ticket
+	for i := 0; i < 14; i++ {
+		tickets = append(tickets, gaTicket(fmt.Sprintf("t%02d", i), 10, 0, 0))
+	}
+	sw := &hungrySweeper{checked: map[string]int{}}
+	r := reconciler.New(&stubTicketRepo{tickets: tickets}, sw, qm, rdb, 0, newTestLogger(t))
+
+	require.NoError(t, r.Run(context.Background()))
+	assert.Positive(t, sw.checked["t00"])
+	assert.Zero(t, sw.checked["t13"], "the first pass ran out of budget before the last tickets")
+
+	require.NoError(t, r.Run(context.Background()))
+	assert.Positive(t, sw.checked["t13"], "the next pass reaches the tickets the first one skipped")
+	assert.Equal(t, 1000, sw.checked["t13"], "starting with them, before going back to the front")
+}
+
+// If the ticket a pass stopped at is gone (deleted or turned into a seated
+// ticket) by the next pass, buyer-entry checks start again from the first ticket
+// rather than being skipped.
+func TestReconciler_Run_ShouldRestartBuyerHoldChecks_WhenResumeTicketIsGone(t *testing.T) {
+	qm, rdb, cleanup := newTestRedisQuotaManager(t)
+	defer cleanup()
+
+	var tickets []*repository.Ticket
+	for i := 0; i < 14; i++ {
+		tickets = append(tickets, gaTicket(fmt.Sprintf("t%02d", i), 10, 0, 0))
+	}
+	repo := &stubTicketRepo{tickets: tickets}
+	sw := &hungrySweeper{checked: map[string]int{}}
+	r := reconciler.New(repo, sw, qm, rdb, 0, newTestLogger(t))
+
+	require.NoError(t, r.Run(context.Background()))
+	require.Zero(t, sw.checked["t13"])
+	first := sw.checked["t00"]
+
+	// t10 is where the pass stopped; remove it.
+	repo.tickets = append(append([]*repository.Ticket{}, tickets[:10]...), tickets[11:]...)
+	require.NoError(t, r.Run(context.Background()))
+	assert.Greater(t, sw.checked["t00"], first, "checks restart from the top instead of being skipped")
+}
+
+// A pass that ran out of budget on one replica is continued by whichever replica
+// leads the next one, so rotating leaders cannot keep skipping the same tickets.
+func TestReconciler_Run_ShouldResumeBuyerHoldChecks_WhenLeaderChanges(t *testing.T) {
+	qm, rdb, cleanup := newTestRedisQuotaManager(t)
+	defer cleanup()
+
+	var tickets []*repository.Ticket
+	for i := 0; i < 14; i++ {
+		tickets = append(tickets, gaTicket(fmt.Sprintf("t%02d", i), 10, 0, 0))
+	}
+	repo := &stubTicketRepo{tickets: tickets}
+	sw := &hungrySweeper{checked: map[string]int{}}
+	// A new replica (a fresh Reconciler) leads every pass.
+	for pass := 0; pass < 4; pass++ {
+		r := reconciler.New(repo, sw, qm, rdb, 0, newTestLogger(t))
+		require.NoError(t, r.Run(context.Background()))
+	}
+	for _, tk := range tickets {
+		assert.Positive(t, sw.checked[tk.ID], "ticket %s was skipped by rotating leaders", tk.ID)
+	}
+}
+
+// pagedSweeper reads full pages whose members are mostly stale (few valid
+// entries) before it finds work, like an index with many members whose entry is
+// gone. Checked counts members read.
+type pagedSweeper struct {
+	stubSweeper
+	calls   int
+	removed int
+}
+
+func (p *pagedSweeper) RecoverBuyerHolds(_ context.Context, _ string, limit int) (repository.BuyerHoldStats, error) {
+	p.calls++
+	if p.calls <= 3 {
+		return repository.BuyerHoldStats{Checked: limit}, nil // a full page, none of it valid
+	}
+	p.removed++
+	return repository.BuyerHoldStats{Checked: 1, Removed: 1}, nil
+}
+
+func TestReconciler_Run_ShouldKeepReading_WhenFullPagesAreStale(t *testing.T) {
+	qm, rdb, cleanup := newTestRedisQuotaManager(t)
+	defer cleanup()
+	sw := &pagedSweeper{}
+	r := reconciler.New(&stubTicketRepo{tickets: []*repository.Ticket{gaTicket("t", 10, 0, 0)}}, sw, qm, rdb, 0, newTestLogger(t))
+	require.NoError(t, r.Run(context.Background()))
+	assert.Equal(t, 1, sw.removed, "the entry behind three stale pages is reached in the same pass")
+}
+
+// queueSweeper models tickets whose due entries keep becoming due again: a read
+// takes the oldest entries and they go to the back of the line. strandedAt is
+// the position of one stranded entry in a ticket's line (-1: none); it is found
+// once reads reach it.
+type queueSweeper struct {
+	stubSweeper
+	due        map[string]int
+	strandedAt map[string]int
+	foundPass  map[string]int
+	pass       int
+	passRead   map[string]int // entries already read in this pass
+	onRead     func(ticketID string)
+}
+
+func newQueueSweeper() *queueSweeper {
+	return &queueSweeper{due: map[string]int{}, strandedAt: map[string]int{}, foundPass: map[string]int{}}
+}
+
+func (q *queueSweeper) RecoverBuyerHolds(_ context.Context, ticketID string, limit int) (repository.BuyerHoldStats, error) {
+	if q.onRead != nil {
+		q.onRead(ticketID)
+	}
+	n := q.due[ticketID] - q.passRead[ticketID]
+	if limit < n {
+		n = limit
+	}
+	if q.passRead == nil {
+		q.passRead = map[string]int{}
+	}
+	q.passRead[ticketID] += n
+	if at, ok := q.strandedAt[ticketID]; ok && at >= 0 {
+		if at < n {
+			q.foundPass[ticketID] = q.pass
+			q.strandedAt[ticketID] = -1
+		} else {
+			q.strandedAt[ticketID] = at - n
+		}
+	}
+	return repository.BuyerHoldStats{Checked: n}, nil
+}
+
+// runPasses runs passes, each by a new Reconciler, until the ticket's stranded
+// entry is found or max passes have run. It returns the pass number (1-based),
+// or 0 if never found.
+func runPasses(t *testing.T, q *queueSweeper, tickets []*repository.Ticket, rdb *redis.Client, qm cache.QuotaManager, id string, max int) int {
+	t.Helper()
+	for p := 1; p <= max; p++ {
+		q.pass = p
+		q.passRead = map[string]int{}
+		r := reconciler.New(&stubTicketRepo{tickets: tickets}, q, qm, rdb, 0, zap.NewNop())
+		require.NoError(t, r.Run(context.Background()))
+		if q.foundPass[id] == p {
+			return p
+		}
+	}
+	return 0
+}
+
+func ticketList(n int) []*repository.Ticket {
+	var out []*repository.Ticket
+	for i := 0; i < n; i++ {
+		out = append(out, gaTicket(fmt.Sprintf("t%02d", i), 10, 0, 0))
+	}
+	return out
+}
+
+// 11 tickets, the first ten use 9,999 reads a pass, so the last one is cut to a
+// single read. The next pass must continue there with a full allowance.
+func TestReconciler_Run_ShouldFindStrandedEntry_WhenLastTicketGetsOneRead(t *testing.T) {
+	qm, rdb, cleanup := newTestRedisQuotaManager(t)
+	defer cleanup()
+	tickets := ticketList(11)
+	q := newQueueSweeper()
+	for i := 0; i < 9; i++ {
+		q.due[tickets[i].ID] = 1000
+	}
+	q.due["t09"] = 999
+	q.due["t10"] = 4
+	q.strandedAt["t10"] = 3 // three live entries ahead of it
+	assert.Equal(t, 2, runPasses(t, q, tickets, rdb, qm, "t10", 6), "documented bound: two passes")
+}
+
+// A ticket in the middle of the list that the budget cut short keeps the
+// position instead of waiting a whole cycle.
+func TestReconciler_Run_ShouldContinueAtCutTicket_WhenItIsInTheMiddle(t *testing.T) {
+	qm, rdb, cleanup := newTestRedisQuotaManager(t)
+	defer cleanup()
+	tickets := ticketList(13)
+	q := newQueueSweeper()
+	for i := 0; i < 9; i++ {
+		q.due[tickets[i].ID] = 1000 // 9,000 reads
+	}
+	q.due["t09"] = 500 // drained: 9,500 reads so far
+	q.due["t10"] = 1000
+	q.strandedAt["t10"] = 700 // the budget cuts t10 off after 500 reads
+	q.due["t11"], q.due["t12"] = 1000, 1000
+	assert.Equal(t, 2, runPasses(t, q, tickets, rdb, qm, "t10", 6))
+}
+
+// A ticket that needs several full turns while the others stay busy is reached
+// within the documented bound k * (floor((N-2)/9) + 1) passes.
+func TestReconciler_Run_ShouldFindStrandedEntry_WithinDocumentedBound_WhenSeveralTurnsAreNeeded(t *testing.T) {
+	qm, rdb, cleanup := newTestRedisQuotaManager(t)
+	defer cleanup()
+	const n = 11
+	tickets := ticketList(n)
+	q := newQueueSweeper()
+	for _, tk := range tickets {
+		q.due[tk.ID] = 1000
+	}
+	q.due["t09"] = 999 // the first ten read 9,999 per pass
+	q.due["t10"] = 3000
+	q.strandedAt["t10"] = 2500 // third turn: k = 3
+	bound := 3 * ((n-2)/9 + 1)
+	got := runPasses(t, q, tickets, rdb, qm, "t10", bound)
+	assert.NotZero(t, got, "not found within %d passes", bound)
+	assert.LessOrEqual(t, got, bound)
+}
+
+// A pass cancelled part-way keeps the position it started from.
+func TestReconciler_Run_ShouldKeepResumePosition_WhenPassIsInterrupted(t *testing.T) {
+	qm, rdb, cleanup := newTestRedisQuotaManager(t)
+	defer cleanup()
+	ctx := context.Background()
+	require.NoError(t, rdb.Set(ctx, "ticket-service:reconciler:hold-resume", "t03", time.Hour).Err())
+	tickets := ticketList(6)
+	q := newQueueSweeper()
+	for _, tk := range tickets {
+		q.due[tk.ID] = 1000
+	}
+	cctx, cancel := context.WithCancel(ctx)
+	q.onRead = func(string) { cancel() }
+	r := reconciler.New(&stubTicketRepo{tickets: tickets}, q, qm, rdb, 0, zap.NewNop())
+	_ = r.Run(cctx)
+	got, err := rdb.Get(ctx, "ticket-service:reconciler:hold-resume").Result()
+	require.NoError(t, err)
+	assert.Equal(t, "t03", got)
 }
