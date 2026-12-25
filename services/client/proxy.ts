@@ -52,6 +52,7 @@ async function queueGate(request: NextRequest): Promise<NextResponse | null> {
   const accessToken = request.cookies.get(ACCESS_TOKEN_COOKIE)?.value;
   const decision = await gateDecision({
     armed: true, eventId, secret, queueUrl,
+    ticketId: process.env.QUEUE_TICKET_ID || "",
     fullUrl: request.url,
     pathWithQuery: url.pathname + url.search,
     qpass: url.searchParams.get("qpass"),
@@ -80,6 +81,13 @@ async function queueGate(request: NextRequest): Promise<NextResponse | null> {
         const res = NextResponse.redirect(
           new URL(`/auth/signin?next=${encodeURIComponent(decision.cleanUrl)}`, request.url), 302);
         return keepAdmission(res, decision.token);
+      }
+      if (redeemed.kind === "failed" && !decision.required) {
+        // A spent or stale admission must not push someone off a page that is
+        // not queued; drop it and carry on.
+        const res = NextResponse.redirect(new URL(decision.cleanUrl, request.url), 302);
+        res.cookies.delete(QUEUE_ADMIT_COOKIE);
+        return res;
       }
       if (redeemed.kind === "failed") {
         // Absolute, like every other queue target: the waiting page redirects to it from its own origin.

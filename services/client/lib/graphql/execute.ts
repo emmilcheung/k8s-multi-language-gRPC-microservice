@@ -1,3 +1,4 @@
+import { cookies } from "next/headers";
 import type { TypedDocumentNode } from "@graphql-typed-document-node/core";
 import type { AnyVariables, OperationContext } from "urql";
 import { createGraphQLClient, toApiError } from "@/lib/graphql-client";
@@ -24,6 +25,15 @@ async function resolveCookie(provided?: string): Promise<string | undefined> {
   if (provided) return provided;
   const token = await getValidAccessToken();
   return token ? `${ACCESS_TOKEN_COOKIE}=${token}` : undefined;
+}
+
+// The gateway checks the waiting-room pass on purchase writes, and a server
+// action's request to it carries only the cookies added here. The shape check
+// keeps a crafted cookie value from adding cookies of its own.
+async function withQueuePass(cookie: string | undefined): Promise<string | undefined> {
+  const pass = (await cookies()).get(process.env.QUEUE_PASS_COOKIE || "qq_pass")?.value;
+  if (!pass || !/^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$/.test(pass)) return cookie;
+  return [cookie, `qq_pass=${pass}`].filter(Boolean).join("; ");
 }
 
 /**
@@ -68,7 +78,7 @@ export async function executeMutation<TData, TVariables extends AnyVariables>(
   variables: TVariables,
   options: ExecuteOptions = {},
 ): Promise<TData> {
-  const cookie = await resolveCookie(options.cookie);
+  const cookie = await withQueuePass(await resolveCookie(options.cookie));
   const client = createGraphQLClient(cookie, options.timeoutMs, await accountHeaders(options.accountId));
   const result = await client.mutation(document, variables).toPromise();
   if (result.error) throw toApiError(result.error);
