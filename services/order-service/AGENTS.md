@@ -104,8 +104,9 @@ src/
 - Consumes: `payments.payment.captured`, `expiration.order.expired` (and any other domain events that affect the order lifecycle).
 - Consumer group: `order-service`.
 - **Idempotent handlers** — the same message may arrive more than once. Check for existing state before processing.
-- Commit offsets after successful processing.
-- On failure: retry with back-off (Spring Kafka `RetryTemplate`), then route to `<original-topic>.dlq` (`KafkaConfig`; topics provisioned in `infra/helm/files/topics.yaml`). If the .dlq publish itself fails the record is not skipped: the consumer redelivers it and retries the cycle until the .dlq accepts it. Never silently discard.
+- Commit offsets after successful processing (ack mode `MANUAL_IMMEDIATE`, one record at a time). Acknowledge only after the database transaction has committed.
+- On failure: three retries after the first delivery, with back-off of 1, 2 and 4 s (`DefaultErrorHandler`), then route to `<original-topic>.dlq` (`KafkaConfig`; topics provisioned in `infra/helm/files/topics.yaml`). If the .dlq publish itself fails the record is not skipped: the consumer redelivers it and retries the cycle until the .dlq accepts it. Once the .dlq has accepted a record, its offset is committed. Never silently discard.
+- A `.dlq` can still contain duplicates (for example after a lost acknowledgement): deduplicate by original topic, partition and offset (`kafka_dlt-original-*` headers). During a rollback check both `<topic>.dlq` and `<topic>-dlt`, because the previous version dead-lettered to `-dlt`.
 
 ### Producer (via transactional outbox)
 

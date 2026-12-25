@@ -501,6 +501,9 @@ jobs:
               | kubeconform -summary -strict -ignore-missing-schemas
           done
 
+      - name: Test client chart notes
+        run: infra/helm/charts/client/ci/test-notes.sh
+
   # ── queue-service (.NET 10 / ASP.NET Core) — standalone virtual waiting room ──
   # Self-contained subsystem (own Redis, own Helm chart); kept as its own CI block
   # like the graphql/helm checks rather than wired into the platform jobs.

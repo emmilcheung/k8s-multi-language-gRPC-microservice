@@ -10,7 +10,6 @@ import org.slf4j.LoggerFactory;
 import org.springframework.kafka.annotation.KafkaListener;
 import org.springframework.kafka.support.Acknowledgment;
 import org.springframework.stereotype.Component;
-import org.springframework.transaction.annotation.Transactional;
 
 import java.math.BigDecimal;
 import java.time.OffsetDateTime;
@@ -24,7 +23,9 @@ import java.util.UUID;
  *   - tickets.ticket.updated  → update title / price on existing row
  *
  * Idempotent: re-processing the same event is safe because we upsert by ticket ID.
- * Offsets are committed AFTER successful DB write (AGENTS.md §3.5).
+ * Offsets are committed AFTER successful DB write (AGENTS.md §3.5). The listener is
+ * deliberately not {@code @Transactional}: {@code save} commits in its own transaction
+ * before returning, so a write that only fails at commit is never acknowledged first.
  * Tracing: Spring Kafka observation (observation-enabled: true) auto-creates a
  * CONSUMER span and propagates the W3C trace context from Kafka headers.
  */
@@ -47,7 +48,6 @@ public class TicketEventConsumer {
             groupId = "order-service",
             containerFactory = "kafkaListenerContainerFactory"
     )
-    @Transactional
     public void onTicketEvent(ConsumerRecord<String, String> record, Acknowledgment ack) {
         try {
             JsonNode root = objectMapper.readTree(record.value());
