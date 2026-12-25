@@ -197,7 +197,8 @@ func (oc *OrderConsumer) Start(ctx context.Context) {
 
 // processWithRetry attempts to handle the message up to maxRetries times with
 // exponential back-off + jitter between attempts. If all retries are exhausted,
-// the raw message is published to the dead-letter topic.
+// or at once for a malformed identifier, the raw message is published to the
+// dead-letter topic.
 func (oc *OrderConsumer) processWithRetry(ctx context.Context, topic string, msg *kafka.Message) error {
 	processCtx, span := startKafkaConsumerSpan(ctx, topic, msg.Headers)
 	defer span.End()
@@ -221,6 +222,9 @@ func (oc *OrderConsumer) processWithRetry(ctx context.Context, topic string, msg
 
 		if err := oc.handleMessage(processCtx, topic, msg.Value); err != nil {
 			lastErr = err
+			if errors.Is(err, ErrMalformedID) {
+				break
+			}
 			continue
 		}
 		return nil // success
@@ -231,16 +235,15 @@ func (oc *OrderConsumer) processWithRetry(ctx context.Context, topic string, msg
 		return fmt.Errorf("context cancelled while processing: %w", ctx.Err())
 	}
 
-	// All retries exhausted — publish to DLQ so the message is never silently lost.
+	// Publish to DLQ so the message is never silently lost.
 	if oc.producer != nil {
 		recordSpanError(span, lastErr)
 		if dlqErr := oc.producer.PublishToDLQ(processCtx, topic, msg.Key, msg.Value, msg.Headers, lastErr); dlqErr != nil {
 			recordSpanError(span, dlqErr)
 			return fmt.Errorf("publish to DLQ failed (original error: %w): %v", lastErr, dlqErr)
 		}
-		oc.log.Error("message routed to DLQ after exhausting retries",
+		oc.log.Error("message routed to DLQ",
 			zap.String("topic", topic),
-			zap.Int("attempts", maxRetries),
 			zap.Error(lastErr),
 		)
 		return nil // DLQ write succeeded; offset can be committed
@@ -288,6 +291,9 @@ func (oc *OrderConsumer) handleOrderCreated(ctx context.Context, payload []byte)
 		// The decoder's error can quote the payload, so it is not passed on.
 		return errors.New("unmarshal order.created event: invalid JSON or field type")
 	}
+	if err := checkOrderIDs(event.Data.OrderID, event.Data.TicketID, event.Data.ReservationID); err != nil {
+		return err
+	}
 
 	ticketID := event.Data.TicketID
 	orderID := event.Data.OrderID
@@ -330,6 +336,9 @@ func (oc *OrderConsumer) handleOrderCancelled(ctx context.Context, payload []byt
 	if err := json.Unmarshal(payload, &event); err != nil {
 		// The decoder's error can quote the payload, so it is not passed on.
 		return errors.New("unmarshal order.cancelled event: invalid JSON or field type")
+	}
+	if err := checkOrderIDs(event.Data.OrderID, event.Data.TicketID, event.Data.ReservationID); err != nil {
+		return err
 	}
 
 	if isSeated(event.Data.SeatIDs) {
@@ -382,6 +391,9 @@ func (oc *OrderConsumer) handleOrderCompleted(ctx context.Context, payload []byt
 	if err := json.Unmarshal(payload, &event); err != nil {
 		// The decoder's error can quote the payload, so it is not passed on.
 		return errors.New("unmarshal order.completed event: invalid JSON or field type")
+	}
+	if err := checkOrderIDs(event.Data.OrderID, event.Data.TicketID, event.Data.ReservationID); err != nil {
+		return err
 	}
 
 	if isSeated(event.Data.SeatIDs) {

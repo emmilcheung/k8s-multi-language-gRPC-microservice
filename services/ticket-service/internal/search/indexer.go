@@ -134,7 +134,7 @@ func (i *Indexer) Run(ctx context.Context) error {
 }
 
 // processWithRetry classifies the message and handles it:
-//   - Decode failures are non-retriable: routed directly to DLQ, then committed.
+//   - Decode failures and malformed ids are non-retriable: routed directly to DLQ, then committed.
 //   - Upsert (OpenSearch) failures are transient: retried up to maxRetries times
 //     with exponential back-off; if exhausted, routed to DLQ, then committed.
 //   - Success: committed by the caller.
@@ -235,7 +235,7 @@ func (i *Indexer) publishToDLQ(ctx context.Context, topic string, msg *confluent
 }
 
 // decodeMessage parses the raw CloudEvent payload into a Doc ready for indexing.
-// Returns a *decodeError on any JSON failure so the caller can route to DLQ without retry.
+// Returns a *decodeError on a JSON failure or a malformed id so the caller can route to DLQ without retry.
 func (i *Indexer) decodeMessage(payload []byte) (Doc, string, int, error) {
 	var envelope struct {
 		Data json.RawMessage `json:"data"`
@@ -248,6 +248,11 @@ func (i *Indexer) decodeMessage(payload []byte) (Doc, string, int, error) {
 	var data kafka.TicketEventData
 	if err := json.Unmarshal(envelope.Data, &data); err != nil {
 		return Doc{}, "", 0, &decodeError{cause: errors.New("unmarshal ticket event data: invalid JSON or field type")}
+	}
+
+	// The id is logged and becomes the document id.
+	if !kafka.IsUUID(data.ID) {
+		return Doc{}, "", 0, &decodeError{cause: fmt.Errorf("id: %w", kafka.ErrMalformedID)}
 	}
 
 	return eventToDoc(data, i.log), data.ID, data.Version, nil
