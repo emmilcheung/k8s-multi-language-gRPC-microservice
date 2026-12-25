@@ -1,17 +1,21 @@
 package com.ticketing.orders.config;
 
+import org.apache.kafka.common.TopicPartition;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.context.annotation.Primary;
 import org.springframework.kafka.annotation.EnableKafka;
 import org.springframework.kafka.core.KafkaAdmin;
+import org.springframework.kafka.core.KafkaOperations;
 import org.springframework.kafka.core.KafkaTemplate;
 import org.springframework.kafka.listener.CommonErrorHandler;
 import org.springframework.kafka.listener.DeadLetterPublishingRecoverer;
 import org.springframework.kafka.listener.DefaultErrorHandler;
+import org.springframework.util.backoff.BackOff;
 import org.springframework.util.backoff.ExponentialBackOff;
 
+import java.time.Duration;
 import java.util.Map;
 
 /**
@@ -19,12 +23,13 @@ import java.util.Map;
  *
  * Policy (AGENTS.md §3.5):
  * - On processing failure: retry with exponential back-off (max 3 attempts).
- * - After retries exhausted: route to Dead Letter Topic (<original-topic>-dlt).
+ * - After retries exhausted: route to the Dead Letter Topic (<original-topic>.dlq).
  * - Never silently discard a message.
  *
  * Note: NewTopic @Beans are intentionally omitted — they trigger KafkaAdmin
  * initialisation which blocks at startup when the broker is unreachable (local dev
- * with Kafka disabled). Topics are created on first use by the broker.
+ * with Kafka disabled). Topics, including the .dlq ones, are provisioned from
+ * infra/helm/files/topics.yaml; managed Kafka does not auto-create them.
  */
 @Configuration
 @EnableKafka
@@ -58,19 +63,52 @@ public class KafkaConfig {
 
     // ── Error handler with DLQ ────────────────────────────────────────────────
 
+    /** Suffix of the dead-letter topic provisioned next to every consumed topic. */
+    public static final String DLQ_SUFFIX = ".dlq";
+
+    /** Longest the consumer thread waits for the broker to acknowledge a dead-letter publish. */
+    static final Duration DLQ_SEND_TIMEOUT = Duration.ofSeconds(30);
+
     /**
      * Global error handler applied to all @KafkaListener containers.
      *
      * Retries up to 3 times with exponential back-off starting at 1 s, multiplied by 2
-     * each attempt. After exhausting retries the message is forwarded to the DLQ topic
-     * (automatically named "<original-topic>-dlt" by DeadLetterPublishingRecoverer).
+     * each attempt. After exhausting retries the message is forwarded to
+     * "<original-topic>.dlq".
      */
     @Bean
     public CommonErrorHandler kafkaErrorHandler(KafkaTemplate<String, String> kafkaTemplate) {
-        DeadLetterPublishingRecoverer recoverer = new DeadLetterPublishingRecoverer(kafkaTemplate);
-
         ExponentialBackOff backOff = new ExponentialBackOff(1_000L, 2.0);
         backOff.setMaxAttempts(3);
+
+        return deadLetterErrorHandler(kafkaTemplate, backOff);
+    }
+
+    /**
+     * Builds the retry-then-dead-letter handler.
+     *
+     * <p>The destination is {@code <topic>.dlq} with <em>no fixed partition</em>. The .dlq
+     * topics have fewer partitions (3) than their sources (6 to 12), so the source partition
+     * number is not a valid target for a record from partition 5 or higher. Spring's default
+     * only copes by looking up the topic's partitions for every dead-lettered record; with no
+     * partition the producer picks one from the record key, so records with the same key
+     * stay together, with no lookup. The original topic, partition and offset travel in the
+     * {@code kafka_dlt-original-*} headers, next to the exception headers.
+     *
+     * <p>If publishing to the .dlq topic fails (broker down, topic missing, no acknowledgement
+     * within {@link #DLQ_SEND_TIMEOUT}), the recoverer throws. The error handler then does not
+     * commit the record: it seeks back to it and runs the retry cycle again, logging the
+     * failure each time. The record is never skipped, so nothing is lost; the partition stays
+     * blocked until the .dlq topic accepts the record. That is deliberate: a missing .dlq
+     * topic is an operations fault that should be visible as consumer lag and error logs.
+     */
+    public static DefaultErrorHandler deadLetterErrorHandler(KafkaOperations<String, String> operations,
+                                                      BackOff backOff) {
+        DeadLetterPublishingRecoverer recoverer = new DeadLetterPublishingRecoverer(
+                operations,
+                (record, exception) -> new TopicPartition(record.topic() + DLQ_SUFFIX, -1));
+        recoverer.setFailIfSendResultIsError(true);
+        recoverer.setWaitForSendResultTimeout(DLQ_SEND_TIMEOUT);
 
         return new DefaultErrorHandler(recoverer, backOff);
     }

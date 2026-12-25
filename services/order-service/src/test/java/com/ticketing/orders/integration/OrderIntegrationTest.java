@@ -759,7 +759,7 @@ class OrderIntegrationTest {
         java.util.Properties props = new java.util.Properties();
         props.put(org.apache.kafka.clients.consumer.ConsumerConfig.BOOTSTRAP_SERVERS_CONFIG,
                 kafka.getBootstrapServers());
-        props.put(org.apache.kafka.clients.consumer.ConsumerConfig.GROUP_ID_CONFIG, "dlt-probe-" + UUID.randomUUID());
+        props.put(org.apache.kafka.clients.consumer.ConsumerConfig.GROUP_ID_CONFIG, "dlq-probe-" + UUID.randomUUID());
         props.put(org.apache.kafka.clients.consumer.ConsumerConfig.AUTO_OFFSET_RESET_CONFIG, "earliest");
         props.put(org.apache.kafka.clients.consumer.ConsumerConfig.KEY_DESERIALIZER_CLASS_CONFIG,
                 org.apache.kafka.common.serialization.StringDeserializer.class.getName());
@@ -768,13 +768,15 @@ class OrderIntegrationTest {
 
         long start = System.currentTimeMillis();
         publish(topic, poison);
-        // The DLT is auto-created when the first record is dead-lettered, after the
-        // back-off (1s + 2s + 4s). Subscribing earlier races topic creation.
+        // The .dlq topic is auto-created by this test broker when the first record is
+        // dead-lettered, after the back-off (1s + 2s + 4s). Subscribing earlier races topic
+        // creation. (Managed Kafka does not auto-create; DeadLetterRoutingIntegrationTest
+        // covers the provisioned layout.)
         Thread.sleep(9_000);
 
-        // Default DeadLetterPublishingRecoverer destination is "<topic>-dlt".
+        // Dead-letter destination is "<topic>.dlq", the name provisioned in topics.yaml.
         try (var probe = new org.apache.kafka.clients.consumer.KafkaConsumer<String, String>(props)) {
-            probe.subscribe(List.of(topic + "-dlt"));
+            probe.subscribe(List.of(topic + ".dlq"));
             org.apache.kafka.clients.consumer.ConsumerRecord<String, String> dead = null;
             long deadline = System.currentTimeMillis() + 30_000;
             while (dead == null && System.currentTimeMillis() < deadline) {
