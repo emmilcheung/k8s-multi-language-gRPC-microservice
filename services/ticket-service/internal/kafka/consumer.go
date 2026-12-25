@@ -150,6 +150,7 @@ func (oc *OrderConsumer) Start(ctx context.Context) {
 		zap.Strings("topics", []string{TopicOrderCreated, TopicOrderCancelled, TopicOrderCompleted}),
 	)
 
+	held := HeldPartitions{}
 	for {
 		select {
 		case <-ctx.Done():
@@ -159,6 +160,7 @@ func (oc *OrderConsumer) Start(ctx context.Context) {
 		default:
 		}
 
+		held.Release(oc.consumer, oc.log)
 		msg, err := oc.consumer.ReadMessage(500 * time.Millisecond)
 		if err != nil {
 			// Timeout is not an error — just continue polling
@@ -171,12 +173,19 @@ func (oc *OrderConsumer) Start(ctx context.Context) {
 
 		topic := *msg.TopicPartition.Topic
 		if err := oc.processWithRetry(ctx, topic, msg); err != nil {
-			oc.log.Error("message processing failed after all retries and DLQ write",
+			// A shutdown cut the processing short: leave the record for the next run.
+			if ctx.Err() != nil {
+				continue
+			}
+			// Committing any later record of this partition would lose this one.
+			oc.log.Error("message not dead-lettered, it will be read again",
 				zap.String("topic", topic),
 				zap.Error(err),
 			)
+			held.Hold(oc.consumer, msg, oc.log)
 			continue
 		}
+		held.Forget(msg.TopicPartition)
 
 		// Commit offset only after successful processing or after DLQ routing.
 		// Per AGENTS.md §3.5: commit offsets AFTER successful processing.
@@ -215,6 +224,11 @@ func (oc *OrderConsumer) processWithRetry(ctx context.Context, topic string, msg
 			continue
 		}
 		return nil // success
+	}
+
+	// A failure caused by shutting down says nothing about the record.
+	if ctx.Err() != nil {
+		return fmt.Errorf("context cancelled while processing: %w", ctx.Err())
 	}
 
 	// All retries exhausted — publish to DLQ so the message is never silently lost.
