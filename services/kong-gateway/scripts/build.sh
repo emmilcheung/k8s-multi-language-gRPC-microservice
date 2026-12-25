@@ -411,8 +411,8 @@ with open(deny_lua_path) as f:
 content = re.sub(r'[ \t]*\{\{OAUTH_DENY_LUA\}\}', lambda m: deny_lua_block, content)
 
 # ── Substitute {{QUEUE_GATE_LUA:<mode>}} ─────────────────────────────────────
-# Modes: graphql-purchase (gate bodies naming a purchase mutation) and always
-# (gate every request). The Lua keeps its {{QUEUE_*}} scalars; the pass below fills them.
+# Modes: graphql-purchase (gate GraphQL bodies that buy from the queued event)
+# and rest-purchase (the same for REST holds and orders). The Lua keeps its {{QUEUE_*}} scalars; the pass below fills them.
 QUEUE_GATE_MODES = ('graphql-purchase', 'rest-purchase')
 
 with open(queue_lua_path) as f:

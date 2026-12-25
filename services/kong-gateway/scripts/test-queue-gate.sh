@@ -102,6 +102,19 @@ local function op(query, variables) return cjson.encode({ query = query, variabl
 local function hold(plan) return op(HOLD_DOC, { planId = plan, seatIds = { "s" } }) end
 local function order(ticket) return op(ORDER_DOC, { input = { ticketId = ticket, quantity = 1 } }) end
 local function seated(ticket, plan) return op(SEATED_DOC, { input = { ticketId = ticket, planId = plan } }) end
+-- The same order, sent under names that look like gated fields.
+local function named(head, ticket, call)
+  return op(head .. "($input: CreateOrderInput!) { " .. (call or "createOrder(input: $input) { id }") .. " }",
+    { input = { ticketId = ticket, quantity = 1 } })
+end
+local function spread(ticket)
+  return op("mutation($input: CreateOrderInput!) { ...createOrder } fragment createOrder on Mutation { createOrder(input: $input) { id } }",
+    { input = { ticketId = ticket, quantity = 1 } })
+end
+local function variable_named(ticket)
+  return op("mutation($createOrder: CreateOrderInput!) { createOrder(input: $createOrder) { id } }",
+    { createOrder = { ticketId = ticket, quantity = 1 } })
+end
 local function literal(args) return op("mutation { createOrder(" .. args .. ") { id } }") end
 local function rest(ticket, plan) return cjson.encode({ ticketId = ticket, planId = plan }) end
 local ORDERS, SEATED = "/api/orders", "/api/orders/seated"
@@ -149,6 +162,18 @@ local cases = {
   { "queued ticket's order",                       "graphql", "POST", order(QT), nil, USER, 403 },
   { "queued ticket id in upper case",              "graphql", "POST", order(QT:upper()), nil, USER, 403 },
   { "queued ticket with a valid pass",             "graphql", "POST", order(QT), good, USER, nil },
+  -- A gated name that is not called is not a purchase.
+  { "operation named createOrder, another ticket", "graphql", "POST", named("mutation createOrder", OT), nil, USER, nil },
+  { "operation named createOrder, queued ticket",  "graphql", "POST", named("mutation createOrder", QT), nil, USER, 403 },
+  { "operation named holdSeats, another ticket",   "graphql", "POST", named("mutation holdSeats", OT), nil, USER, nil },
+  { "fragment named createOrder, another ticket",  "graphql", "POST", spread(OT), nil, USER, nil },
+  { "fragment named createOrder, queued ticket",   "graphql", "POST", spread(QT), nil, USER, 403 },
+  { "variable named createOrder, another ticket",  "graphql", "POST", variable_named(OT), nil, USER, nil },
+  { "variable named createOrder, queued ticket",   "graphql", "POST", variable_named(QT), nil, USER, 403 },
+  { "alias named createOrder on a free field",     "graphql", "POST",
+    gql('mutation { createOrder: releaseSeats(planId: "p", seatIds: ["s"]) }'), nil, USER, nil },
+  { "a field after one called mutation",           "graphql", "POST",
+    gql('mutation { mutation createOrder(input: {}) { id } }'), nil, USER, 403 },
   { "another plan's hold needs no pass",           "graphql", "POST", hold(OP), nil, USER, nil },
   { "queued plan's hold",                          "graphql", "POST", hold(QP), nil, USER, 403 },
   { "second queued plan's hold",                   "graphql", "POST", hold(QP2), nil, USER, 403 },
@@ -250,7 +275,7 @@ else
 fi
 echo "${out}" | grep -E '^(PASS|FAIL):' || true
 total="$(grep -cE '^(PASS|FAIL):' <<<"${out}" || true)"
-if [[ "${rc}" -ne 0 || "${total}" -lt 60 ]]; then
+if [[ "${rc}" -ne 0 || "${total}" -lt 69 ]]; then
   [[ "${total}" -eq 0 ]] && echo "${out}" >&2
   echo "FAIL: queue gate behavioural test (resty exit ${rc}, ${total} cases reported)" >&2
   exit 1

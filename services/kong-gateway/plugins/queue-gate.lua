@@ -178,6 +178,27 @@ end
 local gated_name = {}
 for _, field in ipairs(GATED_FIELDS) do gated_name[field] = true end
 
+local DEFINITION = { query = true, mutation = true, subscription = true, fragment = true }
+
+-- True when the name at tokens[i] is certainly not a field being called.
+-- top_level: no brace or parenthesis is open in front of it.
+local function not_a_call(tokens, i, top_level)
+  local prev, before, after = tokens[i - 1], tokens[i - 2], tokens[i + 1]
+  -- An alias or an argument name; an aliased field follows the colon.
+  if after and after.kind == ":" then return true end
+  if not prev then return false end
+  -- A variable or a directive.
+  if prev.kind == "$" or prev.kind == "@" then return true end
+  -- A fragment spread.
+  if prev.kind == "." then
+    return before ~= nil and before.kind == "." and tokens[i - 3] ~= nil and tokens[i - 3].kind == "."
+  end
+  -- The name of an operation or fragment. Inside a selection, "mutation" is
+  -- itself a field and the next name is another one.
+  return top_level and prev.kind == "name" and DEFINITION[prev.value] == true
+    and (not before or before.kind == "}")
+end
+
 -- True when one GraphQL operation may buy from the queued event.
 local function graphql_needs_pass(query, variables)
   local mentioned = false
@@ -187,9 +208,15 @@ local function graphql_needs_pass(query, variables)
   if not mentioned then return false end
   local tokens = tokenize(query)
   if not tokens then return true end
+  local braces, parens = 0, 0
   for i, t in ipairs(tokens) do
+    if t.kind == "{" then braces = braces + 1
+    elseif t.kind == "}" then braces = braces - 1
+    elseif t.kind == "(" then parens = parens + 1
+    elseif t.kind == ")" then parens = parens - 1
     -- Whole names only; an alias ("buy: createOrder") still names the field.
-    if t.kind == "name" and gated_name[t.value] then
+    elseif t.kind == "name" and gated_name[t.value]
+        and not not_a_call(tokens, i, braces == 0 and parens == 0) then
       if not tokens[i + 1] or tokens[i + 1].kind ~= "(" then return true end
       local args = read_pairs(tokens, i + 2, ")", 0)
       if not args or not field_not_queued(t.value, args, variables) then return true end
