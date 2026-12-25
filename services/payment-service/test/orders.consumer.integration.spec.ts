@@ -34,6 +34,7 @@ let pgContainer: StartedPostgreSqlContainer;
 let kafkaContainer: Awaited<ReturnType<GenericContainer['start']>>;
 let app: INestApplication;
 let pool: Pool;
+const logLines: string[] = [];
 
 const mockStripe = {
   paymentIntents: {
@@ -123,7 +124,10 @@ beforeAll(async () => {
         },
         ignoreEnvFile: true,
       }),
-      LoggerModule.forRoot({ pinoHttp: { level: 'silent' } }),
+      // The real logger, writing to memory.
+      LoggerModule.forRoot({
+        pinoHttp: [{ level: 'debug' }, { write: (line: string) => void logLines.push(line) }],
+      }),
       DatabaseModule,
       PaymentsModule,
       HealthModule,
@@ -236,6 +240,14 @@ async function consumeOne(topic: string, timeoutMs = 10_000): Promise<string | n
   });
 }
 
+async function copiesIn(topic: string): Promise<number> {
+  const admin = new Kafka({ brokers: [process.env['KAFKA_BROKERS']!] }).admin();
+  await admin.connect();
+  const offsets = await admin.fetchTopicOffsets(topic);
+  await admin.disconnect();
+  return offsets.reduce((total, p) => total + Number(p.high) - Number(p.low), 0);
+}
+
 async function waitForPayment(orderId: string, timeoutMs = 10_000): Promise<boolean> {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
@@ -277,6 +289,63 @@ describe('OrdersConsumer integration', () => {
     const dlqMessage = await consumeOne(DLQ_TOPIC);
     expect(dlqMessage).toBeTruthy();
   });
+
+  /** Waits until each DLQ has gained the given number of copies. */
+  async function deadLettered(
+    expected: number[],
+    publishing: () => Promise<void>,
+  ): Promise<string> {
+    const dlqs = [DLQ_TOPIC, UNFULFILLABLE_DLQ_TOPIC];
+    const before = await Promise.all(dlqs.map(copiesIn));
+    logLines.length = 0;
+    await publishing();
+    await expect
+      .poll(async () => (await Promise.all(dlqs.map(copiesIn))).map((n, i) => n - before[i]), {
+        timeout: 45_000,
+      })
+      .toEqual(expected);
+    return logLines.join('');
+  }
+
+  it.each([
+    ['a malformed object', { private: 'OBJECT_SENTINEL' }, 'OBJECT_SENTINEL'],
+    ['a malformed string', 'string-sentinel', 'string-sentinel'],
+  ])(
+    'orders consumer should dead-letter without logging it when an order id is %s',
+    async (_name, orderId, sentinel) => {
+      const logs = await deadLettered([1, 1], async () => {
+        await publish(TOPIC, { data: { orderId, userId: randomId(), amount: 100 } });
+        await publish(UNFULFILLABLE_TOPIC, { data: { orderId, reason: 'ORDER_CANCELLED' } });
+      });
+
+      expect(logs).not.toContain(sentinel);
+      // Dead-lettered at once: nothing was handed on to be processed or retried.
+      expect(logs.match(/Invalid event payload/g)).toHaveLength(2);
+      expect(logs).not.toContain('Processing');
+    },
+  );
+
+  it.each([
+    ['a malformed object', { private: 'OBJECT_SENTINEL' }, 'OBJECT_SENTINEL'],
+    ['a malformed string', 'string-sentinel', 'string-sentinel'],
+  ])(
+    'orders consumer should dead-letter without logging it when another field is %s',
+    async (_name, bad, sentinel) => {
+      const paid = await seedPayment('completed');
+
+      const logs = await deadLettered([3, 1], async () => {
+        const data = { orderId: randomId(), userId: randomId(), amount: 100 };
+        await publish(TOPIC, { data: { ...data, userId: bad } });
+        await publish(TOPIC, { data: { ...data, amount: bad } });
+        await publish(TOPIC, { data: { ...data, currency: bad } });
+        await publish(UNFULFILLABLE_TOPIC, { data: { orderId: paid, reason: bad } });
+      });
+
+      expect(logs).not.toContain(sentinel);
+      expect(logs.match(/Invalid event payload/g)).toHaveLength(4);
+      expect(await refundsFor(paid)).toEqual([]);
+    },
+  );
 
   it('orders consumer should refund once when the unfulfillable event is delivered five times', async () => {
     const orderId = randomId();
@@ -413,6 +482,21 @@ describe.each([
     await payments.processOrderCreatedEvent(event);
 
     expect(await paymentsFor(orderId)).toEqual(mode === 'mock' ? ['completed'] : []);
+  });
+
+  it('order.created should charge nothing when the expiry cannot be read', async () => {
+    const orderId = randomId();
+
+    for (const expiresAt of ['not-a-date', '']) {
+      await payments.processOrderCreatedEvent({
+        orderId,
+        userId: randomId(),
+        amount: 4200,
+        expiresAt,
+      });
+    }
+
+    expect(await paymentsFor(orderId)).toEqual([]);
   });
 
   it('unfulfillable should queue one refund for a captured payment however often it arrives', async () => {

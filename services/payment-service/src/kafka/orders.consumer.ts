@@ -9,31 +9,7 @@ import { withKafkaConsumerSpan, withKafkaProducerSpan } from './trace-context';
 import { buildKafkaClientOptions, getKafkaBrokers } from './kafka.config';
 import { OrdersConsumerStatus } from './consumer-status';
 import { safeErrorFields } from '../common/logging/safe-error';
-
-/** Shape of the CloudEvents envelope we expect from order-service. */
-interface OrderCreatedEvent {
-  specversion: string;
-  type: string;
-  source: string;
-  id: string;
-  time: string;
-  datacontenttype: string;
-  data: {
-    orderId: string;
-    userId: string;
-    amount: number;
-    currency?: string;
-    expiresAt?: string;
-  };
-}
-
-/** Emitted by order-service when a captured payment's order cannot be fulfilled. */
-interface OrderUnfulfillableEvent {
-  data: {
-    orderId: string;
-    reason: string;
-  };
-}
+import { orderCreatedSchema, orderUnfulfillableSchema } from './order-events';
 
 const ORDER_CREATED_TOPIC = 'orders.order.created';
 const ORDER_UNFULFILLABLE_TOPIC = 'orders.order.unfulfillable';
@@ -42,6 +18,11 @@ const MAX_RETRIES = 3;
 const DLQ_REDELIVERY_DELAY_MS = 5_000;
 const HEARTBEAT_EVERY_MS = 3_000;
 const MAX_CONNECT_DELAY_MS = 30_000;
+
+/** The paths are the schema's own keys, never anything taken from the record. */
+function invalid(error: { issues: { path: PropertyKey[] }[] }): { invalidFields: string[] } {
+  return { invalidFields: error.issues.map((issue) => issue.path.map(String).join('.')) };
+}
 
 @Injectable()
 export class OrdersConsumer implements OnModuleInit, OnModuleDestroy {
@@ -259,8 +240,12 @@ export class OrdersConsumer implements OnModuleInit, OnModuleDestroy {
       }
 
       const handle = this.handlerFor(topic, parsed);
-      if (!handle) {
-        this.logger.error({ topic }, 'Invalid event payload — routing to DLQ');
+      if ('invalidFields' in handle) {
+        // Field names only: the values are untrusted.
+        this.logger.error(
+          { topic, invalidFields: handle.invalidFields },
+          'Invalid event payload — routing to DLQ',
+        );
         return this.sendToDlq(topic, message, 'INVALID_PAYLOAD');
       }
 
@@ -289,21 +274,23 @@ export class OrdersConsumer implements OnModuleInit, OnModuleDestroy {
     });
   }
 
-  /** Validates the payload for its topic; null means it belongs in the DLQ. */
+  /** Validates the payload for its topic; invalid ones belong in the DLQ. */
   private handlerFor(
     topic: string,
     parsed: unknown,
-  ): { orderId: string; run: () => Promise<void> } | null {
+  ): { orderId: string; run: () => Promise<void> } | { invalidFields: string[] } {
     if (topic === ORDER_UNFULFILLABLE_TOPIC) {
-      const data = (parsed as Partial<OrderUnfulfillableEvent> | null)?.data;
-      if (!data?.orderId || !data?.reason) return null;
+      const result = orderUnfulfillableSchema.safeParse(parsed);
+      if (!result.success) return invalid(result.error);
+      const { data } = result.data;
       return {
         orderId: data.orderId,
         run: () => this.paymentsService.processOrderUnfulfillableEvent(data),
       };
     }
-    const data = (parsed as Partial<OrderCreatedEvent> | null)?.data;
-    if (!data?.orderId || !data?.userId || !data?.amount) return null;
+    const result = orderCreatedSchema.safeParse(parsed);
+    if (!result.success) return invalid(result.error);
+    const { data } = result.data;
     return {
       orderId: data.orderId,
       run: () => this.paymentsService.processOrderCreatedEvent(data),

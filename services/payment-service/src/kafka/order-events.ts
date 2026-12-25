@@ -1,0 +1,39 @@
+import { z } from 'zod';
+
+/**
+ * The fields this service reads from order-service events. Everything taken
+ * from a record is logged or stored somewhere, so only values that pass these
+ * schemas go past the consumer; unknown fields are dropped.
+ */
+
+/** Any UUID Postgres accepts in canonical form, whatever its version bits. */
+const identifier = z.guid();
+
+const CURRENCIES = new Set(Intl.supportedValuesOf('currency'));
+/** `payments.amount` is a 32-bit integer column. */
+const MAX_AMOUNT = 2_147_483_647;
+
+export const orderCreatedSchema = z.object({
+  data: z.object({
+    orderId: identifier,
+    userId: identifier,
+    amount: z.number().int().positive().max(MAX_AMOUNT),
+    currency: z
+      .string()
+      .refine((code) => CURRENCIES.has(code.toUpperCase()))
+      .nullish()
+      .transform((code) => code ?? undefined),
+    expiresAt: z
+      .string()
+      .refine((value) => !Number.isNaN(Date.parse(value)))
+      .optional(),
+  }),
+});
+
+export const orderUnfulfillableSchema = z.object({
+  data: z.object({
+    orderId: identifier,
+    /** A code such as ORDER_CANCELLED, never free text. */
+    reason: z.string().regex(/^[A-Z][A-Z0-9_]{0,63}$/),
+  }),
+});

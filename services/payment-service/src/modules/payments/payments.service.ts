@@ -824,7 +824,8 @@ export class PaymentsService {
 
       // A replayed or late event can name an order that has since expired or
       // been cancelled. Once the payment window is over, nothing may be charged.
-      if (event.expiresAt && Date.parse(event.expiresAt) <= Date.now()) {
+      // An expiry that cannot be read is treated as passed.
+      if (event.expiresAt !== undefined && !(Date.parse(event.expiresAt) > Date.now())) {
         this.auditInfo('payment.order_created.ignored', {
           orderId: event.orderId,
           mode: 'mock',

@@ -7,6 +7,7 @@
 import * as net from 'net';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import { GenericContainer, Wait } from 'testcontainers';
+import { v4 as uuidv4 } from 'uuid';
 import { ConfigResourceTypes, Kafka, logLevel, type Admin, type Producer } from 'kafkajs';
 
 import { OrdersConsumer } from '../src/kafka/orders.consumer';
@@ -81,8 +82,18 @@ async function copiesIn(topic: string): Promise<number> {
   return offsets.reduce((total, p) => total + Number(p.high) - Number(p.low), 0);
 }
 
-function orderCreated(orderId: string) {
-  return { data: { orderId, userId: 'user-marker-7f3a', amount: 918273 } };
+const USER_MARKER = '7f3a7f3a-0000-4000-8000-7f3a7f3a7f3a';
+const labels = new Map<string, string>();
+
+/** An order id for a readable label, which the harness reports back. */
+function orderIdFor(label: string): string {
+  const orderId = uuidv4();
+  labels.set(orderId, label);
+  return orderId;
+}
+
+function orderCreated(label: string) {
+  return { data: { orderId: orderIdFor(label), userId: USER_MARKER, amount: 918273 } };
 }
 
 async function produce(partition: number, orderId: string): Promise<void> {
@@ -122,9 +133,10 @@ function buildConsumer(
   };
   const payments = {
     processOrderCreatedEvent: (event: { orderId: string }) => {
-      seen.push(event.orderId);
+      const label = labels.get(event.orderId)!;
+      seen.push(label);
       return new Promise<void>((resolve) => {
-        handle(event.orderId);
+        handle(label);
         resolve();
       });
     },
@@ -282,7 +294,7 @@ describe('OrdersConsumer delivery', () => {
     await setDlqLimit('1');
     const poison = (orderId: string) => {
       if (orderId === 'poison') {
-        throw new Error('Failed query, params: user-marker-7f3a,918273');
+        throw new Error(`Failed query, params: ${USER_MARKER},918273`);
       }
     };
     const attempts = (harness: Harness) => harness.seen.filter((id) => id === 'poison').length;
@@ -316,7 +328,7 @@ describe('OrdersConsumer delivery', () => {
 
     // Nothing from the event body reaches the logs.
     const logs = [...first.logs, ...second.logs].join('\n');
-    expect(logs).not.toContain('user-marker-7f3a');
+    expect(logs).not.toContain(USER_MARKER);
     expect(logs).not.toContain('918273');
   });
 
