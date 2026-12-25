@@ -432,3 +432,7 @@ func TestEnsureOrganizerOwnsEvent_LookupNotFound_PropagatesNotFound(t *testing.T
 	require.Error(t, err)
 	assert.True(t, errors.Is(err, repository.ErrNotFound))
 }
+
+func (*stubCredentialRepo) HasSentPass(context.Context, string, []string) (bool, error) {
+	return false, nil
+}

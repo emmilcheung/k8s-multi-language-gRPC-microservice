@@ -283,3 +283,7 @@ func TestScanService_CheckInByBuyer_ConsumesIssuedCredential(t *testing.T) {
 	assert.Equal(t, ScanResultValid, outcome.Result)
 	assert.Equal(t, repository.CredentialStatusUsed, cred.Status)
 }
+
+func (*scanCredRepoDouble) HasSentPass(context.Context, string, []string) (bool, error) {
+	return false, nil
+}

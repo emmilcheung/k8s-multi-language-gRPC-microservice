@@ -315,6 +315,15 @@ func (r *CredentialRepo) ConsumeIssued(
 		return latest, false, nil
 	}
 
+	// A used pass cannot change hands, so a transfer still waiting ends here.
+	const endTransfers = `
+		UPDATE admission_transfers
+		SET state = 'RECALLED', recalled_at = $2
+		WHERE credential_id = $1 AND state = 'PENDING'`
+	if _, err := tx.Exec(ctx, endTransfers, id, usedAt); err != nil {
+		return nil, false, fmt.Errorf("credential_repo: end pending transfer: %w", err)
+	}
+
 	cred.Status = repository.CredentialStatusUsed
 	cred.UsedAt = &usedAt
 	scanner := scannerUserID
@@ -383,12 +392,60 @@ func (r *CredentialRepo) ListCheckedInByEventID(
 	return records, nil
 }
 
+// lockSendablePass locks the pass row for the rest of tx and checks that
+// holderID may still hand it on. Check-in takes the same lock, so of two changes
+// to one pass the second always sees the result of the first.
+func lockSendablePass(ctx context.Context, tx pgx.Tx, credentialID, holderID string) error {
+	const q = `SELECT buyer_user_id, status FROM admission_credentials WHERE id = $1 FOR UPDATE`
+	var holder *string
+	var status string
+	if err := tx.QueryRow(ctx, q, credentialID).Scan(&holder, &status); err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return repository.ErrNotFound
+		}
+		return fmt.Errorf("credential_repo: lock pass: %w", err)
+	}
+	if holder == nil || *holder != holderID {
+		return repository.ErrNotHolder
+	}
+	switch repository.CredentialStatus(status) {
+	case repository.CredentialStatusIssued:
+		return nil
+	case repository.CredentialStatusUsed:
+		return repository.ErrPassUsed
+	default:
+		return repository.ErrPassNotValid
+	}
+}
+
 func (r *CredentialRepo) CreateTransfer(ctx context.Context, transfer *repository.AdmissionTransfer) error {
+	tx, err := r.db.BeginTx(ctx, pgx.TxOptions{})
+	if err != nil {
+		return fmt.Errorf("credential_repo: begin create transfer tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	if err := lockSendablePass(ctx, tx, transfer.CredentialID, transfer.SenderUserID); err != nil {
+		return err
+	}
+	// Only the current holder's transfer counts: one left over from an earlier
+	// holder can no longer be accepted.
+	const pendingQ = `
+		SELECT EXISTS (SELECT 1 FROM admission_transfers
+		               WHERE credential_id = $1 AND sender_user_id = $2 AND state = 'PENDING')`
+	var pending bool
+	if err := tx.QueryRow(ctx, pendingQ, transfer.CredentialID, transfer.SenderUserID).Scan(&pending); err != nil {
+		return fmt.Errorf("credential_repo: find pending transfer: %w", err)
+	}
+	if pending {
+		return repository.ErrTransferPending
+	}
+
 	const q = `
 		INSERT INTO admission_transfers
 			(id, credential_id, sender_user_id, recipient_user_id, recipient_email, state, created_at)
 		VALUES ($1, $2, $3, $4, $5, $6, $7)`
-	_, err := r.db.Exec(
+	if _, err := tx.Exec(
 		ctx,
 		q,
 		transfer.ID,
@@ -398,11 +455,24 @@ func (r *CredentialRepo) CreateTransfer(ctx context.Context, transfer *repositor
 		transfer.RecipientEmail,
 		string(transfer.State),
 		transfer.CreatedAt,
-	)
-	if err != nil {
+	); err != nil {
 		return fmt.Errorf("credential_repo: create transfer: %w", err)
 	}
+	if err := tx.Commit(ctx); err != nil {
+		return fmt.Errorf("credential_repo: commit create transfer: %w", err)
+	}
 	return nil
+}
+
+func (r *CredentialRepo) HasSentPass(ctx context.Context, userID string, credentialIDs []string) (bool, error) {
+	const q = `
+		SELECT EXISTS (SELECT 1 FROM admission_transfers
+		               WHERE sender_user_id = $1 AND credential_id = ANY($2::uuid[]) AND state = 'ACCEPTED')`
+	var sent bool
+	if err := r.db.QueryRow(ctx, q, userID, credentialIDs).Scan(&sent); err != nil {
+		return false, fmt.Errorf("credential_repo: has sent pass: %w", err)
+	}
+	return sent, nil
 }
 
 func (r *CredentialRepo) FindLatestTransferByCredentialID(ctx context.Context, credentialID string) (*repository.AdmissionTransfer, error) {
@@ -437,12 +507,20 @@ func (r *CredentialRepo) AcceptTransfer(
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
-	const lockQ = `
+	const findQ = `
 		SELECT id, credential_id, sender_user_id, recipient_user_id, recipient_email, state, created_at, accepted_at, recalled_at
 		FROM admission_transfers
-		WHERE id = $1
-		FOR UPDATE`
-	transfer, err := scanTransfer(tx.QueryRow(ctx, lockQ, transferID))
+		WHERE id = $1`
+	found, err := scanTransfer(tx.QueryRow(ctx, findQ, transferID))
+	if err != nil {
+		return nil, err
+	}
+	// The pass is locked before the transfer, the order check-in uses too. A pass
+	// used or moved since the transfer was made stays where it is.
+	if err := lockSendablePass(ctx, tx, found.CredentialID, found.SenderUserID); err != nil {
+		return nil, err
+	}
+	transfer, err := scanTransfer(tx.QueryRow(ctx, findQ+" FOR UPDATE", transferID))
 	if err != nil {
 		return nil, err
 	}
@@ -469,6 +547,16 @@ func (r *CredentialRepo) AcceptTransfer(
 		return nil, fmt.Errorf("credential_repo: accept transfer update credential: %w", err)
 	}
 
+	// Passes sent twice before this was refused leave a second pending transfer,
+	// which must not come alive if the sender gets the pass back.
+	const endOthersQ = `
+		UPDATE admission_transfers
+		SET state = 'RECALLED', recalled_at = $3
+		WHERE credential_id = $1 AND id <> $2 AND state = 'PENDING'`
+	if _, err := tx.Exec(ctx, endOthersQ, transfer.CredentialID, transferID, acceptedAt); err != nil {
+		return nil, fmt.Errorf("credential_repo: accept transfer end others: %w", err)
+	}
+
 	if err := tx.Commit(ctx); err != nil {
 		return nil, fmt.Errorf("credential_repo: commit accept transfer: %w", err)
 	}
@@ -485,6 +573,15 @@ func (r *CredentialRepo) RecallTransfer(
 	senderUserID string,
 	recalledAt time.Time,
 ) (*repository.AdmissionTransfer, error) {
+	tx, err := r.db.BeginTx(ctx, pgx.TxOptions{})
+	if err != nil {
+		return nil, fmt.Errorf("credential_repo: begin recall transfer tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	if _, err := tx.Exec(ctx, `SELECT 1 FROM admission_credentials WHERE id = $1 FOR UPDATE`, credentialID); err != nil {
+		return nil, fmt.Errorf("credential_repo: lock pass for recall: %w", err)
+	}
+
 	const q = `
 		UPDATE admission_transfers
 		SET state = 'RECALLED',
@@ -493,10 +590,13 @@ func (r *CredentialRepo) RecallTransfer(
 		  AND sender_user_id = $2
 		  AND state = 'PENDING'
 		RETURNING id, credential_id, sender_user_id, recipient_user_id, recipient_email, state, created_at, accepted_at, recalled_at`
-	row := r.db.QueryRow(ctx, q, credentialID, senderUserID, recalledAt)
+	row := tx.QueryRow(ctx, q, credentialID, senderUserID, recalledAt)
 	transfer, err := scanTransfer(row)
 	if err != nil {
 		return nil, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return nil, fmt.Errorf("credential_repo: commit recall transfer: %w", err)
 	}
 	return transfer, nil
 }

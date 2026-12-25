@@ -673,3 +673,7 @@ func mustOutboxRow(t *testing.T, cred *repository.AdmissionCredential) *reposito
 		PartitionKey: cred.ID,
 	}
 }
+
+func (*credRepoDouble) HasSentPass(context.Context, string, []string) (bool, error) {
+	return false, nil
+}

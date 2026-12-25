@@ -5,6 +5,7 @@ package service
 import (
 	"context"
 	"errors"
+	"fmt"
 	"time"
 
 	"github.com/acme/attendance-service/internal/repository"
@@ -17,6 +18,12 @@ var ErrForbidden = errors.New("attendance service: forbidden")
 // ErrPolicyBlock indicates the request was blocked by the event's attendance policy.
 // Returned by CheckInByBuyer when allow_manual_override is false (or no policy row exists).
 var ErrPolicyBlock = errors.New("attendance service: blocked by policy")
+
+// ErrSelfTransfer indicates the recipient is the sender.
+var ErrSelfTransfer = errors.New("attendance service: cannot send a pass to yourself")
+
+// ErrRecipientNotFound indicates no account has the recipient's email.
+var ErrRecipientNotFound = errors.New("attendance service: no account for that email")
 
 // AttendanceService is the core business logic boundary for the attendance domain.
 type AttendanceService interface {
@@ -181,18 +188,30 @@ func (s *attendanceService) TransferAdmissionCredential(
 		return nil, nil, err
 	}
 	if cred.BuyerUserID == nil || *cred.BuyerUserID != senderUserID {
-		return nil, nil, ErrForbidden
+		return nil, nil, fmt.Errorf("%w: %w", ErrForbidden, repository.ErrNotHolder)
+	}
+	// Answered before the recipient is looked up. CreateTransfer checks again
+	// under a lock, which is what the refusal rests on.
+	switch cred.Status {
+	case repository.CredentialStatusIssued:
+	case repository.CredentialStatusUsed:
+		return nil, nil, repository.ErrPassUsed
+	default:
+		return nil, nil, repository.ErrPassNotValid
 	}
 	if s.userLookup == nil {
 		return nil, nil, ErrForbidden
 	}
 
 	recipientUserID, err := s.userLookup.LookupUserIDByEmail(ctx, recipientEmail, senderUserID, requesterUserSig)
+	if errors.Is(err, repository.ErrNotFound) {
+		return nil, nil, fmt.Errorf("%w: %w", ErrRecipientNotFound, repository.ErrNotFound)
+	}
 	if err != nil {
 		return nil, nil, err
 	}
 	if recipientUserID == senderUserID {
-		return nil, nil, ErrForbidden
+		return nil, nil, ErrSelfTransfer
 	}
 
 	transfer := &repository.AdmissionTransfer{

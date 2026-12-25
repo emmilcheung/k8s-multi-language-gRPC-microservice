@@ -125,6 +125,23 @@ input RecordCheckinByUserIdInput {
   userId: ID!
 }
 
+enum SendPassOutcome {
+  SENT
+  ALREADY_USED
+  ALREADY_PENDING
+  NO_LONGER_VALID
+  "The pass does not exist or another account holds it."
+  NOT_HELD
+  RECIPIENT_NOT_FOUND
+  RECIPIENT_IS_SELF
+}
+
+# pendingTransferId is set only when outcome is SENT.
+type SendPassResult {
+  outcome: SendPassOutcome!
+  pendingTransferId: ID
+}
+
 input TransferAdmissionCredentialInput {
   credentialId: ID!
   recipientEmail: String!
@@ -164,6 +181,11 @@ type Mutation {
   # router redacts subgraph errors.
   checkInByUserId(input: RecordCheckinByUserIdInput!): ScanCheckInResult!
   transferAdmissionCredential(input: TransferAdmissionCredentialInput!): TransferResult!
+  """
+  Send a pass to another account. A refusal is an answer, not an error, so it
+  survives routers that redact error messages.
+  """
+  sendAdmissionPass(input: TransferAdmissionCredentialInput!): SendPassResult!
   recallTransfer(credentialId: ID!): AdmissionPass!
   acceptTransfer(pendingTransferId: ID!): AdmissionPass!
 }

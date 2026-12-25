@@ -15,6 +15,7 @@ import (
 	"github.com/acme/attendance-service/internal/kafka"
 	"github.com/acme/attendance-service/internal/migrations"
 	"github.com/acme/attendance-service/internal/qr"
+	"github.com/acme/attendance-service/internal/repository"
 	pgrepo "github.com/acme/attendance-service/internal/repository/postgres"
 	"github.com/acme/attendance-service/internal/service"
 )
@@ -159,5 +160,9 @@ func TestGraphQL_AdmissionPasses_Postgres(t *testing.T) {
 type emailDirectory map[string]string
 
 func (d emailDirectory) LookupUserIDByEmail(_ context.Context, email, _, _ string) (string, error) {
-	return d[email], nil
+	id, ok := d[email]
+	if !ok {
+		return "", repository.ErrNotFound
+	}
+	return id, nil
 }

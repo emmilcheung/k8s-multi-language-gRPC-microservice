@@ -98,6 +98,7 @@ type ComplexityRoot struct {
 		RecallTransfer              func(childComplexity int, credentialID string) int
 		RecordCheckin               func(childComplexity int, input RecordCheckinInput) int
 		RecordCheckinByUserID       func(childComplexity int, input RecordCheckinByUserIDInput) int
+		SendAdmissionPass           func(childComplexity int, input TransferAdmissionCredentialInput) int
 		TransferAdmissionCredential func(childComplexity int, input TransferAdmissionCredentialInput) int
 		UpdateAttendancePolicy      func(childComplexity int, eventID string, input UpdateAttendancePolicyInput) int
 		ValidateScan                func(childComplexity int, token string) int
@@ -126,6 +127,11 @@ type ComplexityRoot struct {
 		Valid    func(childComplexity int) int
 	}
 
+	SendPassResult struct {
+		Outcome           func(childComplexity int) int
+		PendingTransferID func(childComplexity int) int
+	}
+
 	TransferResult struct {
 		Credential        func(childComplexity int) int
 		PendingTransferID func(childComplexity int) int
@@ -147,6 +153,7 @@ type MutationResolver interface {
 	RecordCheckinByUserID(ctx context.Context, input RecordCheckinByUserIDInput) (*EventCheckin, error)
 	CheckInByUserID(ctx context.Context, input RecordCheckinByUserIDInput) (*ScanCheckInResult, error)
 	TransferAdmissionCredential(ctx context.Context, input TransferAdmissionCredentialInput) (*TransferResult, error)
+	SendAdmissionPass(ctx context.Context, input TransferAdmissionCredentialInput) (*SendPassResult, error)
 	RecallTransfer(ctx context.Context, credentialID string) (*AdmissionPass, error)
 	AcceptTransfer(ctx context.Context, pendingTransferID string) (*AdmissionPass, error)
 }
@@ -442,6 +449,17 @@ func (e *executableSchema) Complexity(ctx context.Context, typeName, field strin
 		}
 
 		return e.ComplexityRoot.Mutation.RecordCheckinByUserID(childComplexity, args["input"].(RecordCheckinByUserIDInput)), true
+	case "Mutation.sendAdmissionPass":
+		if e.ComplexityRoot.Mutation.SendAdmissionPass == nil {
+			break
+		}
+
+		args, err := ec.field_Mutation_sendAdmissionPass_args(ctx, rawArgs)
+		if err != nil {
+			return 0, false
+		}
+
+		return e.ComplexityRoot.Mutation.SendAdmissionPass(childComplexity, args["input"].(TransferAdmissionCredentialInput)), true
 	case "Mutation.transferAdmissionCredential":
 		if e.ComplexityRoot.Mutation.TransferAdmissionCredential == nil {
 			break
@@ -593,6 +611,19 @@ func (e *executableSchema) Complexity(ctx context.Context, typeName, field strin
 		}
 
 		return e.ComplexityRoot.ScanValidationResult.Valid(childComplexity), true
+
+	case "SendPassResult.outcome":
+		if e.ComplexityRoot.SendPassResult.Outcome == nil {
+			break
+		}
+
+		return e.ComplexityRoot.SendPassResult.Outcome(childComplexity), true
+	case "SendPassResult.pendingTransferId":
+		if e.ComplexityRoot.SendPassResult.PendingTransferID == nil {
+			break
+		}
+
+		return e.ComplexityRoot.SendPassResult.PendingTransferID(childComplexity), true
 
 	case "TransferResult.credential":
 		if e.ComplexityRoot.TransferResult.Credential == nil {
@@ -914,6 +945,16 @@ func (ec *executionContext) childFields_ScanValidationResult(ctx context.Context
 	return nil, fmt.Errorf("no field named %q was found under type ScanValidationResult", field.Name)
 }
 
+func (ec *executionContext) childFields_SendPassResult(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
+	switch field.Name {
+	case "outcome":
+		return ec.fieldContext_SendPassResult_outcome(ctx, field)
+	case "pendingTransferId":
+		return ec.fieldContext_SendPassResult_pendingTransferId(ctx, field)
+	}
+	return nil, fmt.Errorf("no field named %q was found under type SendPassResult", field.Name)
+}
+
 func (ec *executionContext) childFields_TransferResult(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
 	switch field.Name {
 	case "credential":
@@ -1138,6 +1179,20 @@ func (ec *executionContext) field_Mutation_recordCheckin_args(ctx context.Contex
 	arg0, err := graphql.ProcessArgField(ctx, rawArgs, "input",
 		func(ctx context.Context, v any) (RecordCheckinInput, error) {
 			return ec.unmarshalNRecordCheckinInput2githubᚗcomᚋacmeᚋattendanceᚑserviceᚋinternalᚋgraphqlᚐRecordCheckinInput(ctx, v)
+		})
+	if err != nil {
+		return nil, err
+	}
+	args["input"] = arg0
+	return args, nil
+}
+
+func (ec *executionContext) field_Mutation_sendAdmissionPass_args(ctx context.Context, rawArgs map[string]any) (map[string]any, error) {
+	var err error
+	args := map[string]any{}
+	arg0, err := graphql.ProcessArgField(ctx, rawArgs, "input",
+		func(ctx context.Context, v any) (TransferAdmissionCredentialInput, error) {
+			return ec.unmarshalNTransferAdmissionCredentialInput2githubᚗcomᚋacmeᚋattendanceᚑserviceᚋinternalᚋgraphqlᚐTransferAdmissionCredentialInput(ctx, v)
 		})
 	if err != nil {
 		return nil, err
@@ -2473,6 +2528,50 @@ func (ec *executionContext) fieldContext_Mutation_transferAdmissionCredential(ct
 	return fc, nil
 }
 
+func (ec *executionContext) _Mutation_sendAdmissionPass(ctx context.Context, field graphql.CollectedField) (ret graphql.Marshaler) {
+	return graphql.ResolveField(
+		ctx,
+		ec.OperationContext,
+		field,
+		func(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
+			return ec.fieldContext_Mutation_sendAdmissionPass(ctx, field)
+		},
+		func(ctx context.Context) (any, error) {
+			fc := graphql.GetFieldContext(ctx)
+			return ec.Resolvers.Mutation().SendAdmissionPass(ctx, fc.Args["input"].(TransferAdmissionCredentialInput))
+		},
+		nil,
+		func(ctx context.Context, selections ast.SelectionSet, v *SendPassResult) graphql.Marshaler {
+			return ec.marshalNSendPassResult2ᚖgithubᚗcomᚋacmeᚋattendanceᚑserviceᚋinternalᚋgraphqlᚐSendPassResult(ctx, selections, v)
+		},
+		true,
+		true,
+	)
+}
+func (ec *executionContext) fieldContext_Mutation_sendAdmissionPass(ctx context.Context, field graphql.CollectedField) (fc *graphql.FieldContext, err error) {
+	fc = &graphql.FieldContext{
+		Object:     "Mutation",
+		Field:      field,
+		IsMethod:   true,
+		IsResolver: true,
+		Child: func(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
+			return ec.childFields_SendPassResult(ctx, field)
+		},
+	}
+	defer func() {
+		if r := recover(); r != nil {
+			err = ec.Recover(ctx, r)
+			ec.Error(ctx, err)
+		}
+	}()
+	ctx = graphql.WithFieldContext(ctx, fc)
+	if fc.Args, err = ec.field_Mutation_sendAdmissionPass_args(ctx, field.ArgumentMap(ec.Variables)); err != nil {
+		ec.Error(ctx, err)
+		return fc, err
+	}
+	return fc, nil
+}
+
 func (ec *executionContext) _Mutation_recallTransfer(ctx context.Context, field graphql.CollectedField) (ret graphql.Marshaler) {
 	return graphql.ResolveField(
 		ctx,
@@ -3092,6 +3191,52 @@ func (ec *executionContext) _ScanValidationResult_eventId(ctx context.Context, f
 }
 func (ec *executionContext) fieldContext_ScanValidationResult_eventId(_ context.Context, field graphql.CollectedField) (fc *graphql.FieldContext, err error) {
 	return graphql.NewScalarFieldContext("ScanValidationResult", field, false, false, errors.New("field of type ID does not have child fields"))
+}
+
+func (ec *executionContext) _SendPassResult_outcome(ctx context.Context, field graphql.CollectedField, obj *SendPassResult) (ret graphql.Marshaler) {
+	return graphql.ResolveField(
+		ctx,
+		ec.OperationContext,
+		field,
+		func(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
+			return ec.fieldContext_SendPassResult_outcome(ctx, field)
+		},
+		func(ctx context.Context) (any, error) {
+			return obj.Outcome, nil
+		},
+		nil,
+		func(ctx context.Context, selections ast.SelectionSet, v SendPassOutcome) graphql.Marshaler {
+			return ec.marshalNSendPassOutcome2githubᚗcomᚋacmeᚋattendanceᚑserviceᚋinternalᚋgraphqlᚐSendPassOutcome(ctx, selections, v)
+		},
+		true,
+		true,
+	)
+}
+func (ec *executionContext) fieldContext_SendPassResult_outcome(_ context.Context, field graphql.CollectedField) (fc *graphql.FieldContext, err error) {
+	return graphql.NewScalarFieldContext("SendPassResult", field, false, false, errors.New("field of type SendPassOutcome does not have child fields"))
+}
+
+func (ec *executionContext) _SendPassResult_pendingTransferId(ctx context.Context, field graphql.CollectedField, obj *SendPassResult) (ret graphql.Marshaler) {
+	return graphql.ResolveField(
+		ctx,
+		ec.OperationContext,
+		field,
+		func(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
+			return ec.fieldContext_SendPassResult_pendingTransferId(ctx, field)
+		},
+		func(ctx context.Context) (any, error) {
+			return obj.PendingTransferID, nil
+		},
+		nil,
+		func(ctx context.Context, selections ast.SelectionSet, v *string) graphql.Marshaler {
+			return ec.marshalOID2ᚖstring(ctx, selections, v)
+		},
+		true,
+		false,
+	)
+}
+func (ec *executionContext) fieldContext_SendPassResult_pendingTransferId(_ context.Context, field graphql.CollectedField) (fc *graphql.FieldContext, err error) {
+	return graphql.NewScalarFieldContext("SendPassResult", field, false, false, errors.New("field of type ID does not have child fields"))
 }
 
 func (ec *executionContext) _TransferResult_credential(ctx context.Context, field graphql.CollectedField, obj *TransferResult) (ret graphql.Marshaler) {
@@ -4924,6 +5069,13 @@ func (ec *executionContext) _Mutation(ctx context.Context, sel ast.SelectionSet)
 			if out.Values[i] == graphql.Null {
 				out.Invalids++
 			}
+		case "sendAdmissionPass":
+			out.Values[i] = ec.OperationContext.RootResolverMiddleware(innerCtx, func(ctx context.Context) (res graphql.Marshaler) {
+				return ec._Mutation_sendAdmissionPass(ctx, field)
+			})
+			if out.Values[i] == graphql.Null {
+				out.Invalids++
+			}
 		case "recallTransfer":
 			out.Values[i] = ec.OperationContext.RootResolverMiddleware(innerCtx, func(ctx context.Context) (res graphql.Marshaler) {
 				return ec._Mutation_recallTransfer(ctx, field)
@@ -5221,6 +5373,47 @@ func (ec *executionContext) _ScanValidationResult(ctx context.Context, sel ast.S
 			out.Values[i] = ec._ScanValidationResult_orderId(ctx, field, obj)
 		case "eventId":
 			out.Values[i] = ec._ScanValidationResult_eventId(ctx, field, obj)
+		default:
+			panic("unknown field " + strconv.Quote(field.Name))
+		}
+	}
+	out.Dispatch(ctx)
+	if out.Invalids > 0 {
+		return graphql.Null
+	}
+
+	atomic.AddInt32(&ec.Deferred, int32(min(len(deferred), math.MaxInt32)))
+
+	for label, dfs := range deferred {
+		ec.ProcessDeferredGroup(graphql.DeferredGroup{
+			Label:    label,
+			Path:     graphql.GetPath(ctx),
+			FieldSet: dfs,
+			Context:  ctx,
+		})
+	}
+
+	return out
+}
+
+var sendPassResultImplementors = []string{"SendPassResult"}
+
+func (ec *executionContext) _SendPassResult(ctx context.Context, sel ast.SelectionSet, obj *SendPassResult) graphql.Marshaler {
+	fields := graphql.CollectFields(ec.OperationContext, sel, sendPassResultImplementors)
+
+	out := graphql.NewFieldSet(fields)
+	deferred := make(map[string]*graphql.FieldSet)
+	for i, field := range fields {
+		switch field.Name {
+		case "__typename":
+			out.Values[i] = graphql.MarshalString("SendPassResult")
+		case "outcome":
+			out.Values[i] = ec._SendPassResult_outcome(ctx, field, obj)
+			if out.Values[i] == graphql.Null {
+				out.Invalids++
+			}
+		case "pendingTransferId":
+			out.Values[i] = ec._SendPassResult_pendingTransferId(ctx, field, obj)
 		default:
 			panic("unknown field " + strconv.Quote(field.Name))
 		}
@@ -5892,6 +6085,30 @@ func (ec *executionContext) marshalNScanValidationResult2ᚖgithubᚗcomᚋacme�
 		return graphql.Null
 	}
 	return ec._ScanValidationResult(ctx, sel, v)
+}
+
+func (ec *executionContext) unmarshalNSendPassOutcome2githubᚗcomᚋacmeᚋattendanceᚑserviceᚋinternalᚋgraphqlᚐSendPassOutcome(ctx context.Context, v any) (SendPassOutcome, error) {
+	var res SendPassOutcome
+	err := res.UnmarshalGQL(v)
+	return res, graphql.ErrorOnPath(ctx, err)
+}
+
+func (ec *executionContext) marshalNSendPassOutcome2githubᚗcomᚋacmeᚋattendanceᚑserviceᚋinternalᚋgraphqlᚐSendPassOutcome(ctx context.Context, sel ast.SelectionSet, v SendPassOutcome) graphql.Marshaler {
+	return v
+}
+
+func (ec *executionContext) marshalNSendPassResult2githubᚗcomᚋacmeᚋattendanceᚑserviceᚋinternalᚋgraphqlᚐSendPassResult(ctx context.Context, sel ast.SelectionSet, v SendPassResult) graphql.Marshaler {
+	return ec._SendPassResult(ctx, sel, &v)
+}
+
+func (ec *executionContext) marshalNSendPassResult2ᚖgithubᚗcomᚋacmeᚋattendanceᚑserviceᚋinternalᚋgraphqlᚐSendPassResult(ctx context.Context, sel ast.SelectionSet, v *SendPassResult) graphql.Marshaler {
+	if v == nil {
+		if !graphql.HasFieldError(ctx, graphql.GetFieldContext(ctx)) {
+			graphql.AddErrorf(ctx, "the requested element is null which the schema does not allow")
+		}
+		return graphql.Null
+	}
+	return ec._SendPassResult(ctx, sel, v)
 }
 
 func (ec *executionContext) unmarshalNString2string(ctx context.Context, v any) (string, error) {

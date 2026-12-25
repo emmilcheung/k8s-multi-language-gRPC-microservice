@@ -312,3 +312,7 @@ func (s *spyCredentialRepo) FindLatestTransferByCredentialID(_ context.Context, 
 func (s *spyCredentialRepo) UpdateCredentialBuyer(_ context.Context, _, _ string) error {
 	return s.err
 }
+
+func (*spyCredentialRepo) HasSentPass(context.Context, string, []string) (bool, error) {
+	return false, nil
+}

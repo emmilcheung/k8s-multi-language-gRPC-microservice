@@ -29,14 +29,15 @@ type HeldPasses struct {
 	// bought to tell passes still being issued from passes sent to others.
 	IssuedCount int
 	// NotHeld reports that the order has passes but the caller holds none. It is
-	// a result, not an error, because routers may redact error messages.
+	// a result, not an error, because routers may redact error messages. Then
+	// IssuedCount is given only to a caller who sent a pass of the order away.
 	NotHeld bool
 }
 
 // ListAdmissionPasses returns every pass buyerUserID holds for the ticket,
 // limited to orderID when given. An order that has no passes yet gives an empty
-// list; an order whose passes are all held by others gives NotHeld and nothing
-// else about them.
+// list; an order whose passes are all held by others gives NotHeld, and nothing
+// about them to a caller who never sent one.
 func (s *attendanceService) ListAdmissionPasses(
 	ctx context.Context,
 	ticketID string,
@@ -82,7 +83,21 @@ func (s *attendanceService) ListAdmissionPasses(
 		}
 	}
 	if orderID != nil && len(creds) > 0 && len(held.Passes) == 0 {
-		return &HeldPasses{Passes: []HeldPass{}, NotHeld: true}, nil
+		// The buyer who sent every pass issued so far still needs to know that
+		// more are coming.
+		ids := make([]string, len(creds))
+		for i, cred := range creds {
+			ids[i] = cred.ID
+		}
+		sent, err := s.credRepo.HasSentPass(ctx, buyerUserID, ids)
+		if err != nil {
+			return nil, err
+		}
+		notHeld := &HeldPasses{Passes: []HeldPass{}, NotHeld: true}
+		if sent {
+			notHeld.IssuedCount = len(creds)
+		}
+		return notHeld, nil
 	}
 	return held, nil
 }

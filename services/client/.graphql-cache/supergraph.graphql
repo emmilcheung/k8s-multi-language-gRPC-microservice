@@ -436,6 +436,11 @@ type Mutation
   recordCheckinByUserId(input: RecordCheckinByUserIdInput!): EventCheckin! @join__field(graph: ATTENDANCE)
   checkInByUserId(input: RecordCheckinByUserIdInput!): ScanCheckInResult! @join__field(graph: ATTENDANCE)
   transferAdmissionCredential(input: TransferAdmissionCredentialInput!): TransferResult! @join__field(graph: ATTENDANCE)
+  """
+  Send a pass to another account. A refusal is an answer, not an error, so it
+  survives routers that redact error messages.
+  """
+  sendAdmissionPass(input: TransferAdmissionCredentialInput!): SendPassResult! @join__field(graph: ATTENDANCE)
   recallTransfer(credentialId: ID!): AdmissionPass! @join__field(graph: ATTENDANCE)
   acceptTransfer(pendingTransferId: ID!): AdmissionPass! @join__field(graph: ATTENDANCE)
   revokeSession(id: ID!): Boolean! @join__field(graph: AUTH)
@@ -820,6 +825,28 @@ enum SectionType
 {
   SEATED @join__enumValue(graph: VENUES)
   GA @join__enumValue(graph: VENUES)
+}
+
+enum SendPassOutcome
+  @join__type(graph: ATTENDANCE)
+{
+  SENT @join__enumValue(graph: ATTENDANCE)
+  ALREADY_USED @join__enumValue(graph: ATTENDANCE)
+  ALREADY_PENDING @join__enumValue(graph: ATTENDANCE)
+  NO_LONGER_VALID @join__enumValue(graph: ATTENDANCE)
+
+  """The pass does not exist or another account holds it."""
+  NOT_HELD @join__enumValue(graph: ATTENDANCE)
+  RECIPIENT_NOT_FOUND @join__enumValue(graph: ATTENDANCE)
+  RECIPIENT_IS_SELF @join__enumValue(graph: ATTENDANCE)
+}
+
+"""pendingTransferId is set only when outcome is SENT."""
+type SendPassResult
+  @join__type(graph: ATTENDANCE)
+{
+  outcome: SendPassOutcome!
+  pendingTransferId: ID
 }
 
 type Session

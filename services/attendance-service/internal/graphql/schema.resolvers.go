@@ -263,22 +263,13 @@ func (r *mutationResolver) CheckInByUserID(ctx context.Context, input RecordChec
 
 // TransferAdmissionCredential is the resolver for the transferAdmissionCredential field.
 func (r *mutationResolver) TransferAdmissionCredential(ctx context.Context, input TransferAdmissionCredentialInput) (*TransferResult, error) {
-	buyerID := userIDFromContext(ctx)
-	if buyerID == "" {
-		return nil, fmt.Errorf("unauthorized: buyer identity required")
-	}
-	userIDSig := userIDSigFromContext(ctx)
-	recipient := strings.TrimSpace(input.RecipientEmail)
-	if recipient == "" {
-		return nil, fmt.Errorf("invalid input: recipientEmail is required")
-	}
-
-	cred, transfer, err := r.Svc.TransferAdmissionCredential(ctx, input.CredentialID, buyerID, recipient, userIDSig)
+	cred, transfer, err := r.sendPass(ctx, input)
 	if err != nil {
 		if errors.Is(err, repository.ErrNotFound) {
 			return nil, fmt.Errorf("not found: credential not found")
 		}
-		if errors.Is(err, service.ErrForbidden) {
+		if errors.Is(err, service.ErrForbidden) || errors.Is(err, repository.ErrNotHolder) ||
+			errors.Is(err, service.ErrSelfTransfer) {
 			return nil, fmt.Errorf("forbidden: admission pass not accessible")
 		}
 		return nil, err
@@ -288,6 +279,18 @@ func (r *mutationResolver) TransferAdmissionCredential(ctx context.Context, inpu
 		Credential:        mapCredentialToGQL(cred, transfer),
 		PendingTransferID: transfer.ID,
 	}, nil
+}
+
+// SendAdmissionPass is the resolver for the sendAdmissionPass field.
+func (r *mutationResolver) SendAdmissionPass(ctx context.Context, input TransferAdmissionCredentialInput) (*SendPassResult, error) {
+	_, transfer, err := r.sendPass(ctx, input)
+	if err != nil {
+		if outcome, ok := sendRefusal(err); ok {
+			return &SendPassResult{Outcome: outcome}, nil
+		}
+		return nil, err
+	}
+	return &SendPassResult{Outcome: SendPassOutcomeSent, PendingTransferID: &transfer.ID}, nil
 }
 
 // RecallTransfer is the resolver for the recallTransfer field.
