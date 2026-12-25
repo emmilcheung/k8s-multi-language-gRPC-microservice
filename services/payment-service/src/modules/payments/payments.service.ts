@@ -443,9 +443,10 @@ export class PaymentsService {
       });
     }
 
-    const cutoffAt = new Date(order.startsAt);
-    cutoffAt.setHours(cutoffAt.getHours() - REFUND_WINDOW_HOURS);
-    if (!(new Date() < cutoffAt)) {
+    // Elapsed hours, as order-service counts them: calendar arithmetic in local
+    // time is an hour off across a daylight saving change.
+    const cutoffAt = Date.parse(order.startsAt) - REFUND_WINDOW_HOURS * 60 * 60 * 1000;
+    if (!(Date.now() < cutoffAt)) {
       throw new ConflictException({
         error: {
           code: 'ORDER_NOT_REFUNDABLE',
