@@ -45,22 +45,15 @@ func (r *queryResolver) ticketsConnectionMongo(ctx context.Context, filter *Tick
 			maxPriceFloat := float64(*filter.MaxPrice)
 			params.MaxPrice = &maxPriceFloat
 		}
+		if filter.TicketType != nil {
+			seated := *filter.TicketType == TicketTypeSeated
+			params.Seated = &seated
+		}
 	}
 
 	tickets, err := r.TicketService.ListTickets(ctx, params)
 	if err != nil {
 		return nil, fmt.Errorf("ticketsConnection: %w", err)
-	}
-
-	// Apply ticketType filter in-memory (repo doesn't accept it yet).
-	if filter != nil && filter.TicketType != nil {
-		filtered := tickets[:0]
-		for _, t := range tickets {
-			if string(t.TicketType) == string(*filter.TicketType) {
-				filtered = append(filtered, t)
-			}
-		}
-		tickets = filtered
 	}
 
 	hasNext := len(tickets) > limit

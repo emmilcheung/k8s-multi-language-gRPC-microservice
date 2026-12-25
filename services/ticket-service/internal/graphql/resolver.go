@@ -19,6 +19,14 @@ type Resolver struct {
 	SearchMetrics *metrics.SearchMetrics
 }
 
+// gqlTicketType maps a stored ticket type to the GraphQL enum.
+func gqlTicketType(stored string) TicketType {
+	if stored == repository.TicketTypeSeatedManual || stored == repository.TicketTypeSeatedAuto {
+		return TicketTypeSeated
+	}
+	return TicketTypeGeneralAdmission
+}
+
 // mapTicketToGQL converts a repository.Ticket to the generated GQL Ticket model.
 func mapTicketToGQL(t *repository.Ticket) *Ticket {
 	priceF, _ := strconv.ParseFloat(t.Price, 64)
@@ -26,11 +34,6 @@ func mapTicketToGQL(t *repository.Ticket) *Ticket {
 	available := t.Quota - t.Reserved - t.Sold
 	if available < 0 {
 		available = 0
-	}
-
-	ticketType := TicketTypeGeneralAdmission
-	if t.TicketType == "SEATED_MANUAL" || t.TicketType == "SEATED_AUTO" {
-		ticketType = TicketTypeSeated
 	}
 
 	category := TicketCategoryOther
@@ -61,7 +64,7 @@ func mapTicketToGQL(t *repository.Ticket) *Ticket {
 		Reserved:     t.Reserved,
 		Sold:         t.Sold,
 		Available:    available,
-		TicketType:   ticketType,
+		TicketType:   gqlTicketType(t.TicketType),
 		Category:     category,
 		SavedByMe:    false,
 		CreatedAt:    t.CreatedAt.Format(time.RFC3339),

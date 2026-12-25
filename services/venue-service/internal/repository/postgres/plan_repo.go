@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"time"
 
 	"github.com/acme/venue-service/internal/repository"
 	"github.com/jackc/pgx/v5"
@@ -284,36 +283,48 @@ func (r *PlanRepo) Deactivate(ctx context.Context, planID, organizerID string) e
 	return nil
 }
 
-// Update persists name, max_seats_per_order, assignment_mode, and pricing_mode changes.
-// The caller must supply the current version; the update is rejected on mismatch.
-func (r *PlanRepo) Update(ctx context.Context, p *repository.SeatingPlan) error {
+// Update writes the supplied changes in one statement. The row lock taken by
+// "old" makes a concurrent writer finish first, so both the values kept and the
+// values reported as previous are the ones stored at write time.
+func (r *PlanRepo) Update(ctx context.Context, planID, organizerID string, c repository.PlanChanges) (*repository.SeatingPlan, *repository.SeatingPlan, error) {
 	const q = `
-		UPDATE seating_plans
-		SET name = $1, max_seats_per_order = $2, assignment_mode = $3, pricing_mode = $4, updated_at = now()
-		WHERE id = $5 AND organizer_id = $6
-		RETURNING updated_at`
-	var updatedAt time.Time
+		WITH old AS (
+			SELECT id, name, max_seats_per_order, assignment_mode, pricing_mode
+			FROM seating_plans
+			WHERE id = $5 AND organizer_id = $6
+			FOR UPDATE
+		)
+		UPDATE seating_plans p
+		SET name = COALESCE($1, p.name),
+		    max_seats_per_order = COALESCE($2, p.max_seats_per_order),
+		    assignment_mode = COALESCE($3, p.assignment_mode),
+		    pricing_mode = COALESCE($4, p.pricing_mode),
+		    updated_at = now()
+		FROM old
+		WHERE p.id = old.id
+		RETURNING p.id, p.venue_id, COALESCE(p.ticket_id::text, ''), p.organizer_id, p.name,
+		          p.status, p.max_seats_per_order, p.layout_json, p.version, p.assignment_mode, p.pricing_mode,
+		          p.created_at, p.updated_at,
+		          old.name, old.max_seats_per_order, old.assignment_mode, old.pricing_mode`
 
-	assignmentMode := p.AssignmentMode
-	if assignmentMode == "" {
-		assignmentMode = "manual"
-	}
-
-	pricingMode := p.PricingMode
-	if pricingMode == "" {
-		pricingMode = "single"
-	}
-
-	err := conn(ctx, r.pool).QueryRow(ctx, q, p.Name, p.MaxSeatsPerOrder, assignmentMode, pricingMode, p.ID, p.OrganizerID).
-		Scan(&updatedAt)
+	after := &repository.SeatingPlan{}
+	var previous repository.SeatingPlan
+	err := conn(ctx, r.pool).QueryRow(ctx, q, c.Name, c.MaxSeatsPerOrder, c.AssignmentMode, c.PricingMode, planID, organizerID).Scan(
+		&after.ID, &after.VenueID, &after.TicketID, &after.OrganizerID, &after.Name,
+		&after.Status, &after.MaxSeatsPerOrder, &after.LayoutJSON, &after.Version, &after.AssignmentMode, &after.PricingMode,
+		&after.CreatedAt, &after.UpdatedAt,
+		&previous.Name, &previous.MaxSeatsPerOrder, &previous.AssignmentMode, &previous.PricingMode,
+	)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
-			return repository.ErrPlanNotFound
+			return nil, nil, repository.ErrPlanNotFound
 		}
-		return err
+		return nil, nil, err
 	}
-	p.UpdatedAt = updatedAt
-	return nil
+	before := *after
+	before.Name, before.MaxSeatsPerOrder = previous.Name, previous.MaxSeatsPerOrder
+	before.AssignmentMode, before.PricingMode = previous.AssignmentMode, previous.PricingMode
+	return &before, after, nil
 }
 
 // SaveLayout persists a free-form layout_json blob for the given draft plan.

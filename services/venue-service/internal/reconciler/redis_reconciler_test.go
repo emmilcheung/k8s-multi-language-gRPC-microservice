@@ -38,9 +38,11 @@ func (s *stubPlanRepo) ListByTicket(_ context.Context, _, _ string) ([]*reposito
 func (s *stubPlanRepo) ListActivePlans(_ context.Context) ([]*repository.SeatingPlan, error) {
 	return s.plans, nil
 }
-func (s *stubPlanRepo) Activate(_ context.Context, _ string, _ int) error         { return nil }
-func (s *stubPlanRepo) Deactivate(_ context.Context, _, _ string) error           { return nil }
-func (s *stubPlanRepo) Update(_ context.Context, _ *repository.SeatingPlan) error { return nil }
+func (s *stubPlanRepo) Activate(_ context.Context, _ string, _ int) error { return nil }
+func (s *stubPlanRepo) Deactivate(_ context.Context, _, _ string) error   { return nil }
+func (s *stubPlanRepo) Update(context.Context, string, string, repository.PlanChanges) (*repository.SeatingPlan, *repository.SeatingPlan, error) {
+	return nil, nil, nil
+}
 func (s *stubPlanRepo) SaveLayout(_ context.Context, _, _ string, _ json.RawMessage) error {
 	return nil
 }

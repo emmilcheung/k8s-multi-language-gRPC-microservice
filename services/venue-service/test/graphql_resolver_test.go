@@ -120,7 +120,9 @@ func (r *stubPlanRepo) ListActivePlans(_ context.Context) ([]*repository.Seating
 }
 func (r *stubPlanRepo) Activate(_ context.Context, _ string, _ int) error         { return nil }
 func (r *stubPlanRepo) Deactivate(_ context.Context, _, _ string) error           { return nil }
-func (r *stubPlanRepo) Update(_ context.Context, _ *repository.SeatingPlan) error { return nil }
+func (r *stubPlanRepo) Update(context.Context, string, string, repository.PlanChanges) (*repository.SeatingPlan, *repository.SeatingPlan, error) {
+	return nil, nil, nil
+}
 func (r *stubPlanRepo) SaveLayout(_ context.Context, _, _ string, _ json.RawMessage) error {
 	return nil
 }
