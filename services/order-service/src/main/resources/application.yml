@@ -134,6 +134,9 @@ order:
   # Backstop for expiration-service's asynq jobs, which a Redis failover can
   # lose. Orders still open this long past expires_at are expired from Postgres.
   # The grace leaves the normal asynq -> Kafka path time to win.
+  # Fills ticket copies whose source version is unknown from ticket-service.
+  ticket-replica:
+    reconcile-interval-ms: ${ORDER_TICKET_REPLICA_RECONCILE_INTERVAL_MS:60000}
   expiry-sweep:
     interval-ms: ${ORDER_EXPIRY_SWEEP_INTERVAL_MS:60000}
     grace-seconds: ${ORDER_EXPIRY_SWEEP_GRACE_SECONDS:300}

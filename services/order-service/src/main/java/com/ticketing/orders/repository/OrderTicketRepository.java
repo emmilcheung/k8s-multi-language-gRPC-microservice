@@ -10,6 +10,8 @@ import org.springframework.transaction.annotation.Transactional;
 
 import java.math.BigDecimal;
 import java.time.OffsetDateTime;
+import java.util.List;
+import java.util.Optional;
 import java.util.UUID;
 
 @Repository
@@ -20,7 +22,10 @@ public interface OrderTicketRepository extends JpaRepository<OrderTicket, UUID> 
      * the stored one. It is one statement, so concurrent writers cannot leave an older state
      * behind.
      *
-     * @return 1 if the event was applied, 0 if the copy is already as new or newer
+     * <p>An unverified copy (version 0) is only replaced by a snapshot, ticket-service's
+     * current state. An event could be older than what the copy already holds.
+     *
+     * @return 1 if the state was applied, 0 otherwise
      */
     @Transactional
     @Modifying(flushAutomatically = true, clearAutomatically = true)
@@ -37,14 +42,30 @@ public interface OrderTicketRepository extends JpaRepository<OrderTicket, UUID> 
                 version = order_tickets.version + 1,
                 updated_at = now()
             WHERE order_tickets.ticket_version < EXCLUDED.ticket_version
+              AND (order_tickets.ticket_version > 0 OR CAST(:snapshot AS BOOLEAN))
             """, nativeQuery = true)
     int applyIfNewer(@Param("id") UUID id,
                      @Param("title") String title,
                      @Param("price") BigDecimal price,
                      @Param("startsAt") OffsetDateTime startsAt,
-                     @Param("ticketVersion") int ticketVersion);
+                     @Param("ticketVersion") int ticketVersion,
+                     @Param("snapshot") boolean snapshot);
 
-    /** Stores a copy that no event has been applied to yet, unless one already exists. */
+    @Query("SELECT t.ticketVersion FROM OrderTicket t WHERE t.id = :id")
+    Optional<Integer> findTicketVersion(@Param("id") UUID id);
+
+    /** Ids of unverified copies after {@code after}, in id order. */
+    @Query(value = """
+            SELECT id FROM order_tickets
+            WHERE ticket_version = 0 AND id > :after
+            ORDER BY id LIMIT :limit
+            """, nativeQuery = true)
+    List<UUID> findUnverifiedIds(@Param("after") UUID after, @Param("limit") int limit);
+
+    @Query(value = "SELECT count(*) FROM order_tickets WHERE ticket_version = 0", nativeQuery = true)
+    long countUnverified();
+
+    /** Stores an unverified copy, unless a copy already exists. */
     @Transactional
     @Modifying
     @Query(value = """

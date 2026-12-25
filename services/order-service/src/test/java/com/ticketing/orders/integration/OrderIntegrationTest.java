@@ -746,6 +746,9 @@ class OrderIntegrationTest {
                 }
                 """.formatted(UUID.randomUUID(), OffsetDateTime.now(), ticketId, updatedTitle);
 
+        // Events apply to a copy whose source version is known.
+        jdbcTemplate.update("UPDATE order_tickets SET ticket_version = 1 WHERE id = ?", ticketId);
+
         publish("tickets.ticket.updated", event);
 
         awaitCondition(() -> orderTicketRepository.findById(ticketId)

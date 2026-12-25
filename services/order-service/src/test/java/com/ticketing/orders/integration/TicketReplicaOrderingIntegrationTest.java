@@ -17,12 +17,28 @@ import org.testcontainers.junit.jupiter.Container;
 import org.testcontainers.junit.jupiter.Testcontainers;
 import org.testcontainers.utility.DockerImageName;
 
+import com.google.protobuf.Timestamp;
+import com.ticketing.orders.dto.CreateOrderRequest;
+import com.ticketing.orders.grpc.*;
+import com.ticketing.orders.service.OrderService;
+import com.ticketing.orders.service.TicketReplicaSync;
+import io.grpc.Status;
+import io.grpc.inprocess.InProcessChannelBuilder;
+import io.grpc.inprocess.InProcessServerBuilder;
+import io.grpc.stub.StreamObserver;
+import org.junit.jupiter.api.AfterEach;
+import org.springframework.boot.test.context.TestConfiguration;
+import org.springframework.context.annotation.Bean;
+import org.springframework.context.annotation.Primary;
+
 import java.math.BigDecimal;
 import java.sql.DriverManager;
 import java.sql.SQLException;
 import java.time.OffsetDateTime;
 import java.util.List;
+import java.util.Map;
 import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -39,7 +55,9 @@ import static org.mockito.Mockito.verifyNoInteractions;
  * <p>The database starts as an installation from before {@code ticket_version} with one
  * ticket already copied, so the application's own startup performs the upgrade.
  */
-@SpringBootTest(properties = "spring.kafka.listener.auto-startup=false")
+@SpringBootTest(properties = {
+        "spring.kafka.listener.auto-startup=false",
+        "order.ticket-replica.reconcile-interval-ms=3600000"})
 @DirtiesContext // stops this context from polling its containers once they are gone
 @Testcontainers
 class TicketReplicaOrderingIntegrationTest {
@@ -70,6 +88,73 @@ class TicketReplicaOrderingIntegrationTest {
     @Autowired
     OrderTicketRepository repository;
 
+    // ticket-service: GetTicket answers for the tickets listed here and fails otherwise.
+    static final Map<UUID, GetTicketResponse> tickets = new ConcurrentHashMap<>();
+    static volatile Runnable duringReserve;
+    static volatile Runnable duringLookup;
+
+    @AfterEach
+    void resetHooks() {
+        duringReserve = null;
+        duringLookup = null;
+    }
+
+    static class StubTicketService extends TicketServiceGrpc.TicketServiceImplBase {
+
+        @Override
+        public void getTicket(GetTicketRequest request, StreamObserver<GetTicketResponse> observer) {
+            GetTicketResponse ticket = tickets.get(UUID.fromString(request.getTicketId()));
+            if (ticket == null) {
+                observer.onError(Status.UNAVAILABLE.asRuntimeException());
+                return;
+            }
+            Runnable hook = duringLookup;
+            duringLookup = null;
+            if (hook != null) {
+                hook.run();
+            }
+            observer.onNext(ticket);
+            observer.onCompleted();
+        }
+
+        @Override
+        public void reserveQuota(ReserveQuotaRequest request, StreamObserver<ReserveQuotaResponse> observer) {
+            Runnable hook = duringReserve;
+            duringReserve = null;
+            if (hook != null) {
+                hook.run();
+            }
+            observer.onNext(ReserveQuotaResponse.newBuilder()
+                    .setSuccess(true)
+                    .setReservationId(request.getReservationId())
+                    .setTicketId(request.getTicketId())
+                    .setTitle("reserved")
+                    .setPrice("10.00")
+                    .setQuantity(request.getQuantity())
+                    .build());
+            observer.onCompleted();
+        }
+    }
+
+    @TestConfiguration
+    static class GrpcTestConfig {
+        @Bean
+        @Primary
+        TicketServiceGrpc.TicketServiceBlockingStub ticketServiceBlockingStub() throws Exception {
+            String name = InProcessServerBuilder.generateName();
+            InProcessServerBuilder.forName(name).directExecutor()
+                    .addService(new StubTicketService()).build().start();
+            return TicketServiceGrpc.newBlockingStub(
+                    InProcessChannelBuilder.forName(name).directExecutor().build());
+        }
+    }
+
+    @Autowired
+    OrderService orderService;
+
+    @Autowired
+    TicketReplicaSync replicaSync;
+
     private static void seedBeforeUpgrade() throws SQLException {
         Flyway.configure()
                 .dataSource(postgres.getJdbcUrl(), postgres.getUsername(), postgres.getPassword())
@@ -86,76 +171,111 @@ class TicketReplicaOrderingIntegrationTest {
     }
 
     @Test
-    void rowFromBeforeTheUpgrade_ignoresAStaleCreated_andStillTakesUpdates() {
-        deliver(CREATED, event(EXISTING, 1, "old", "10.00", OLD_START));
+    void rowFromBeforeTheUpgrade_isFilledFromTicketService_notFromAReplayedOlderEvent() {
+        // The row's real version is unknown: a replayed v2 may be older than what it holds.
+        deliver(UPDATED, event(EXISTING, 2, "v2", "20.00", OLD_START));
         assertThat(repository.findById(EXISTING).orElseThrow().getTitle()).isEqualTo("edited");
 
-        deliver(UPDATED, event(EXISTING, 4, "new", "20.00", NEW_START));
-        assertCopy(EXISTING, "new", "20.00", NEW_START);
+        tickets.put(EXISTING, snapshot(EXISTING, 6, "v6", "60.00", NEW_START));
+        deliver(UPDATED, event(EXISTING, 2, "v2", "20.00", OLD_START));
+        assertCopy(EXISTING, "v6", "60.00", NEW_START);
+
+        deliver(UPDATED, event(EXISTING, 7, "v7", "70.00", NEW_START));
+        assertCopy(EXISTING, "v7", "70.00", NEW_START);
     }
 
     @Test
-    void rowStoredFromTheReservationResponse_takesTheCreatedEvent_andIsNotOverwrittenLater() {
+    void delayedCreatedEventAfterPlacement_doesNotReplaceTheCopy() {
         UUID id = UUID.randomUUID();
-        repository.insertIfAbsent(id, "reserved", new BigDecimal("10.00"));
+        // Reservations have moved the ticket past the version its events carried.
+        tickets.put(id, snapshot(id, 5, "current", "50.00", NEW_START));
 
-        deliver(CREATED, event(id, 1, "reserved", "10.00", OLD_START));
-        assertCopy(id, "reserved", "10.00", OLD_START);
+        placeOrder(id);
+        assertCopy(id, "current", "50.00", NEW_START);
 
-        repository.insertIfAbsent(id, "late reservation", new BigDecimal("99.00"));
-        assertCopy(id, "reserved", "10.00", OLD_START);
-    }
-
-    @Test
-    void eventWithoutAVersion_isRejected_andNotAcknowledged() {
-        UUID id = UUID.randomUUID();
-        Acknowledgment ack = mock(Acknowledgment.class);
-        String unversioned = "{\"data\":{\"id\":\"%s\",\"title\":\"t\",\"price\":\"1.00\"}}"
-                .formatted(id);
-
-        assertThatThrownBy(() -> consumer.onTicketEvent(
-                new ConsumerRecord<>(UPDATED, 0, 0L, "key", unversioned), ack))
-                .hasRootCauseMessage("Ticket event has no positive integer data.version");
-
-        verifyNoInteractions(ack);
-        assertThat(repository.findById(id)).isEmpty();
-    }
-
-    @Test
-    void createdArrivingAfterUpdated_doesNotOverwriteIt() {
-        UUID id = UUID.randomUUID();
-
-        deliver(UPDATED, event(id, 2, "new", "20.00", NEW_START));
         deliver(CREATED, event(id, 1, "old", "10.00", OLD_START));
-
-        assertCopy(id, "new", "20.00", NEW_START);
+        assertCopy(id, "current", "50.00", NEW_START);
     }
 
     @Test
-    void everyArrivalOrderWithDuplicates_endsInTheNewestState() {
-        record Versioned(String topic, int version, String title, String price, String startsAt) {}
-        var created = new Versioned(CREATED, 1, "v1", "10.00", OLD_START);
-        var second = new Versioned(UPDATED, 2, "v2", "20.00", OLD_START);
-        // Versions skip numbers: reservations bump the ticket's version without an event.
-        var third = new Versioned(UPDATED, 7, "v7", "70.00", NEW_START);
+    void olderEventHandledWhilePlacingBeforeTheCopyIsWritten_isReplaced() {
+        UUID id = UUID.randomUUID();
+        tickets.put(id, snapshot(id, 5, "current", "50.00", NEW_START));
+        duringReserve = () -> deliver(UPDATED, event(id, 2, "old", "20.00", OLD_START));
 
-        for (List<Versioned> order : List.of(
-                List.of(created, second, third), List.of(created, third, second),
-                List.of(second, created, third), List.of(second, third, created),
-                List.of(third, created, second), List.of(third, second, created))) {
-            UUID id = UUID.randomUUID();
-            for (Versioned v : order) {
-                // Twice each, as a redelivery would be.
-                deliver(v.topic(), event(id, v.version(), v.title(), v.price(), v.startsAt()));
-                deliver(v.topic(), event(id, v.version(), v.title(), v.price(), v.startsAt()));
-            }
-            // The whole log again, as after an offset reset.
-            for (Versioned v : order) {
-                deliver(v.topic(), event(id, v.version(), v.title(), v.price(), v.startsAt()));
-            }
+        placeOrder(id);
 
-            assertCopy(id, "v7", "70.00", NEW_START);
-        }
+        assertCopy(id, "current", "50.00", NEW_START);
+    }
+
+    @Test
+    void olderEventHandledAfterTheCopyIsWritten_isIgnored_andANewerOneApplies() {
+        UUID id = UUID.randomUUID();
+        tickets.put(id, snapshot(id, 5, "current", "50.00", NEW_START));
+        placeOrder(id);
+
+        deliver(UPDATED, event(id, 2, "old", "20.00", OLD_START));
+        assertCopy(id, "current", "50.00", NEW_START);
+
+        deliver(UPDATED, event(id, 8, "newer", "80.00", OLD_START));
+        assertCopy(id, "newer", "80.00", OLD_START);
+    }
+
+    @Test
+    void newerEventHandledWhileTheLookupIsInFlight_isNotOverwrittenByIt() {
+        UUID id = UUID.randomUUID();
+        tickets.put(id, snapshot(id, 5, "current", "50.00", OLD_START));
+        duringLookup = () -> deliver(UPDATED, event(id, 6, "newer", "60.00", NEW_START));
+
+        placeOrder(id);
+
+        assertCopy(id, "newer", "60.00", NEW_START);
+    }
+
+    @Test
+    void failedLookup_stillPlacesTheOrder_andTheCopyIsFilledOnTheNextEvent() {
+        UUID id = UUID.randomUUID();
+
+        placeOrder(id);
+        deliver(CREATED, event(id, 1, "old", "10.00", OLD_START));
+        assertThat(repository.findById(id).orElseThrow().getTitle()).isEqualTo("reserved");
+        assertThat(repository.findById(id).orElseThrow().getStartsAt()).isNull();
+
+        tickets.put(id, snapshot(id, 5, "current", "50.00", NEW_START));
+        deliver(CREATED, event(id, 1, "old", "10.00", OLD_START));
+        assertCopy(id, "current", "50.00", NEW_START);
+    }
+
+    @Test
+    void failedLookup_isRetriedWithoutAnyEvent() {
+        UUID id = UUID.randomUUID();
+        placeOrder(id);
+        tickets.put(id, snapshot(id, 5, "current", "50.00", NEW_START));
+
+        replicaSync.reconcileUnverified();
+
+        assertCopy(id, "current", "50.00", NEW_START);
+    }
+
+    private void placeOrder(UUID ticketId) {
+        placeOrder(UUID.randomUUID(), ticketId);
+    }
+
+    private UUID placeOrder(UUID userId, UUID ticketId) {
+        CreateOrderRequest request = new CreateOrderRequest();
+        request.setTicketId(ticketId.toString());
+        return orderService.createOrder(userId, request).getId();
+    }
+
+    private static GetTicketResponse snapshot(UUID id, int version, String title, String price, String startsAt) {
+        return GetTicketResponse.newBuilder()
+                .setTicketId(id.toString())
+                .setTitle(title)
+                .setPrice(price)
+                .setVersion(version)
+                .setEventStartsAt(Timestamp.newBuilder()
+                        .setSeconds(OffsetDateTime.parse(startsAt).toEpochSecond()))
+                .build();
     }
 
     private void deliver(String topic, String value) {

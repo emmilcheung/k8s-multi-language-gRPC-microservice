@@ -36,7 +36,7 @@ public class OrderTicket {
     @Column(nullable = false)
     private int version;
 
-    /** Version of the ticket-service event this copy holds; 0 if none. Written only by SQL. */
+    /** ticket-service version this copy reflects; 0 if unverified. Written only by SQL. */
     @Column(name = "ticket_version", nullable = false, insertable = false, updatable = false)
     private int ticketVersion;
 

@@ -81,6 +81,7 @@ class OrderServiceTest {
     @Mock OutboxRepository outboxRepository;
     @Mock TicketServiceClient ticketServiceClient;
     @Mock VenueServiceClient venueServiceClient;
+    @Mock TicketReplicaSync ticketReplicaSync;
 
     // The two collaborating services — constructed manually so we can wire them together
     private OrderTransactionService orderTransactionService;
@@ -111,7 +112,7 @@ class OrderServiceTest {
         orderService = new OrderService(
                 orderRepository, orderSeatRepository, outboxRepository, ticketServiceClient,
                 venueServiceClient, objectMapper, orderTransactionService,
-                seatedOrderTransactionService, meterRegistry, 45);
+                seatedOrderTransactionService, meterRegistry, ticketReplicaSync, 45);
         ReflectionTestUtils.setField(orderService, "expirationMinutes", 15);
         ReflectionTestUtils.setField(orderService, "entityManager", entityManager);
 
@@ -565,7 +566,7 @@ class OrderServiceTest {
         assertThatThrownBy(() -> new OrderService(
                 orderRepository, orderSeatRepository, outboxRepository, ticketServiceClient,
                 venueServiceClient, new ObjectMapper(), orderTransactionService,
-                seatedOrderTransactionService, meterRegistry, 46))
+                seatedOrderTransactionService, meterRegistry, ticketReplicaSync, 46))
                 .isInstanceOf(IllegalStateException.class)
                 .hasMessageContaining("order.payment-grace-seconds")
                 .hasMessageContaining("45");
@@ -576,7 +577,7 @@ class OrderServiceTest {
         new OrderService(
                 orderRepository, orderSeatRepository, outboxRepository, ticketServiceClient,
                 venueServiceClient, new ObjectMapper(), orderTransactionService,
-                seatedOrderTransactionService, meterRegistry, 45);
+                seatedOrderTransactionService, meterRegistry, ticketReplicaSync, 45);
     }
 
     @Test
@@ -584,7 +585,7 @@ class OrderServiceTest {
         assertThatThrownBy(() -> new OrderService(
                 orderRepository, orderSeatRepository, outboxRepository, ticketServiceClient,
                 venueServiceClient, new ObjectMapper(), orderTransactionService,
-                seatedOrderTransactionService, meterRegistry, -1))
+                seatedOrderTransactionService, meterRegistry, ticketReplicaSync, -1))
                 .isInstanceOf(IllegalStateException.class)
                 .hasMessageContaining("order.payment-grace-seconds");
     }

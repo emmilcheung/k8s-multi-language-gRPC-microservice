@@ -92,6 +92,7 @@ public class OrderService {
     private final OrderTransactionService orderTransactionService;
     private final SeatedOrderTransactionService seatedOrderTransactionService;
     private final MeterRegistry meterRegistry;
+    private final TicketReplicaSync ticketReplicaSync;
     private final Duration paymentGrace;
 
     /**
@@ -121,6 +122,7 @@ public class OrderService {
             OrderTransactionService orderTransactionService,
             SeatedOrderTransactionService seatedOrderTransactionService,
             MeterRegistry meterRegistry,
+            TicketReplicaSync ticketReplicaSync,
             @Value("${order.payment-grace-seconds:45}") long paymentGraceSeconds) {
         if (paymentGraceSeconds < 0 || paymentGraceSeconds > MAX_PAYMENT_GRACE_SECONDS) {
             throw new IllegalStateException("order.payment-grace-seconds must be between 0 and "
@@ -138,6 +140,7 @@ public class OrderService {
         this.orderTransactionService = orderTransactionService;
         this.seatedOrderTransactionService = seatedOrderTransactionService;
         this.meterRegistry = meterRegistry;
+        this.ticketReplicaSync = ticketReplicaSync;
     }
 
     /**
@@ -224,6 +227,9 @@ public class OrderService {
             throw new IdempotencyKeyExhaustedException();
         }
 
+        // Before the transaction (a remote call): the copy gets the ticket's current state.
+        ticketReplicaSync.refresh(ticketId);
+
         // Step 2: create order + outbox in a single DB transaction.
         try {
             return new CreateOrderResult(orderTransactionService.createOrderTransactional(
@@ -306,6 +312,8 @@ public class OrderService {
             throw new BadRequestException(
                     "This seating plan requires manual seat selection. Use the manual flow with specific seat IDs.");
         }
+
+        ticketReplicaSync.refresh(ticketId);
 
         if (orderType == OrderType.MANUAL_SEATED) {
             List<String> seatIds = request.getSeatIds();

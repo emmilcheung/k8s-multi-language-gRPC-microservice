@@ -3,6 +3,7 @@ package com.ticketing.orders.kafka;
 import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.ObjectMapper;
 import com.ticketing.orders.repository.OrderTicketRepository;
+import com.ticketing.orders.service.TicketReplicaSync;
 import org.apache.kafka.clients.consumer.ConsumerRecord;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -22,7 +23,8 @@ import java.util.UUID;
  *
  * The two topics have no common order, so the event's {@code data.version} (the ticket's
  * version in ticket-service) decides: an event is applied only if it is newer than what the
- * row holds. This also makes duplicates and redelivery harmless.
+ * row holds. This also makes duplicates and redelivery harmless. A row whose version is
+ * unknown takes no events and is filled by {@link TicketReplicaSync}.
  * Offsets are committed AFTER successful DB write (AGENTS.md §3.5). The listener is
  * deliberately not {@code @Transactional}: {@code applyIfNewer} commits in its own
  * transaction before returning, so a write that only fails at commit is never acknowledged first.
@@ -35,10 +37,13 @@ public class TicketEventConsumer {
     private static final Logger log = LoggerFactory.getLogger(TicketEventConsumer.class);
 
     private final OrderTicketRepository orderTicketRepository;
+    private final TicketReplicaSync ticketReplicaSync;
     private final ObjectMapper objectMapper;
 
     public TicketEventConsumer(OrderTicketRepository orderTicketRepository,
-                               ObjectMapper objectMapper) {
+                               ObjectMapper objectMapper,
+                               TicketReplicaSync ticketReplicaSync) {
+        this.ticketReplicaSync = ticketReplicaSync;
         this.orderTicketRepository = orderTicketRepository;
         this.objectMapper = objectMapper;
     }
@@ -62,11 +67,13 @@ public class TicketEventConsumer {
                     : null;
             int version = ticketVersion(data);
 
-            if (orderTicketRepository.applyIfNewer(ticketId, title, price, startsAt, version) == 1) {
+            if (orderTicketRepository.applyIfNewer(ticketId, title, price, startsAt, version, false) == 1) {
                 log.info("Ticket replica written ticketId={} ticketVersion={}", ticketId, version);
             } else {
-                log.info("Ticket event not newer than replica, ignored ticketId={} ticketVersion={}",
+                log.info("Ticket event not applied to replica ticketId={} ticketVersion={}",
                         ticketId, version);
+                // An unverified copy takes no events; fill it from ticket-service instead.
+                ticketReplicaSync.ensureVerified(ticketId);
             }
 
             ack.acknowledge();
