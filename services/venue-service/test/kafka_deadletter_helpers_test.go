@@ -35,6 +35,8 @@ const (
 	idOther = "00000000-0000-4000-8000-000000000003"
 	idSlow  = "00000000-0000-4000-8000-000000000004"
 	idGood  = "00000000-0000-4000-8000-000000000005"
+	// A record key shaped like a valid id, which still must not be logged.
+	idKey = "00000000-0000-4000-8000-000000424242"
 )
 
 // consumerUnderTest adapts one service's production consumer.
@@ -127,17 +129,36 @@ func (b *deadLetterBroker) createTopic(t *testing.T, topic string, partitions in
 	}, waitLimit, 200*time.Millisecond, "topic %s not ready", topic)
 }
 
-// errorHeaders returns the x-dlq-* headers of every record in the topic.
-func (b *deadLetterBroker) errorHeaders(t *testing.T, topic string) []string {
+// records returns every record in the single-partition topic.
+func (b *deadLetterBroker) records(t *testing.T, topic string) []*confluent.Message {
 	t.Helper()
 	want := b.count(t, topic)
 	c := b.groupConsumer(t, "headers")
 	defer c.Close() //nolint:errcheck
 	require.NoError(t, c.Assign([]confluent.TopicPartition{{Topic: &topic, Partition: 0, Offset: confluent.OffsetBeginning}}))
-	var headers []string
+	var records []*confluent.Message
 	for range want {
 		msg, err := c.ReadMessage(waitLimit)
 		require.NoError(t, err)
+		records = append(records, msg)
+	}
+	return records
+}
+
+func headerValue(msg *confluent.Message, key string) string {
+	for _, header := range msg.Headers {
+		if header.Key == key {
+			return string(header.Value)
+		}
+	}
+	return ""
+}
+
+// errorHeaders returns the x-dlq-* headers of every record in the topic.
+func (b *deadLetterBroker) errorHeaders(t *testing.T, topic string) []string {
+	t.Helper()
+	var headers []string
+	for _, msg := range b.records(t, topic) {
 		for _, header := range msg.Headers {
 			if strings.HasPrefix(header.Key, "x-dlq-") {
 				headers = append(headers, string(header.Value))
@@ -163,15 +184,20 @@ func (b *deadLetterBroker) count(t *testing.T, topic string) int64 {
 
 func (b *deadLetterBroker) produce(t *testing.T, topic string, partition int32, value []byte, key ...byte) int64 {
 	t.Helper()
+	return b.send(t, &confluent.Message{
+		TopicPartition: confluent.TopicPartition{Topic: &topic, Partition: partition},
+		Key:            key,
+		Value:          value,
+	})
+}
+
+func (b *deadLetterBroker) send(t *testing.T, record *confluent.Message) int64 {
+	t.Helper()
 	p, err := confluent.NewProducer(&confluent.ConfigMap{"bootstrap.servers": b.brokers})
 	require.NoError(t, err)
 	defer p.Close()
 	delivered := make(chan confluent.Event, 1)
-	require.NoError(t, p.Produce(&confluent.Message{
-		TopicPartition: confluent.TopicPartition{Topic: &topic, Partition: partition},
-		Key:            key,
-		Value:          value,
-	}, delivered))
+	require.NoError(t, p.Produce(record, delivered))
 	msg := (<-delivered).(*confluent.Message)
 	require.NoError(t, msg.TopicPartition.Error)
 	return int64(msg.TopicPartition.Offset)
@@ -329,7 +355,12 @@ func runDeadLetterTests(t *testing.T, c consumerUnderTest) {
 
 		var last int64
 		for _, value := range c.malformed {
-			last = b.produce(t, c.source, 0, []byte(value), []byte(payloadMarker)...)
+			last = b.send(t, &confluent.Message{
+				TopicPartition: confluent.TopicPartition{Topic: &c.source, Partition: 0},
+				Key:            []byte(idKey),
+				Value:          []byte(value),
+				Headers:        []confluent.Header{{Key: "x-source-header", Value: []byte("kept")}},
+			})
 		}
 		for _, id := range c.valid {
 			last = b.produce(t, c.source, 0, c.record(id))
@@ -357,6 +388,17 @@ func runDeadLetterTests(t *testing.T, c consumerUnderTest) {
 		stop()
 		assert.Equal(t, before+int64(len(c.malformed)), b.count(t, c.dlq()), ".dlq copies")
 		assertNoPayload(t, logs)
+		for _, entry := range logs.All() {
+			assert.NotContains(t, entry.Message, "retrying", "an unprocessable record was retried")
+			assert.NotContains(t, fmt.Sprint(entry.ContextMap()), idKey, "record key in log")
+		}
+		copies := b.records(t, c.dlq())[before:]
+		for i, dead := range copies {
+			assert.Equal(t, idKey, string(dead.Key), ".dlq copy %d key", i)
+			assert.Equal(t, "kept", headerValue(dead, "x-source-header"), ".dlq copy %d source header", i)
+			assert.Equal(t, c.source, headerValue(dead, "x-dlq-source-topic"), ".dlq copy %d", i)
+			assert.NotEmpty(t, headerValue(dead, "x-dlq-error"), ".dlq copy %d", i)
+		}
 		for _, header := range b.errorHeaders(t, c.dlq()) {
 			assert.NotContains(t, header, payloadMarker, ".dlq header")
 		}

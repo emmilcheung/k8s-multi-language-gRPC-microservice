@@ -30,29 +30,38 @@ type quotingRepo struct {
 }
 
 func (quotingRepo) ReleaseReservation(_ context.Context, reservationID, _ string) error {
+	if reservationID == idConflict {
+		return repository.ErrReservationConflict
+	}
 	return fmt.Errorf("invalid input syntax for type uuid: %q", reservationID)
 }
 
 func (quotingRepo) FinalizeReservation(_ context.Context, reservationID, orderID string) error {
+	if reservationID == idConflict {
+		return repository.ErrReservationConflict
+	}
 	return fmt.Errorf("invalid input syntax for type uuid: %q %q", reservationID, orderID)
 }
 
-// markedToService sends records carrying the marker through the real service
-// handler, and the rest to the test's handler.
+// idConflict names a reservation that is already in a final state.
+const idConflict = "00000000-0000-4000-8000-000000000009"
+
+// markedToService sends the conflicting reservation and records carrying the
+// marker through the real service handler, and the rest to the test's handler.
 type markedToService struct {
 	service *service.VenueService
 	reservationHandler
 }
 
 func (h markedToService) OnOrderCancelled(ctx context.Context, reservationID string) error {
-	if strings.Contains(reservationID, payloadMarker) {
+	if strings.Contains(reservationID, payloadMarker) || reservationID == idConflict {
 		return h.service.OnOrderCancelled(ctx, reservationID)
 	}
 	return h.reservationHandler(reservationID)
 }
 
 func (h markedToService) OnOrderCompleted(ctx context.Context, reservationID, orderID string) error {
-	if strings.Contains(reservationID+orderID, payloadMarker) {
+	if strings.Contains(reservationID+orderID, payloadMarker) || reservationID == idConflict {
 		return h.service.OnOrderCompleted(ctx, reservationID, orderID)
 	}
 	return h.reservationHandler(reservationID)
@@ -64,6 +73,10 @@ func TestOrderConsumerDeadLetters(t *testing.T) {
 	}
 	for _, source := range []string{"orders.order.cancelled", "orders.order.completed"} {
 		t.Run(source, func(t *testing.T) {
+			var onlyHere []string
+			if source == "orders.order.completed" {
+				onlyHere = []string{`{"specversion":"1.0","data":{"reservationId":"` + idBad + `"}}`}
+			}
 			runDeadLetterTests(t, consumerUnderTest{
 				source:      source,
 				alsoSources: []string{"orders.order.cancelled", "orders.order.completed"},
@@ -73,15 +86,18 @@ func TestOrderConsumerDeadLetters(t *testing.T) {
 				// that its own records reach its own .dlq.
 				recordsOnly: source != "orders.order.cancelled",
 				record:      record,
-				malformed: []string{
-					`{"` + payloadMarker,
-					`{"specversion":"1.0","time":"` + payloadMarker + `","data":{}}`,
-					`{"specversion":"1.0","data":"` + payloadMarker + `"}`,
+				malformed: append(onlyHere,
+					`garbage`,
+					`{"data":{"orderId":7331}}`,
+					string(record(idConflict)),
+					`{"`+payloadMarker,
+					`{"specversion":"1.0","time":"`+payloadMarker+`","data":{}}`,
+					`{"specversion":"1.0","data":"`+payloadMarker+`"}`,
 					`{"specversion":"1.0","data":null}`,
-					`{"specversion":"1.0","data":{"orderId":"` + idBad + `","reservationId":"` + payloadMarker + `"}}`,
-					`{"specversion":"1.0","data":{"orderId":"` + payloadMarker + `","reservationId":"` + idBad + `"}}`,
-					`{"specversion":"1.0","data":{"orderId":"` + payloadMarker + `","reservationId":null}}`,
-				},
+					`{"specversion":"1.0","data":{"orderId":"`+idBad+`","reservationId":"`+payloadMarker+`"}}`,
+					`{"specversion":"1.0","data":{"orderId":"`+payloadMarker+`","reservationId":"`+idBad+`"}}`,
+					`{"specversion":"1.0","data":{"orderId":"`+payloadMarker+`","reservationId":null}}`,
+				),
 				// A general-admission order has no reservation and is not a failure.
 				valid:       []string{idGood},
 				validValues: []string{`{"specversion":"1.0","data":{"orderId":"` + idGood + `","reservationId":null}}`},

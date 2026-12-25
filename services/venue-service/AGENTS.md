@@ -92,7 +92,8 @@ See [`docs/plan/venue-seating-plan-design.md`](../../docs/plan/venue-seating-pla
 
 - Consumed topics: `orders.order.cancelled`, `orders.order.completed`.
 - Only events carrying a non-empty `reservationId` are processed; GA-only orders are skipped.
-- An `orderId` or `reservationId` that is not a UUID is dead-lettered without retries, and its value is not logged.
+- A record that can never be processed is dead-lettered without retries: it does not decode, names neither id, has an `orderId` or `reservationId` that is not a UUID, completes an order without an `orderId`, or targets a reservation already in a final state.
+- Values that fail validation are not logged; dead-letter logs carry topic, partition and offset, never the key.
 - Manual commit: only commit after successful processing or after `<topic>.dlq` has accepted the record.
 - If the `.dlq` rejects a record, its partition is paused and the record is tried again; see [§04](../../docs/04-asynchronous-messaging.md#consumer-rules).
 - Consumer group ID: `venue-service`.
