@@ -665,7 +665,7 @@ class OrderIntegrationTest {
             for (int i = 0; i < 5; i++) {
                 calls.add(pool.submit(() -> {
                     start.await();
-                    orderService.markComplete(orderId);
+                    orderService.markComplete(orderId, null);
                     return null;
                 }));
             }

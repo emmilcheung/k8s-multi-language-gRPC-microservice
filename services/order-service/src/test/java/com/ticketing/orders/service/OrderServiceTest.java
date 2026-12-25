@@ -442,13 +442,14 @@ class OrderServiceTest {
                 OffsetDateTime.now().plusDays(2)
         );
         Order order = new Order(userId, OrderStatus.COMPLETE, OffsetDateTime.now().plusMinutes(15), futureTicket);
+        order.setCapturedAmount(5649);
         when(orderRepository.findByIdWithTicket(orderId)).thenReturn(Optional.of(order));
 
         RefundEligibilityResponse response = orderService.refundEligibility(orderId, userId);
 
         assertThat(response.eligible()).isTrue();
         assertThat(response.reason()).isNull();
-        assertThat(response.refundableAmount()).isEqualTo(4999);
+        assertThat(response.refundableAmount()).isEqualTo(5649);
         assertThat(response.cutoffAt()).isNotNull();
     }
 
@@ -620,7 +621,7 @@ class OrderServiceTest {
         when(venueServiceClient.finalizeSeatReservation(eq(order.getReservationId()), anyString()))
                 .thenReturn(true);
 
-        orderService.markComplete(orderId);
+        orderService.markComplete(orderId, null);
 
         assertThat(order.getStatus()).isEqualTo(OrderStatus.COMPLETE);
         assertThat(order.getCancelReason()).isNull();
@@ -634,7 +635,7 @@ class OrderServiceTest {
         when(ticketServiceClient.finalizeReservation(eq(order.getReservationId()), anyString()))
                 .thenReturn(true);
 
-        orderService.markComplete(orderId);
+        orderService.markComplete(orderId, null);
 
         assertThat(order.getStatus()).isEqualTo(OrderStatus.COMPLETE);
         verify(venueServiceClient, never()).finalizeSeatReservation(any(), anyString());
@@ -651,7 +652,7 @@ class OrderServiceTest {
         when(venueServiceClient.finalizeSeatReservation(eq(order.getReservationId()), anyString()))
                 .thenReturn(false);
 
-        orderService.markComplete(orderId);
+        orderService.markComplete(orderId, null);
 
         assertThat(order.getStatus()).isEqualTo(OrderStatus.CANCELLED);
         assertThat(order.getCancelReason()).isEqualTo(CancelReason.UNFULFILLABLE_REFUNDED);
@@ -666,7 +667,7 @@ class OrderServiceTest {
         when(ticketServiceClient.finalizeReservation(eq(order.getReservationId()), anyString()))
                 .thenReturn(false);
 
-        orderService.markComplete(orderId);
+        orderService.markComplete(orderId, null);
 
         assertThat(order.getStatus()).isEqualTo(OrderStatus.CANCELLED);
         assertThat(order.getCancelReason()).isEqualTo(CancelReason.UNFULFILLABLE_REFUNDED);
@@ -681,7 +682,7 @@ class OrderServiceTest {
         order.setCancelReason(CancelReason.EXPIRED);
         lockReturns(order);
 
-        orderService.markComplete(orderId);
+        orderService.markComplete(orderId, null);
 
         assertThat(order.getStatus()).isEqualTo(OrderStatus.CANCELLED);
         assertThat(order.getCancelReason()).isEqualTo(CancelReason.UNFULFILLABLE_REFUNDED);
@@ -698,7 +699,7 @@ class OrderServiceTest {
         when(venueServiceClient.finalizeSeatReservation(eq(order.getReservationId()), anyString()))
                 .thenThrow(new StatusRuntimeException(Status.UNAVAILABLE));
 
-        assertThatThrownBy(() -> orderService.markComplete(orderId))
+        assertThatThrownBy(() -> orderService.markComplete(orderId, null))
                 .isInstanceOf(StatusRuntimeException.class);
 
         assertThat(order.getStatus()).isEqualTo(OrderStatus.AWAITING_PAYMENT);
@@ -716,7 +717,7 @@ class OrderServiceTest {
                 .thenReturn(true);
 
         for (int i = 0; i < 5; i++) {
-            orderService.markComplete(orderId);
+            orderService.markComplete(orderId, null);
         }
 
         verify(venueServiceClient, times(1))
@@ -731,7 +732,7 @@ class OrderServiceTest {
         lockReturns(order);
 
         for (int i = 0; i < 5; i++) {
-            orderService.markComplete(orderId);
+            orderService.markComplete(orderId, null);
         }
 
         assertThat(outboxTopics()).containsExactly("orders.order.unfulfillable");

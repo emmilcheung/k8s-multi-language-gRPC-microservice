@@ -119,11 +119,17 @@ src/
 - Watch `order.ticket_replica.unverified` (rows still unverified) and `order.ticket_replica.lookup_failed`. A ticket that ticket-service cannot return stays unverified, with a `WARN` on each pass.
 - ticket-service serves `GetTicket` from a cache (60 s hard TTL) that ticket updates invalidate. If an invalidation is lost, a row filled within that time can hold the previous state.
 
-### Rollout of V10
+### Refund amount
+
+- `orders.captured_amount` is `data.amount` of `payments.payment.captured`, in minor units. `refundEligibility` returns it as `refundableAmount`; it is never worked out from ticket or seat prices.
+- It is null for orders completed before the column (or by an older pod during a rollout). They stay eligible; the amount is just not stated. A redelivered or replayed captured event fills it.
+
+### Rollout of V10 and V11
 
 1. Deploy. Flyway marks every existing ticket copy unverified. While old pods still run, do not replay ticket topics or reset the group's offsets: an old pod applies any event and does not move `ticket_version`, so it can regress a row that a new pod already filled.
 2. When no old pod is left, run `UPDATE order_tickets SET ticket_version = 0;` once. This makes every row be read again from ticket-service, including any an old pod overwrote.
 3. Wait until `SELECT count(*) FROM order_tickets WHERE ticket_version = 0;` is 0, and check the `WARN` log for tickets that cannot be read. Replaying ticket events is safe from step 2 on.
+4. Optional: fill `captured_amount` for older orders by replaying `payments.payment.captured` (as far as retention allows) or from payment-service's records.
 
 ### Producer (via transactional outbox)
 

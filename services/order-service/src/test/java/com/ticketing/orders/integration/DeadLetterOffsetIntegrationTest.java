@@ -238,7 +238,7 @@ class DeadLetterOffsetIntegrationTest {
             assertThat(copiesInDlq(topic, poisons.get(topic))).as("copies in %s.dlq", topic).isEqualTo(1);
         }
         for (UUID id : valid.get(CAPTURED)) {
-            verify(orderService, times(1)).markComplete(id);
+            verify(orderService, times(1)).markComplete(id, null);
         }
         for (UUID id : valid.get(INITIATED)) {
             verify(orderService, times(1)).markAwaitingPayment(id);

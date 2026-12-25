@@ -20,6 +20,7 @@ import org.testcontainers.utility.DockerImageName;
 import com.google.protobuf.Timestamp;
 import com.ticketing.orders.dto.CreateOrderRequest;
 import com.ticketing.orders.grpc.*;
+import com.ticketing.orders.kafka.PaymentEventConsumer;
 import com.ticketing.orders.service.OrderService;
 import com.ticketing.orders.service.TicketReplicaSync;
 import io.grpc.Status;
@@ -134,6 +135,13 @@ class TicketReplicaOrderingIntegrationTest {
                     .build());
             observer.onCompleted();
         }
+
+        @Override
+        public void finalizeReservation(FinalizeReservationRequest request,
+                                        StreamObserver<FinalizeReservationResponse> observer) {
+            observer.onNext(FinalizeReservationResponse.newBuilder().build());
+            observer.onCompleted();
+        }
     }
 
     @TestConfiguration
@@ -151,6 +159,9 @@ class TicketReplicaOrderingIntegrationTest {
 
     @Autowired
     OrderService orderService;
+
+    @Autowired
+    PaymentEventConsumer paymentConsumer;
 
     @Autowired
     TicketReplicaSync replicaSync;
@@ -257,6 +268,89 @@ class TicketReplicaOrderingIntegrationTest {
         assertCopy(id, "current", "50.00", NEW_START);
     }
 
+    @Test
+    void refundAmountIsWhatWasCaptured_alsoAfterTheTicketIsRepriced() {
+        UUID id = UUID.randomUUID();
+        tickets.put(id, snapshot(id, 1, "show", "79.99", NEW_START));
+        UUID userId = UUID.randomUUID();
+        UUID orderId = placeOrder(userId, id);
+        capture(orderId, ",\"amount\":8949");
+
+        deliver(UPDATED, event(id, 9, "show", "120.00", NEW_START));
+
+        var eligibility = orderService.refundEligibility(orderId, userId);
+        assertThat(eligibility.eligible()).isTrue();
+        assertThat(eligibility.refundableAmount()).isEqualTo(8949);
+    }
+
+    @Test
+    void orderWithoutACapturedAmount_statesNone_untilTheCaptureIsReplayed() {
+        UUID id = UUID.randomUUID();
+        tickets.put(id, snapshot(id, 1, "show", "79.99", NEW_START));
+        UUID userId = UUID.randomUUID();
+        UUID orderId = placeOrder(userId, id);
+        capture(orderId, "");
+
+        var eligibility = orderService.refundEligibility(orderId, userId);
+        assertThat(eligibility.eligible()).isTrue();
+        assertThat(eligibility.refundableAmount()).isNull();
+
+        capture(orderId, ",\"amount\":8949");
+        assertThat(orderService.refundEligibility(orderId, userId).refundableAmount()).isEqualTo(8949);
+    }
+
+    @Test
+    void eventWithoutAVersion_isRejected_andNotAcknowledged() {
+        UUID id = UUID.randomUUID();
+        Acknowledgment ack = mock(Acknowledgment.class);
+        String unversioned = "{\"data\":{\"id\":\"%s\",\"title\":\"t\",\"price\":\"1.00\"}}"
+                .formatted(id);
+
+        assertThatThrownBy(() -> consumer.onTicketEvent(
+                new ConsumerRecord<>(UPDATED, 0, 0L, "key", unversioned), ack))
+                .hasRootCauseMessage("Ticket event has no positive integer data.version");
+
+        verifyNoInteractions(ack);
+        assertThat(repository.findById(id)).isEmpty();
+    }
+
+    @Test
+    void createdArrivingAfterUpdated_doesNotOverwriteIt() {
+        UUID id = UUID.randomUUID();
+
+        deliver(UPDATED, event(id, 2, "new", "20.00", NEW_START));
+        deliver(CREATED, event(id, 1, "old", "10.00", OLD_START));
+
+        assertCopy(id, "new", "20.00", NEW_START);
+    }
+
+    @Test
+    void everyArrivalOrderWithDuplicates_endsInTheNewestState() {
+        record Versioned(String topic, int version, String title, String price, String startsAt) {}
+        var created = new Versioned(CREATED, 1, "v1", "10.00", OLD_START);
+        var second = new Versioned(UPDATED, 2, "v2", "20.00", OLD_START);
+        // Versions skip numbers: reservations bump the ticket's version without an event.
+        var third = new Versioned(UPDATED, 7, "v7", "70.00", NEW_START);
+
+        for (List<Versioned> order : List.of(
+                List.of(created, second, third), List.of(created, third, second),
+                List.of(second, created, third), List.of(second, third, created),
+                List.of(third, created, second), List.of(third, second, created))) {
+            UUID id = UUID.randomUUID();
+            for (Versioned v : order) {
+                // Twice each, as a redelivery would be.
+                deliver(v.topic(), event(id, v.version(), v.title(), v.price(), v.startsAt()));
+                deliver(v.topic(), event(id, v.version(), v.title(), v.price(), v.startsAt()));
+            }
+            // The whole log again, as after an offset reset.
+            for (Versioned v : order) {
+                deliver(v.topic(), event(id, v.version(), v.title(), v.price(), v.startsAt()));
+            }
+
+            assertCopy(id, "v7", "70.00", NEW_START);
+        }
+    }
+
     private void placeOrder(UUID ticketId) {
         placeOrder(UUID.randomUUID(), ticketId);
     }
@@ -265,6 +359,12 @@ class TicketReplicaOrderingIntegrationTest {
         CreateOrderRequest request = new CreateOrderRequest();
         request.setTicketId(ticketId.toString());
         return orderService.createOrder(userId, request).getId();
+    }
+
+    private void capture(UUID orderId, String amountField) {
+        paymentConsumer.onPaymentCaptured(new ConsumerRecord<>("payments.payment.captured", 0, 0L, "key",
+                "{\"data\":{\"orderId\":\"%s\"%s}}".formatted(orderId, amountField)),
+                mock(Acknowledgment.class));
     }
 
     private static GetTicketResponse snapshot(UUID id, int version, String title, String price, String startsAt) {

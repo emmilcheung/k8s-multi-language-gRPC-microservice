@@ -47,12 +47,22 @@ public class PaymentEventConsumer {
             JsonNode data = root.path("data");
             UUID orderId = UUID.fromString(data.path("orderId").asText());
 
-            orderService.markComplete(orderId);
+            orderService.markComplete(orderId, capturedAmount(data, orderId));
             log.info("Processed payment captured event orderId={}", orderId);
             ack.acknowledge();
         } catch (Exception e) {
             log.error("Failed to process payment captured event: {}", e.getMessage(), e);
             throw new RuntimeException("Payment event processing failed", e);
         }
+    }
+
+    /** A missing or unusable amount must not stop a paid order from completing. */
+    private static Integer capturedAmount(JsonNode data, UUID orderId) {
+        JsonNode amount = data.path("amount");
+        if (amount.isIntegralNumber() && amount.canConvertToInt() && amount.asInt() > 0) {
+            return amount.asInt();
+        }
+        log.warn("Payment captured event has no usable amount orderId={}", orderId);
+        return null;
     }
 }

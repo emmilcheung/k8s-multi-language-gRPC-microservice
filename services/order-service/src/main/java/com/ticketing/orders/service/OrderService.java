@@ -532,12 +532,12 @@ public class OrderService {
             );
         }
 
-        int refundableAmount = calculateRefundableAmount(order);
         return new RefundEligibilityResponse(
                 order.getId(),
                 true,
                 null,
-                refundableAmount,
+                // What payment-service refunds is what it captured, never a current price.
+                order.getCapturedAmount(),
                 cutoffAt.toInstant().toString()
         );
     }
@@ -598,13 +598,22 @@ public class OrderService {
      *
      * <p>The order row is locked for the whole decision so an expiry can't cancel
      * it after the reservation is finalized. Idempotent: a COMPLETE order, or one
-     * already marked unfulfillable, is left alone.
+     * already marked unfulfillable, is left alone, except that a COMPLETE order
+     * with no captured amount takes it from a redelivered or replayed event.
+     *
+     * @param capturedAmount amount charged in minor units, null if the event has none
      */
     @Transactional
-    public void markComplete(UUID orderId) {
+    public void markComplete(UUID orderId, Integer capturedAmount) {
         orderRepository.findByIdWithTicketForUpdate(orderId).ifPresent(order -> {
-            if (order.getStatus() == OrderStatus.COMPLETE
-                    || order.getCancelReason() == CancelReason.UNFULFILLABLE_REFUNDED) {
+            if (order.getStatus() == OrderStatus.COMPLETE) {
+                if (order.getCapturedAmount() == null && capturedAmount != null) {
+                    order.setCapturedAmount(capturedAmount);
+                    orderRepository.save(order);
+                }
+                return;
+            }
+            if (order.getCancelReason() == CancelReason.UNFULFILLABLE_REFUNDED) {
                 return;
             }
             if (!order.isAwaitingPayment()) {
@@ -621,6 +630,7 @@ public class OrderService {
             }
 
             order.setStatus(OrderStatus.COMPLETE);
+            order.setCapturedAmount(capturedAmount);
             orderRepository.save(order);
 
             List<OrderSeat> seats = orderSeatRepository.findAllByOrderId(orderId);
@@ -762,20 +772,6 @@ public class OrderService {
                 order.getTicket().getId().toString(),
                 order.getVersion()
         );
-    }
-
-    private int calculateRefundableAmount(Order order) {
-        List<OrderSeat> seats = orderSeatRepository.findAllByOrderId(order.getId());
-        if (!seats.isEmpty()) {
-            return seats.stream()
-                    .map(OrderSeat::getPrice)
-                    .map(price -> price.movePointRight(2).intValueExact())
-                    .reduce(0, Integer::sum);
-        }
-        return order.getTicket().getPrice()
-                .multiply(java.math.BigDecimal.valueOf(order.getQuantity()))
-                .movePointRight(2)
-                .intValueExact();
     }
 
     private void writeOutbox(String topic, String partitionKey, Object payload) {
