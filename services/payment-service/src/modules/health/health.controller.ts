@@ -5,6 +5,7 @@ import { Res } from '@nestjs/common';
 import { DRIZZLE_DB, type DrizzleDB } from '../../database/database.module';
 import { KafkaChecker } from './kafka.checker';
 import { SchemaChecker } from './schema.checker';
+import { OrdersConsumerStatus } from '../../kafka/consumer-status';
 
 @Controller('healthz')
 export class HealthController {
@@ -12,6 +13,7 @@ export class HealthController {
     @Inject(DRIZZLE_DB) private readonly db: DrizzleDB,
     private readonly kafkaChecker: KafkaChecker,
     private readonly schemaChecker: SchemaChecker,
+    private readonly consumerStatus: OrdersConsumerStatus,
   ) {}
 
   @Get('live')
@@ -25,6 +27,7 @@ export class HealthController {
       await this.db.execute(sql`SELECT 1`);
       await this.schemaChecker.verify();
       await this.kafkaChecker.ping();
+      this.consumerStatus.assertRunning();
       return res.status(HttpStatus.OK).json({ status: 'ok' });
     } catch (error) {
       return res.status(HttpStatus.SERVICE_UNAVAILABLE).json({
