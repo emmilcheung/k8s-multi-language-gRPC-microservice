@@ -28,12 +28,18 @@ func TestOrderConsumerDeadLetters(t *testing.T) {
 			`{"specversion":"1.0","data":"` + payloadMarker + `"}`,
 			`{"specversion":"1.0","data":null}`,
 			`{"specversion":"1.0","data":{"orderId":"` + idBad + `","expiresAt":"` + payloadMarker + `"}}`,
+			`{"specversion":"1.0","data":{"orderId":"` + idBad + `","expiresAt":"2026-01-01T10:00+08:60"}}`,
+			`{"specversion":"1.0","data":{"orderId":"` + idBad + `","expiresAt":"2026-01-01T10:00:00+08:60"}}`,
+			`{"specversion":"1.0","data":{"orderId":"` + idBad + `","expiresAt":"2026-01-01T10:00+24:00"}}`,
+			`{"specversion":"1.0","data":{"orderId":"` + idBad + `","expiresAt":"2026-01-01T10:00:00+24:00"}}`,
 			string(record(payloadMarker)),
 			`{"specversion":"1.0","data":{"orderId":"` + idBad + `"}}`,
 		},
 		valid: []string{idGood},
 		// Java leaves the seconds out when they are zero.
-		validValues: []string{`{"specversion":"1.0","data":{"orderId":"` + idGood + `","expiresAt":"2026-01-01T10:00Z"}}`},
+		validValues: []string{`{"specversion":"1.0","data":{"orderId":"` + idGood + `","expiresAt":"2026-01-01T10:00Z"}}`,
+			`{"specversion":"1.0","data":{"orderId":"` + idGood + `","expiresAt":"2026-01-01T10:00+08:00"}}`,
+			`{"specversion":"1.0","data":{"orderId":"` + idGood + `","expiresAt":"2026-01-01T10:00:00.123456789-05:30"}}`},
 		start: func(t *testing.T, brokers, group string, log *zap.Logger, handle func(string) error) func(context.Context) {
 			t.Helper()
 			producer, err := appkafka.NewProducer([]string{brokers}, log)

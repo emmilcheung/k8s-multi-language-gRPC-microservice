@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"regexp"
 	"time"
 
 	confluent "github.com/confluentinc/confluent-kafka-go/v2/kafka"
@@ -40,11 +41,16 @@ type OrderCreatedData struct {
 	Version     int     `json:"version"`
 }
 
+// expiresAtShape is the form of expiresAt. time.Parse alone also accepts offsets
+// that do not exist, one-digit hours and a comma before the fraction. The offset
+// limit is Java's, 18:00.
+var expiresAtShape = regexp.MustCompile(`^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2}(\.\d{1,9})?)?(Z|[+-]((0\d|1[0-7]):[0-5]\d|18:00))$`)
+
 // Expiry reads expiresAt, which order-service writes with Java's
 // OffsetDateTime.toString(): that omits the seconds when they are zero.
 func (d OrderCreatedData) Expiry() (time.Time, error) {
 	for _, layout := range []string{time.RFC3339, "2006-01-02T15:04Z07:00"} {
-		if at, err := time.Parse(layout, d.ExpiresAt); err == nil {
+		if at, err := time.Parse(layout, d.ExpiresAt); err == nil && expiresAtShape.MatchString(d.ExpiresAt) {
 			return at, nil
 		}
 	}

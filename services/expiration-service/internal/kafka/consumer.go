@@ -138,6 +138,8 @@ func (c *Consumer) processMessage(ctx context.Context, msg *confluent.Message, h
 	}
 	c.log.Error("message routed to DLQ",
 		zap.String("topic", TopicOrderCreated),
+		zap.Int32("partition", msg.TopicPartition.Partition),
+		zap.Int64("offset", int64(msg.TopicPartition.Offset)),
 		zap.Error(processErr),
 	)
 	return nil
@@ -161,6 +163,8 @@ func (c *Consumer) handle(ctx, processCtx context.Context, msg *confluent.Messag
 	if !isUUID(data.OrderID) {
 		return errors.New("malformed event: orderId is not a UUID")
 	}
+	// The task id is compared as text: one order, one spelling, one task.
+	data.OrderID = uuid.MustParse(data.OrderID).String()
 	// Checked here so that a bad date is not retried like a scheduler failure.
 	if _, err := data.Expiry(); err != nil {
 		return err
