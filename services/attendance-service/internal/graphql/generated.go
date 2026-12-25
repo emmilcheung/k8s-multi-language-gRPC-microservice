@@ -93,6 +93,7 @@ type ComplexityRoot struct {
 
 	Mutation struct {
 		AcceptTransfer              func(childComplexity int, pendingTransferID string) int
+		CheckInByUserID             func(childComplexity int, input RecordCheckinByUserIDInput) int
 		CheckInScan                 func(childComplexity int, input CheckInScanInput) int
 		RecallTransfer              func(childComplexity int, credentialID string) int
 		RecordCheckin               func(childComplexity int, input RecordCheckinInput) int
@@ -144,6 +145,7 @@ type MutationResolver interface {
 	CheckInScan(ctx context.Context, input CheckInScanInput) (*ScanCheckInResult, error)
 	RecordCheckin(ctx context.Context, input RecordCheckinInput) (*EventCheckin, error)
 	RecordCheckinByUserID(ctx context.Context, input RecordCheckinByUserIDInput) (*EventCheckin, error)
+	CheckInByUserID(ctx context.Context, input RecordCheckinByUserIDInput) (*ScanCheckInResult, error)
 	TransferAdmissionCredential(ctx context.Context, input TransferAdmissionCredentialInput) (*TransferResult, error)
 	RecallTransfer(ctx context.Context, credentialID string) (*AdmissionPass, error)
 	AcceptTransfer(ctx context.Context, pendingTransferID string) (*AdmissionPass, error)
@@ -385,6 +387,17 @@ func (e *executableSchema) Complexity(ctx context.Context, typeName, field strin
 		}
 
 		return e.ComplexityRoot.Mutation.AcceptTransfer(childComplexity, args["pendingTransferId"].(string)), true
+	case "Mutation.checkInByUserId":
+		if e.ComplexityRoot.Mutation.CheckInByUserID == nil {
+			break
+		}
+
+		args, err := ec.field_Mutation_checkInByUserId_args(ctx, rawArgs)
+		if err != nil {
+			return 0, false
+		}
+
+		return e.ComplexityRoot.Mutation.CheckInByUserID(childComplexity, args["input"].(RecordCheckinByUserIDInput)), true
 	case "Mutation.checkInScan":
 		if e.ComplexityRoot.Mutation.CheckInScan == nil {
 			break
@@ -1060,6 +1073,20 @@ func (ec *executionContext) field_Mutation_acceptTransfer_args(ctx context.Conte
 		return nil, err
 	}
 	args["pendingTransferId"] = arg0
+	return args, nil
+}
+
+func (ec *executionContext) field_Mutation_checkInByUserId_args(ctx context.Context, rawArgs map[string]any) (map[string]any, error) {
+	var err error
+	args := map[string]any{}
+	arg0, err := graphql.ProcessArgField(ctx, rawArgs, "input",
+		func(ctx context.Context, v any) (RecordCheckinByUserIDInput, error) {
+			return ec.unmarshalNRecordCheckinByUserIdInput2githubᚗcomᚋacmeᚋattendanceᚑserviceᚋinternalᚋgraphqlᚐRecordCheckinByUserIDInput(ctx, v)
+		})
+	if err != nil {
+		return nil, err
+	}
+	args["input"] = arg0
 	return args, nil
 }
 
@@ -2352,6 +2379,50 @@ func (ec *executionContext) fieldContext_Mutation_recordCheckinByUserId(ctx cont
 	}()
 	ctx = graphql.WithFieldContext(ctx, fc)
 	if fc.Args, err = ec.field_Mutation_recordCheckinByUserId_args(ctx, field.ArgumentMap(ec.Variables)); err != nil {
+		ec.Error(ctx, err)
+		return fc, err
+	}
+	return fc, nil
+}
+
+func (ec *executionContext) _Mutation_checkInByUserId(ctx context.Context, field graphql.CollectedField) (ret graphql.Marshaler) {
+	return graphql.ResolveField(
+		ctx,
+		ec.OperationContext,
+		field,
+		func(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
+			return ec.fieldContext_Mutation_checkInByUserId(ctx, field)
+		},
+		func(ctx context.Context) (any, error) {
+			fc := graphql.GetFieldContext(ctx)
+			return ec.Resolvers.Mutation().CheckInByUserID(ctx, fc.Args["input"].(RecordCheckinByUserIDInput))
+		},
+		nil,
+		func(ctx context.Context, selections ast.SelectionSet, v *ScanCheckInResult) graphql.Marshaler {
+			return ec.marshalNScanCheckInResult2ᚖgithubᚗcomᚋacmeᚋattendanceᚑserviceᚋinternalᚋgraphqlᚐScanCheckInResult(ctx, selections, v)
+		},
+		true,
+		true,
+	)
+}
+func (ec *executionContext) fieldContext_Mutation_checkInByUserId(ctx context.Context, field graphql.CollectedField) (fc *graphql.FieldContext, err error) {
+	fc = &graphql.FieldContext{
+		Object:     "Mutation",
+		Field:      field,
+		IsMethod:   true,
+		IsResolver: true,
+		Child: func(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
+			return ec.childFields_ScanCheckInResult(ctx, field)
+		},
+	}
+	defer func() {
+		if r := recover(); r != nil {
+			err = ec.Recover(ctx, r)
+			ec.Error(ctx, err)
+		}
+	}()
+	ctx = graphql.WithFieldContext(ctx, fc)
+	if fc.Args, err = ec.field_Mutation_checkInByUserId_args(ctx, field.ArgumentMap(ec.Variables)); err != nil {
 		ec.Error(ctx, err)
 		return fc, err
 	}
@@ -4835,6 +4906,13 @@ func (ec *executionContext) _Mutation(ctx context.Context, sel ast.SelectionSet)
 		case "recordCheckinByUserId":
 			out.Values[i] = ec.OperationContext.RootResolverMiddleware(innerCtx, func(ctx context.Context) (res graphql.Marshaler) {
 				return ec._Mutation_recordCheckinByUserId(ctx, field)
+			})
+			if out.Values[i] == graphql.Null {
+				out.Invalids++
+			}
+		case "checkInByUserId":
+			out.Values[i] = ec.OperationContext.RootResolverMiddleware(innerCtx, func(ctx context.Context) (res graphql.Marshaler) {
+				return ec._Mutation_checkInByUserId(ctx, field)
 			})
 			if out.Values[i] == graphql.Null {
 				out.Invalids++

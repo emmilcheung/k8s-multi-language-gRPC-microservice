@@ -93,6 +93,8 @@ enum ScanCheckInOutcome {
   WRONG_EVENT
   NOT_FOUND
   POLICY_BLOCK
+  # The caller may not check people in for the station's event.
+  FORBIDDEN
 }
 
 # credentialId is set only when the token names a pass of the station's event.
@@ -157,6 +159,10 @@ type Mutation {
   checkInScan(input: CheckInScanInput!): ScanCheckInResult!
   recordCheckin(input: RecordCheckinInput!): EventCheckin!
   recordCheckinByUserId(input: RecordCheckinByUserIdInput!): EventCheckin!
+  # Admit a buyer at one event without a QR token. Unlike recordCheckinByUserId,
+  # a refusal is an outcome in the answer, so it is still readable when the
+  # router redacts subgraph errors.
+  checkInByUserId(input: RecordCheckinByUserIdInput!): ScanCheckInResult!
   transferAdmissionCredential(input: TransferAdmissionCredentialInput!): TransferResult!
   recallTransfer(credentialId: ID!): AdmissionPass!
   acceptTransfer(pendingTransferId: ID!): AdmissionPass!

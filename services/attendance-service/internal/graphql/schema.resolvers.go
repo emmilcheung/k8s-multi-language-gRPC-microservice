@@ -121,7 +121,7 @@ func (r *mutationResolver) CheckInScan(ctx context.Context, input CheckInScanInp
 		return nil, fmt.Errorf("invalid input: deviceId is required and at most %d characters", maxDeviceIDLength)
 	}
 	if _, _, err := r.authorizeEvent(ctx, service.PermAttendanceScan, eventID, scannerUserID); err != nil {
-		return nil, err
+		return r.scanAccessFailure(ctx, scannerUserID, eventID, err)
 	}
 
 	// Same rule as the REST scanner and the scanner page: QR admission must be
@@ -215,15 +215,7 @@ func (r *mutationResolver) RecordCheckinByUserID(ctx context.Context, input Reco
 		return nil, err
 	}
 
-	policy, perr := r.Svc.GetAttendancePolicy(ctx, input.EventID)
-	if perr != nil && !errors.Is(perr, repository.ErrNotFound) {
-		return nil, perr
-	}
-	if errors.Is(perr, repository.ErrNotFound) {
-		policy = nil
-	}
-
-	outcome, err := r.ScanSvc.CheckInByBuyer(ctx, input.EventID, input.UserID, scannerUserID, "graphql", nil, policy)
+	outcome, err := r.checkInByBuyer(ctx, input.EventID, input.UserID, scannerUserID)
 	if err != nil {
 		if errors.Is(err, service.ErrPolicyBlock) {
 			return nil, fmt.Errorf("forbidden: manual override disabled by organizer policy")
@@ -241,6 +233,32 @@ func (r *mutationResolver) RecordCheckinByUserID(ctx context.Context, input Reco
 	checkin := mapCredentialToCheckin(cred)
 	checkin.Source = CheckinSourceUserIDLookup
 	return checkin, nil
+}
+
+// CheckInByUserID is the resolver for the checkInByUserId field.
+func (r *mutationResolver) CheckInByUserID(ctx context.Context, input RecordCheckinByUserIDInput) (*ScanCheckInResult, error) {
+	scannerUserID := userIDFromContext(ctx)
+	if scannerUserID == "" {
+		return nil, fmt.Errorf("unauthorized: scanner identity required")
+	}
+	parsedEventID, err := uuid.Parse(input.EventID)
+	if err != nil {
+		return nil, fmt.Errorf("invalid input: eventId must be a UUID")
+	}
+	eventID := parsedEventID.String()
+	buyerUserID := strings.TrimSpace(input.UserID)
+	if buyerUserID == "" || len(buyerUserID) > maxUserIDLength {
+		return nil, fmt.Errorf("invalid input: userId is required and at most %d characters", maxUserIDLength)
+	}
+	if _, _, err := r.authorizeEvent(ctx, service.PermAttendanceScan, eventID, scannerUserID); err != nil {
+		return r.scanAccessFailure(ctx, scannerUserID, eventID, err)
+	}
+
+	outcome, err := r.checkInByBuyer(ctx, eventID, buyerUserID, scannerUserID)
+	if err != nil && !errors.Is(err, service.ErrPolicyBlock) {
+		return nil, err
+	}
+	return mapScanCheckIn(outcome)
 }
 
 // TransferAdmissionCredential is the resolver for the transferAdmissionCredential field.

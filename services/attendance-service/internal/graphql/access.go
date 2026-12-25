@@ -49,6 +49,10 @@ func (r *Resolver) authorizeScanToken(ctx context.Context, userID, token string)
 	return accessError(err)
 }
 
+// errEventForbidden is the refusal of a caller who may not act on the event. The
+// check-in mutations answer it as an outcome instead of an error.
+var errEventForbidden = errors.New("forbidden: organizer is not allowed for this event")
+
 // accessError turns an authorization failure into the resolver error format.
 // Permission-check faults never reach the client in detail.
 func accessError(err error) error {
@@ -62,7 +66,7 @@ func accessError(err error) error {
 	case errors.Is(err, service.ErrPermissionCheckFailed):
 		return fmt.Errorf("internal: permission check failed")
 	case errors.Is(err, service.ErrForbidden):
-		return fmt.Errorf("forbidden: organizer is not allowed for this event")
+		return errEventForbidden
 	case errors.Is(err, repository.ErrNotFound):
 		return fmt.Errorf("not found: event not found")
 	}

@@ -62,6 +62,8 @@ function resultMessage(result: ScannerResponse["result"]): string {
       return "This ticket is for a different event. Do not admit. The ticket has not been used.";
     case "invalid_signature":
       return "The QR token is invalid.";
+    case "forbidden":
+      return "You are not allowed to check people in for this event. Do not admit.";
     default:
       return `Check-in result: ${result}`;
   }
@@ -111,6 +113,14 @@ function getScanState(result: ScannerResponse | null, phase: ScanPhase) {
     };
   }
 
+  if (result.result === "forbidden") {
+    return {
+      label: "NOT ALLOWED",
+      description: resultMessage(result.result),
+      icon: ShieldAlert,
+    };
+  }
+
   if (result.result === "wrong_event") {
     return {
       label: "WRONG EVENT",
@@ -126,7 +136,13 @@ function getScanState(result: ScannerResponse | null, phase: ScanPhase) {
   };
 }
 
-export function ScannerClient({ eventId, eventTitle, venueName }: ScannerClientProps) {
+// One scanner per event: switching events starts a fresh one, so nothing from the
+// previous event (result, camera, pending answer) can show up at the next.
+export function ScannerClient(props: ScannerClientProps) {
+  return <EventScanner key={props.eventId} {...props} />;
+}
+
+function EventScanner({ eventId, eventTitle, venueName }: ScannerClientProps) {
   const [manualEntryEnabled, setManualEntryEnabled] = useState(false);
   const [token, setToken] = useState("");
   const [buyerEmail, setBuyerEmail] = useState("");
@@ -139,6 +155,8 @@ export function ScannerClient({ eventId, eventTitle, venueName }: ScannerClientP
   const [pending, setPending] = useState(false);
   const [unconfirmed, setUnconfirmed] = useState(false);
   const inFlightRef = useRef(false);
+  // Counts camera sessions. Work started under an earlier number is discarded.
+  const cameraSessionRef = useRef(0);
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const streamRef = useRef<MediaStream | null>(null);
   const frameRequestRef = useRef<number | null>(null);
@@ -151,6 +169,7 @@ export function ScannerClient({ eventId, eventTitle, venueName }: ScannerClientP
   const eventLabel = eventTitle ? `${eventTitle}${venueName ? ` · ${venueName}` : ""}` : eventId;
 
   function stopCamera() {
+    cameraSessionRef.current += 1;
     if (frameRequestRef.current !== null) {
       cancelAnimationFrame(frameRequestRef.current);
       frameRequestRef.current = null;
@@ -232,11 +251,13 @@ export function ScannerClient({ eventId, eventTitle, venueName }: ScannerClientP
 
   async function onTokenSubmit(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault();
+    stopCamera();
     await runTokenCheckIn(token);
   }
 
   async function onEmailSubmit(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault();
+    stopCamera();
     const normalizedEmail = buyerEmail.trim().toLowerCase();
     if (!normalizedEmail) {
       clearLastScan();
@@ -251,6 +272,11 @@ export function ScannerClient({ eventId, eventTitle, venueName }: ScannerClientP
   }
 
   async function startCamera() {
+    stopCamera();
+    // A stop, a typed submit or leaving the page ends this session. Anything
+    // still awaiting then has to do nothing when it resumes.
+    const session = cameraSessionRef.current;
+    const isStale = () => session !== cameraSessionRef.current;
     setCameraError(null);
     clearLastScan();
 
@@ -269,6 +295,12 @@ export function ScannerClient({ eventId, eventTitle, venueName }: ScannerClientP
       const stream = await navigator.mediaDevices.getUserMedia({
         video: { facingMode: { ideal: "environment" } },
       });
+      if (isStale()) {
+        for (const track of stream.getTracks()) {
+          track.stop();
+        }
+        return;
+      }
       streamRef.current = stream;
 
       const video = videoRef.current;
@@ -279,16 +311,22 @@ export function ScannerClient({ eventId, eventTitle, venueName }: ScannerClientP
       }
       video.srcObject = stream;
       await video.play();
+      if (isStale()) {
+        return;
+      }
 
       detectorRef.current = new BarcodeDetector({ formats: ["qr_code"] });
       setCameraActive(true);
 
       const detectLoop = async () => {
-        if (!streamRef.current || !videoRef.current || !detectorRef.current) {
+        if (isStale() || !videoRef.current || !detectorRef.current) {
           return;
         }
         try {
           const detections = await detectorRef.current.detect(videoRef.current);
+          if (isStale()) {
+            return;
+          }
           const scannedToken = detections.find((entry) => entry.rawValue?.trim())?.rawValue?.trim();
           if (scannedToken) {
             setToken(scannedToken);
@@ -297,6 +335,9 @@ export function ScannerClient({ eventId, eventTitle, venueName }: ScannerClientP
             return;
           }
         } catch {
+          if (isStale()) {
+            return;
+          }
           stopCamera();
           setCameraError("Could not decode QR from camera feed. Try manual fallback.");
           return;
@@ -310,6 +351,9 @@ export function ScannerClient({ eventId, eventTitle, venueName }: ScannerClientP
         void detectLoop();
       });
     } catch {
+      if (isStale()) {
+        return;
+      }
       stopCamera();
       setCameraError("Camera permission denied or unavailable.");
     }
