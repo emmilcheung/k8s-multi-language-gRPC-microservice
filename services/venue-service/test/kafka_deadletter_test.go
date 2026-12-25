@@ -89,7 +89,6 @@ func TestOrderConsumerDeadLetters(t *testing.T) {
 				malformed: append(onlyHere,
 					`garbage`,
 					`{"data":{"orderId":7331}}`,
-					string(record(idConflict)),
 					`{"`+payloadMarker,
 					`{"specversion":"1.0","time":"`+payloadMarker+`","data":{}}`,
 					`{"specversion":"1.0","data":"`+payloadMarker+`"}`,
@@ -98,6 +97,7 @@ func TestOrderConsumerDeadLetters(t *testing.T) {
 					`{"specversion":"1.0","data":{"orderId":"`+payloadMarker+`","reservationId":"`+idBad+`"}}`,
 					`{"specversion":"1.0","data":{"orderId":"`+payloadMarker+`","reservationId":null}}`,
 				),
+				refused: []string{string(record(idConflict))},
 				// A general-admission order has no reservation and is not a failure.
 				valid:       []string{idGood},
 				validValues: []string{`{"specversion":"1.0","data":{"orderId":"` + idGood + `","reservationId":null}}`},

@@ -99,20 +99,18 @@ func (s *IssuanceService) OnOrderCompleted(ctx context.Context, data kafka.Order
 		span.End()
 	}()
 
+	// These errors reach the logs and x-dlq-error, so they name fields, never values.
 	if data.OrderID == "" || data.TicketID == "" {
-		return fmt.Errorf("issuance: %w: orderId and ticketId are required (orderID=%q ticketID=%q)",
-			kafka.ErrMalformedEvent, data.OrderID, data.TicketID)
+		return fmt.Errorf("issuance: %w: orderId and ticketId are required", kafka.ErrMalformedEvent)
 	}
 	if strings.TrimSpace(data.UserID) == "" {
-		return fmt.Errorf("issuance: %w: userId is required (orderID=%q ticketID=%q)",
-			kafka.ErrMalformedEvent, data.OrderID, data.TicketID)
+		return fmt.Errorf("issuance: %w: userId is required", kafka.ErrMalformedEvent)
 	}
 	normalizedSeatIDs := make([]string, len(data.SeatIDs))
 	for i, seatID := range data.SeatIDs {
 		normalizedSeatID := strings.TrimSpace(seatID)
 		if normalizedSeatID == "" {
-			return fmt.Errorf("issuance: %w: seated orders require non-blank seatIds (orderID=%q ticketID=%q)",
-				kafka.ErrMalformedEvent, data.OrderID, data.TicketID)
+			return fmt.Errorf("issuance: %w: seated orders require non-blank seatIds", kafka.ErrMalformedEvent)
 		}
 		normalizedSeatIDs[i] = normalizedSeatID
 	}
@@ -120,15 +118,13 @@ func (s *IssuanceService) OnOrderCompleted(ctx context.Context, data kafka.Order
 		seen := make(map[string]struct{}, len(normalizedSeatIDs))
 		for _, seatID := range normalizedSeatIDs {
 			if _, ok := seen[seatID]; ok {
-				return fmt.Errorf("issuance: %w: duplicate seatIds (orderID=%q ticketID=%q seatID=%q)",
-					kafka.ErrMalformedEvent, data.OrderID, data.TicketID, seatID)
+				return fmt.Errorf("issuance: %w: duplicate seatIds", kafka.ErrMalformedEvent)
 			}
 			seen[seatID] = struct{}{}
 		}
 	}
 	if len(data.SeatIDs) == 0 && data.Quantity < 1 {
-		return fmt.Errorf("issuance: %w: GA orders require quantity >= 1 when seatIds are empty (orderID=%q ticketID=%q)",
-			kafka.ErrMalformedEvent, data.OrderID, data.TicketID)
+		return fmt.Errorf("issuance: %w: GA orders require quantity >= 1 when seatIds are empty", kafka.ErrMalformedEvent)
 	}
 
 	// eventId derivation: see struct-level NOTE above.

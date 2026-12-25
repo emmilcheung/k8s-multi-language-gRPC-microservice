@@ -7,6 +7,7 @@ import (
 	"context"
 	"fmt"
 	"net"
+	"regexp"
 	"strings"
 	"sync"
 	"testing"
@@ -39,6 +40,8 @@ const (
 	idKey = "00000000-0000-4000-8000-000000424242"
 )
 
+var uuidPattern = regexp.MustCompile(`[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}`)
+
 // consumerUnderTest adapts one service's production consumer.
 type consumerUnderTest struct {
 	alsoSources []string // other topics the consumer subscribes to
@@ -46,7 +49,8 @@ type consumerUnderTest struct {
 	deadLetters []string // every .dlq the consumer could write to
 	attempts    int      // handler calls per record before it is dead-lettered
 	record      func(id string) []byte
-	malformed   []string // values that must reach the .dlq
+	malformed   []string // values that must reach the .dlq, none of their ids in logs or errors
+	refused     []string // valid records that can never be applied: .dlq at once, ids may be logged
 	valid       []string // ids that must be committed without a .dlq copy
 	validValues []string // other values that must be committed without a .dlq copy
 	start       func(t *testing.T, brokers, group string, log *zap.Logger, handle func(id string) error) (run func(context.Context))
@@ -452,7 +456,8 @@ func runDeadLetterTests(t *testing.T, c consumerUnderTest) {
 		before := b.count(t, c.dlq())
 
 		var last int64
-		for _, value := range c.malformed {
+		unprocessable := append(append([]string{}, c.malformed...), c.refused...)
+		for _, value := range unprocessable {
 			last = b.send(t, &confluent.Message{
 				TopicPartition: confluent.TopicPartition{Topic: &c.source, Partition: 0},
 				Key:            []byte(idKey),
@@ -484,7 +489,7 @@ func runDeadLetterTests(t *testing.T, c consumerUnderTest) {
 			return b.committed(t, group, c.source, 0) == last+1
 		})
 		stop()
-		assert.Equal(t, before+int64(len(c.malformed)), b.count(t, c.dlq()), ".dlq copies")
+		assert.Equal(t, before+int64(len(unprocessable)), b.count(t, c.dlq()), ".dlq copies")
 		assertNoPayload(t, logs)
 		for _, entry := range logs.All() {
 			assert.NotContains(t, entry.Message, "retrying", "an unprocessable record was retried")
@@ -496,6 +501,30 @@ func runDeadLetterTests(t *testing.T, c consumerUnderTest) {
 			assert.Equal(t, "kept", headerValue(dead, "x-source-header"), ".dlq copy %d source header", i)
 			assert.Equal(t, c.source, headerValue(dead, "x-dlq-source-topic"), ".dlq copy %d", i)
 			assert.NotEmpty(t, headerValue(dead, "x-dlq-error"), ".dlq copy %d", i)
+		}
+		// No id of a record that failed validation, even a well-formed one.
+		var seen []string
+		for _, entry := range logs.All() {
+			seen = append(seen, entry.Message+" "+fmt.Sprint(entry.ContextMap()))
+		}
+		for _, dead := range copies {
+			for _, header := range dead.Headers {
+				if strings.HasPrefix(header.Key, "x-dlq-") {
+					seen = append(seen, header.Key+": "+string(header.Value))
+				}
+			}
+		}
+		for _, span := range spans.Ended() {
+			seen = append(seen, fmt.Sprint(span.Status(), span.Events(), span.Attributes()))
+		}
+		ids := uuidPattern.FindAllString(strings.Join(c.malformed, " "), -1)
+		require.NotEmpty(t, ids)
+		for _, text := range seen {
+			for _, id := range ids {
+				if !assert.NotContains(t, text, id, "id of a malformed record") {
+					break
+				}
+			}
 		}
 		for _, header := range b.errorHeaders(t, c.dlq()) {
 			assert.NotContains(t, header, payloadMarker, ".dlq header")
