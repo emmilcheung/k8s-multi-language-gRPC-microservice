@@ -42,7 +42,8 @@
 - `services/venue-service/internal/repository/postgres/plan_repo.go` — CRUD queries
 - `services/venue-service/internal/handler/plan_handler.go` — HTTP request/response
 - `services/venue-service/internal/grpc/server.go` — gRPC GetSeatingPlanResponse
-- `libs/grpc-stubs/go/venue/v1/venue.pb.go` — Hand-edited proto stub
+- `proto/venue/v1/venue.proto` — `GetSeatingPlanResponse` mode fields
+- `libs/grpc-stubs/go/venue/v1/venue.pb.go` — Stub generated from the proto (`buf generate`)
 
 **Key Design:**
 - `assignment_mode IN ('manual', 'auto')` — Seller controls; defaults to 'manual'

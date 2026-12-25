@@ -363,6 +363,14 @@ components:
           type: integer
           default: 10
           minimum: 1
+        assignmentMode:
+          type: string
+          enum: [manual, auto]
+          default: manual
+        pricingMode:
+          type: string
+          enum: [single, section, seat]
+          default: single
 
     UpdateSeatingPlanRequest:
       type: object
@@ -376,6 +384,12 @@ components:
         maxSeatsPerOrder:
           type: integer
           minimum: 1
+        assignmentMode:
+          type: string
+          enum: [manual, auto]
+        pricingMode:
+          type: string
+          enum: [single, section, seat]
 
     SaveLayoutRequest:
       type: object
@@ -1269,6 +1283,12 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/SeatingPlan"
+        "400":
+          description: Unknown `assignmentMode` or `pricingMode`
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
 
   /api/seating-plans/{id}:
     parameters:
@@ -1294,7 +1314,9 @@ paths:
 
     put:
       tags: [seating-plans]
-      summary: Update plan metadata (name, holdTtlSec, maxSeatsPerOrder — owner only)
+      summary: Update plan metadata (owner only)
+      description: |
+        `name` is required. Any other field that is omitted keeps its stored value.
       security:
         - cookieAuth: []
       requestBody:
@@ -1310,6 +1332,12 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/SeatingPlan"
+        "400":
+          description: Unknown `assignmentMode` or `pricingMode`, or `maxSeatsPerOrder` not above 0
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
 
   /api/seating-plans/{id}/layout:
     parameters:
@@ -1778,6 +1806,25 @@ paths:
             - `quantity` does not match `seatIds.length` (MANUAL_SEATED)
             - `sectionId` missing for AUTO_ASSIGN_SEATED
             - `planId` missing for seated flows
+            - The order shape does not match the plan's `assignmentMode`: `seatIds`
+              on an `auto` plan, or `sectionId` without `seatIds` on a `manual` plan
+          content:
+            application/json:
+              examples:
+                autoPlan:
+                  summary: Explicit seats on an auto-assign plan
+                  value:
+                    error:
+                      code: BAD_REQUEST
+                      message: This seating plan uses automatic assignment. Do not provide explicit seat IDs.
+                      details: []
+                manualPlan:
+                  summary: Section order on a manual-selection plan
+                  value:
+                    error:
+                      code: BAD_REQUEST
+                      message: This seating plan requires manual seat selection. Use the manual flow with specific seat IDs.
+                      details: []
         "409":
           description: Seats no longer available
 
