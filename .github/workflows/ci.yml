@@ -988,6 +988,22 @@ jobs:
     env:
       IMAGE_NAME: ghcr.io/${{ github.repository_owner }}/ticket-service
       CGO_ENABLED: "1"
+    services:
+      # For the search and reindex tests, which skip without OPENSEARCH_TEST_URL.
+      # Same image and settings as the `search` profile in docker-compose.yml.
+      opensearch:
+        image: opensearchproject/opensearch:2.17.1
+        env:
+          discovery.type: single-node
+          DISABLE_SECURITY_PLUGIN: "true"
+          OPENSEARCH_JAVA_OPTS: -Xms512m -Xmx512m
+        ports:
+          - 9200:9200
+        options: >-
+          --health-cmd "curl -fsS http://localhost:9200/_cluster/health"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 12
     steps:
       - uses: actions/checkout@v4
 
@@ -1000,7 +1016,7 @@ jobs:
           cache-dependency-path: services/ticket-service/go.sum
 
       - name: go vet
-        run: go vet ./...
+        run: go vet -tags integration ./...
 
       - name: golangci-lint
         uses: golangci/golangci-lint-action@v7
@@ -1011,10 +1027,17 @@ jobs:
       - name: Unit tests
         run: go test -v -count=1 -run "^Test" ./internal/...
 
-      - name: Integration tests (Testcontainers — MongoDB + Kafka)
-        run: go test -v -count=1 -timeout 5m ./test/...
+      # -tags integration adds the real-Redis quota suite and the OpenSearch
+      # search/reindex tests; the check script fails if any of them did not run.
+      - name: Integration tests (Testcontainers — MongoDB + Kafka + Redis, OpenSearch)
+        run: |
+          set -euo pipefail
+          go test -tags integration -v -count=1 -p 1 -parallel 1 -timeout 10m \
+            ./internal/cache ./test/... 2>&1 | tee "$RUNNER_TEMP/integration.log"
+          scripts/check-tagged-tests-ran.sh "$RUNNER_TEMP/integration.log"
         env:
           TESTCONTAINERS_RYUK_DISABLED: "false"
+          OPENSEARCH_TEST_URL: http://localhost:9200
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
