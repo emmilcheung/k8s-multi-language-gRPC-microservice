@@ -1064,6 +1064,31 @@ describe('PaymentsService.processOrderCreatedEvent', () => {
     logger = makeLogger();
   });
 
+  // order-service sends no amount, and the buyer has not paid when it arrives.
+  it('should not create a payment in mock mode when the event has no amount', async () => {
+    const mockDb = makeDb();
+    const service = createService({
+      logger,
+      repo,
+      orderServiceClient,
+      stripe,
+      paymentVaultProvider,
+      config: makeConfig('test_mock'),
+      db: mockDb,
+    });
+    repo.findByOrderId.mockResolvedValue(null);
+
+    await service.processOrderCreatedEvent({ orderId: 'order-1', userId: 'user-1' });
+
+    expect(mockDb.transaction).not.toHaveBeenCalled();
+    expect(repo.create).not.toHaveBeenCalled();
+    expect(stripe.paymentIntents.create).not.toHaveBeenCalled();
+    expect(logger.info).toHaveBeenCalledWith(
+      expect.objectContaining({ mode: 'mock', reason: 'awaiting_explicit_charge' }),
+      'Payment audit event',
+    );
+  });
+
   it('should ignore orders.order.created in real mode until charge is requested', async () => {
     const realDb = makeDb();
     const service = createService({

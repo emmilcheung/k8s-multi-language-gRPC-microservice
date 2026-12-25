@@ -25,6 +25,12 @@ describe('order event schemas', () => {
     expect(orderCreatedSchema.parse({ data }).data).toEqual(data);
   });
 
+  it('order.created should be accepted without an amount, as order-service sends it', () => {
+    const data = { orderId, userId, seatIds: null, ticketPrice: 50.0, quantity: 2 };
+
+    expect(orderCreatedSchema.parse({ data }).data).toEqual({ orderId, userId });
+  });
+
   it.each(['ORDER_CANCELLED', 'RESERVATION_RELEASED'])(
     'unfulfillable should be accepted when the reason is %s',
     (reason) => {
@@ -39,6 +45,8 @@ describe('order event schemas', () => {
     ['orderId', { private: 'x' }],
     ['userId', 'abc'],
     ['amount', '100'],
+    ['amount', null],
+    ['amount', 0],
     ['amount', 1.5],
     ['amount', -1],
     ['amount', 2 ** 31],

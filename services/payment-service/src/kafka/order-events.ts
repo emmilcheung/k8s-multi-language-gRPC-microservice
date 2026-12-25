@@ -23,7 +23,11 @@ export const orderCreatedSchema = z.object({
   data: z.object({
     orderId: identifier,
     userId: identifier,
-    amount: z.number().int().positive().max(MAX_AMOUNT),
+    /**
+     * order-service does not send one. An event without it is only observed:
+     * the buyer pays through `POST /api/payments`.
+     */
+    amount: z.number().int().positive().max(MAX_AMOUNT).optional(),
     currency: z
       .string()
       // Upper-casing folds some non-ASCII letters into ASCII ones.

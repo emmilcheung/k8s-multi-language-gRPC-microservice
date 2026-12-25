@@ -227,8 +227,10 @@ export class OrdersConsumer implements OnModuleInit, OnModuleDestroy {
     return withKafkaConsumerSpan(`kafka consume ${topic}`, message.headers, async () => {
       const raw = message.value?.toString();
       if (!raw) {
-        this.logger.warn('Received empty Kafka message — skipping');
-        return true;
+        // No producer writes these, so keep the copy: its key and headers are
+        // all that is left to trace where it came from.
+        this.logger.error({ topic }, 'Empty Kafka message — routing to DLQ');
+        return this.sendToDlq(topic, message, 'EMPTY_MESSAGE');
       }
 
       let parsed: unknown;

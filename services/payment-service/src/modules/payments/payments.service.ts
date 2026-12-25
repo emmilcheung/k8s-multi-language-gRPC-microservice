@@ -786,7 +786,7 @@ export class PaymentsService {
   async processOrderCreatedEvent(event: {
     orderId: string;
     userId: string;
-    amount: number;
+    amount?: number;
     currency?: string;
     expiresAt?: string;
   }): Promise<void> {
@@ -821,6 +821,18 @@ export class PaymentsService {
           { orderId: event.orderId },
           'Observed order.created in real mode — awaiting explicit payment initiation',
         );
+        return;
+      }
+
+      // Without an amount there is nothing to charge. This is what order-service
+      // sends, and the buyer has not paid yet.
+      if (event.amount === undefined) {
+        this.auditInfo('payment.order_created.ignored', {
+          orderId: event.orderId,
+          userId: event.userId,
+          mode: 'mock',
+          reason: 'awaiting_explicit_charge',
+        });
         return;
       }
 
