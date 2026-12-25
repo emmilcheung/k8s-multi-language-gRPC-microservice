@@ -11,5 +11,5 @@ External access via Kong proxy:
   http://<kong-proxy-ip>/ (all routes proxied through Kong)
 
 Health checks:
-  Liveness:  GET /healthz/live
-  Readiness: GET /healthz/ready
+  Liveness:  GET {{ .Values.livenessProbe.httpGet.path }}
+  Readiness: GET {{ .Values.readinessProbe.httpGet.path }}
