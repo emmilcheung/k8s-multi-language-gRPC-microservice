@@ -64,5 +64,9 @@ cp "$work/pass.xml" "$work/stale.xml"
 touch -t 200001010000 "$work/stale.xml"
 expect "stale report from an earlier run" 1 "$work/stale.xml"
 
+cp "$work/pass.xml" "$work/same-time.xml"
+touch -r "$marker" "$work/same-time.xml"
+expect "report with the same timestamp as the marker" 1 "$work/same-time.xml"
+
 [ "$failures" -eq 0 ] || { echo "$failures check(s) failed"; exit 1; }
 echo "all report checks behave"
