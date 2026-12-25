@@ -94,7 +94,8 @@ Same base conventions as all NestJS services — see [auth-service AGENTS.md](..
 - Consumes: `orders.order.created`, and `orders.order.unfulfillable` (order-service captured a payment for an order it could not fulfil; the payment is refunded).
 - Consumer group ID: `payment-service`.
 - In real mode, `orders.order.created` is observational only. The single authoritative payment-initiation path is `POST /api/payments`.
-- In mock mode, `orders.order.created` may auto-complete payments to keep local and integration flows fully automated.
+- order-service sends `orders.order.created` with no `amount`: observe and commit it, and never create a payment from it. Only in mock mode does an event that carries a valid `amount` complete a payment. A malformed `amount` is invalid.
+- An empty record value is dead-lettered like any other invalid record.
 - **Idempotency is mandatory.** The same event can be delivered more than once — check whether a payment record already exists for the `orderId` before processing.
 - Commit offsets **after** successful processing (not before).
 - On failure: retry with exponential back-off (max 3 attempts), then route to the topic's DLT (`<topic>.dlq`). Never discard a message silently.
@@ -105,9 +106,13 @@ Same base conventions as all NestJS services — see [auth-service AGENTS.md](..
 - Event fields are validated in `src/kafka/order-events.ts` before anything logs or stores them: ids are UUIDs, `expiresAt` is an ISO 8601 date-time with `Z` or an offset, `reason` is an upper-case code. An invalid record goes to the `.dlq` without retries, and only field names are logged.
 - Separate Kafka polling/offset management from business logic handler functions.
 
+### Shutdown
+
+- Anything that uses Postgres or Kafka in the background stops in `onModuleDestroy` and waits for its work in progress. The pool closes in `onApplicationShutdown`, after the HTTP server.
+
 ### Producer (via outbox relay)
 
-- Following the **transactional outbox pattern**: inside the payment DB transaction, insert a row into the `outbox` table alongside the payment record. The `OutboxRelayService` (a scheduled NestJS task via `@nestjs/schedule`) polls the outbox, publishes to Kafka, and deletes rows on successful acknowledgement.
+- Following the **transactional outbox pattern**: inside the payment DB transaction, insert a row into the `outbox` table alongside the payment record. The `OutboxRelayService` (a scheduled NestJS task via `@nestjs/schedule`) polls the outbox, publishes to Kafka, and marks rows published on successful acknowledgement. It connects in the background and keeps trying; readiness does not wait for it, because rows are safe in the outbox and `/healthz/ready` already fails while Kafka is unreachable.
 - Topic produced: `payments.payment.captured`.
 - Partition key = `orderId`.
 - Producer config: `acks: -1` (all), `idempotent: true`.

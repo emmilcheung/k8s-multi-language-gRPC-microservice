@@ -6,7 +6,7 @@ Processes payments for confirmed orders using Stripe PaymentIntents. Observes `o
 
 - Charge a payment method via Stripe (idempotent — one payment per order)
 - In real mode, initiate payments only from `POST /api/payments`
-- In mock mode, auto-complete `orders.order.created` events for local and integration flows
+- An `orders.order.created` event never charges the buyer; order-service sends it without an amount, before they pay
 - Publish `payments.payment.captured` or `payments.payment.failed` events (planned)
 - Own the `payments` PostgreSQL database — no other service accesses it
 
@@ -155,11 +155,17 @@ Migrations live in `migrations/` and are applied via an init container or CI ste
 
 | Topic | Action |
 |---|---|
-| `orders.order.created` | In mock mode, auto-complete a payment for local/test flows; in real mode, record the signal and wait for `POST /api/payments` |
+| `orders.order.created` | Observed and committed; payment waits for `POST /api/payments`. Only in mock mode, an event carrying an `amount` (order-service sends none) completes a payment at once |
 
 Consumer group: `payment-service`
 
-Failed messages (after 3 exponential-back-off retries) are routed to `orders.order.created.dlq`.
+Invalid and empty records go straight to `<topic>.dlq`; records that fail processing go there after 3 attempts with exponential back-off.
+
+The consumer and the outbox relay connect in the background and keep trying while the broker is away. Pending events wait in the `outbox` table.
+
+## Shutdown
+
+On `SIGTERM` or `SIGINT` the service lets running requests and the record, refund or outbox row in progress finish, stops the consumer and the relay, closes Postgres last and exits `0`. After 25 seconds it gives up and exits `1`, inside the chart's 30 second grace period.
 
 ### Produced topics (planned)
 
