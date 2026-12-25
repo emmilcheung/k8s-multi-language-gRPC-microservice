@@ -6,7 +6,7 @@ Processes payments for confirmed orders using Stripe PaymentIntents. Observes `o
 
 - Charge a payment method via Stripe (idempotent — one payment per order)
 - In real mode, initiate payments only from `POST /api/payments`
-- In mock mode, auto-complete `orders.order.created` events for local and integration flows
+- An `orders.order.created` event never charges the buyer; order-service sends it without an amount, before they pay
 - Publish `payments.payment.captured` or `payments.payment.failed` events (planned)
 - Own the `payments` PostgreSQL database — no other service accesses it
 
@@ -105,7 +105,7 @@ Liveness probe — returns `200` if the process is running.
 
 ### `GET /healthz/ready`
 
-Readiness probe — returns `200` when PostgreSQL and Kafka are reachable, `503` otherwise.
+Readiness probe — returns `200` when PostgreSQL and Kafka are reachable, `503` otherwise. Kafka counts as unreachable if it has not answered in 5 seconds.
 
 ### `GET /metrics`
 
@@ -155,11 +155,31 @@ Migrations live in `migrations/` and are applied via an init container or CI ste
 
 | Topic | Action |
 |---|---|
-| `orders.order.created` | In mock mode, auto-complete a payment for local/test flows; in real mode, record the signal and wait for `POST /api/payments` |
+| `orders.order.created` | Observed and committed; payment waits for `POST /api/payments`. Only in mock mode, an event carrying an `amount` (order-service sends none) completes a payment at once |
 
 Consumer group: `payment-service`
 
-Failed messages (after 3 exponential-back-off retries) are routed to `orders.order.created.dlq`.
+Invalid and empty records go straight to `<topic>.dlq`; records that fail processing go there after 3 attempts with exponential back-off.
+
+The consumer and the outbox relay connect in the background and keep trying while the broker is away. Pending events wait in the `outbox` table.
+
+## Shutdown
+
+On `SIGTERM` or `SIGINT` the service lets running requests, the database and payment provider work of the record or refund in progress finish, stops the consumer and the relay, closes Postgres last and exits `0`.
+
+Kafka gets limited time, so a broker that is silent or gone does not hold the exit:
+
+| Wait | Limit at shutdown |
+|---|---|
+| A send (outbox row or `.dlq`) or a connect already under way | 3 s |
+| Consumer disconnect | 7 s |
+| Producer disconnect | 2 s |
+
+A send that is given up leaves the outbox row unpublished, or the record uncommitted. It is sent again later and may then arrive twice. A consumer disconnect that is given up leaves its group member behind until the session expires (30 s), which delays the next instance's join.
+
+After 25 seconds the service gives up and exits `1`, inside the chart's 30 second grace period. Database, provider or request work that hangs can still cause this.
+
+Signals that arrive while the modules are still loading (about the first second) or during the migration step are ignored; the pod is then killed at the end of the grace period.
 
 ### Produced topics (planned)
 

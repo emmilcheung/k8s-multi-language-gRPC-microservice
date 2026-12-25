@@ -18,6 +18,7 @@ import { v4 as uuidv4 } from 'uuid';
 import { GlobalExceptionFilter } from '../src/common/filters/global-exception.filter';
 import { DatabaseModule, PG_POOL } from '../src/database/database.module';
 import { endPool } from './end-pool';
+import { GENERAL_ADMISSION_CREATED, SEATED_CREATED } from './order-service-events';
 import { PaymentsModule } from '../src/modules/payments/payments.module';
 import { OutboxRelayService } from '../src/modules/payments/outbox-relay.service';
 import { HealthModule } from '../src/modules/health/health.module';
@@ -313,6 +314,31 @@ describe('OrdersConsumer integration', () => {
     });
   });
 
+  // Mock mode completes a payment for an event that carries an amount. The real
+  // events carry none: the buyer has yet to pay.
+  it.each([
+    ['general-admission', GENERAL_ADMISSION_CREATED],
+    ['seated', SEATED_CREATED],
+  ])(
+    'should observe a real %s order.created without paying or dead-lettering',
+    async (_, event) => {
+      const dlqBefore = await copiesIn(DLQ_TOPIC);
+      logLines.length = 0;
+
+      await publish(TOPIC, event);
+      // One partition: a later record's payment shows the real one is finished.
+      const marker = buildOrderCreatedEvent();
+      await publish(TOPIC, marker);
+      expect(await waitForPayment(marker.data.orderId)).toBe(true);
+
+      expect(await copiesIn(DLQ_TOPIC)).toBe(dlqBefore);
+      expect((await pool.query('SELECT order_id FROM payments')).rows).toEqual([
+        { order_id: marker.data.orderId },
+      ]);
+      expect(logLines.join('')).toContain('awaiting_explicit_charge');
+    },
+  );
+
   it('routes invalid payload to DLQ', async () => {
     await publish(TOPIC, { bad: 'payload' });
 
@@ -439,6 +465,22 @@ describe('OrdersConsumer integration', () => {
     // Retried with back-off (1s + 2s) before it is dead-lettered.
     const dlqMessage = await consumeOne(UNFULFILLABLE_DLQ_TOPIC, 15_000);
     expect(dlqMessage).toBeTruthy();
+  });
+
+  it.each([
+    ['null', null],
+    ['zero-length', ''],
+  ])('should dead-letter a record with a %s value, keeping its key', async (_, value) => {
+    const before = await copiesIn(DLQ_TOPIC);
+    const producer = new Kafka({ brokers: [process.env['KAFKA_BROKERS']!] }).producer();
+    await producer.connect();
+    await producer.send({ topic: TOPIC, messages: [{ key: 'empty-record', value }] });
+    await producer.disconnect();
+
+    await vi.waitFor(async () => expect(await copiesIn(DLQ_TOPIC)).toBe(before + 1), {
+      timeout: 10_000,
+    });
+    expect(await headersIn(DLQ_TOPIC)).toContain('x-dlq-reason=EMPTY_MESSAGE');
   });
 });
 

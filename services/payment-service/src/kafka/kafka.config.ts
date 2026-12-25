@@ -39,14 +39,6 @@ export function getKafkaBrokers(config: ConfigService): string[] {
     .filter(Boolean);
 }
 
-export function getKafkaHostAndPort(config: ConfigService): { host: string; port: number } {
-  const [host, portText] = getKafkaBrokers(config)[0].split(':');
-  return {
-    host,
-    port: Number(portText || 9092),
-  };
-}
-
 export function buildKafkaClientOptions(config: ConfigService, clientId: string): KafkaConfig {
   const securityProtocol = getKafkaSecurityProtocol(config);
 
