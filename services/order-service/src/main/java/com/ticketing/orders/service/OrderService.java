@@ -109,6 +109,9 @@ public class OrderService {
      */
     static final Duration RESERVATION_SAFETY_MARGIN = Duration.ofSeconds(15);
 
+    private static final String SECTION_SOLD_OUT_MESSAGE =
+            "Not enough seats are available in this section";
+
     private static final long MAX_PAYMENT_GRACE_SECONDS =
             RESERVATION_BUFFER.minus(RESERVATION_SAFETY_MARGIN).toSeconds();
 
@@ -365,7 +368,27 @@ public class OrderService {
             throw new IdempotencyKeyExhaustedException();
         }
 
+        if (!assignResponse.getSuccess()) {
+            // Nothing was reserved for this request, so there is nothing to release. A
+            // duplicate with the same key may still have committed an order meanwhile.
+            if (idempotencyKey != null) {
+                Optional<CreateOrderResult> winner = keyedWinner(userId, resId, fp);
+                if (winner.isPresent()) {
+                    return winner.get();
+                }
+            }
+            throw new ConflictException(SECTION_SOLD_OUT_MESSAGE);
+        }
+
         try {
+            // Checked inside the try: a reservation exists, so the rules below for
+            // releasing it (or, for a keyed request, not releasing it) apply.
+            if (assignResponse.getSeatsCount() != quantity) {
+                log.error("AutoAssignAndReserve returned {} seats for a quantity of {} "
+                        + "reservationId={} ticketId={}",
+                        assignResponse.getSeatsCount(), quantity, resId, ticketId);
+                throw new ConflictException(SECTION_SOLD_OUT_MESSAGE);
+            }
             return new CreateOrderResult(seatedOrderTransactionService.createSeatedOrderTransactional(
                     userId, ticketId, UUID.fromString(planId),
                     resId, quantity, assignResponse.getSeatsList(),
