@@ -109,7 +109,8 @@ test/                   ← integration tests (Testcontainers)
 - A failing record is tried three times with back-off and then published to `<topic>.dlq`; its offset is committed once the `.dlq` has accepted it. The indexer sends a record it cannot decode straight to the `.dlq`.
 - If the `.dlq` publish fails, the partition is paused, then rewound to that record and tried again, until the `.dlq` accepts it. Nothing behind it is read or committed; other partitions go on (see [§04](../../docs/04-asynchronous-messaging.md)).
 - A record cut short by shutdown is neither dead-lettered nor committed.
-- Errors and logs on these paths never include the event payload.
+- Identifiers must be 36-character UUIDs, which is what order-service and ticket-service write: `orderId`, `ticketId` and `reservationId` of an order event (where present) and `id` of a ticket event. Anything else goes to the `.dlq` without retries.
+- Logs, errors, trace spans and `.dlq` headers on these paths never include the event payload or a malformed identifier. A record key is logged only when it is a UUID.
 
 ---
 
