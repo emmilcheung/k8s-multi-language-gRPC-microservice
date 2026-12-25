@@ -171,7 +171,7 @@ func TestBuyerHolds_ShouldKeepLiveEntries_HoweverOldTheyAre(t *testing.T) {
 		e.requireState(t, 2, 0, 8, 2)
 	}
 	// Once checked, a live entry is not looked at again until its recheck time.
-	got, err := e.quota.DueHolds(context.Background(), "tk", time.Now(), 10)
+	got, _, err := e.quota.DueHolds(context.Background(), "tk", time.Now(), 10)
 	require.NoError(t, err)
 	assert.Empty(t, got)
 
@@ -524,10 +524,10 @@ func TestBuyerHolds_ShouldBeDueAtNextPass_WhenSeenLiveThenReleaseIsLost(t *testi
 	e.requireState(t, 0, 0, 8, 2) // stranded until the next pass looks
 
 	// Without forcing anything: it is due once one reconcile interval has passed.
-	got, err := e.quota.DueHolds(ctx, "tk", time.Now().Add(reconciler.DefaultInterval), 10)
+	got, _, err := e.quota.DueHolds(ctx, "tk", time.Now().Add(reconciler.DefaultInterval), 10)
 	require.NoError(t, err)
 	require.Len(t, got, 1, "an entry seen live must be due again within one interval")
-	got, err = e.quota.DueHolds(ctx, "tk", time.Now(), 10)
+	got, _, err = e.quota.DueHolds(ctx, "tk", time.Now(), 10)
 	require.NoError(t, err)
 	assert.Empty(t, got, "and is not re-read before that")
 	assert.LessOrEqual(t, int64(repository.LiveHoldRecheckAfter), int64(reconciler.DefaultInterval))

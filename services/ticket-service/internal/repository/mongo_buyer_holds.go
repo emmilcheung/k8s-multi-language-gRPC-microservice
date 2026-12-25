@@ -16,14 +16,18 @@ import (
 // is left alone before it is looked at again. It is shorter than any sensible
 // reconcile interval, so every pass looks at every live entry (up to its work
 // limits) and an entry whose release or finalize was lost is removed by the
-// first pass after the loss. Ledger rows are read in batches, which makes that
+// first pass after the loss (see the design document for the bound that
+// includes a missed tick or a change of leader). Ledger rows are read in batches, which makes that
 // affordable. It only spaces out reads; whether an entry may be removed is
 // decided by the ledger, never by this delay.
 const LiveHoldRecheckAfter = time.Minute
 
 // BuyerHoldStats is what one RecoverBuyerHolds call did.
 type BuyerHoldStats struct {
-	Checked int // entries examined
+	// Checked is how many index members were read, including ones whose entry
+	// was already gone. Callers use it, not the number of live entries, to tell
+	// whether a full page was read and more may be due.
+	Checked int
 	Removed int // entries removed from the buyer's count
 	Kept    int // entries left because their reservation is active or the ledger could not say
 }
@@ -51,7 +55,8 @@ func (r *MongoTicketRepository) RecoverBuyerHolds(ctx context.Context, ticketID 
 	if !ok || r.quota == nil {
 		return st, nil
 	}
-	holds, err := rec.DueHolds(ctx, ticketID, time.Now(), limit)
+	holds, read, err := rec.DueHolds(ctx, ticketID, time.Now(), limit)
+	st.Checked = read
 	if err != nil {
 		return st, err
 	}
@@ -61,7 +66,6 @@ func (r *MongoTicketRepository) RecoverBuyerHolds(ctx context.Context, ticketID 
 	}
 	firstErr := rowsErr
 	for _, h := range holds {
-		st.Checked++
 		var remove bool
 		var err error
 		switch {

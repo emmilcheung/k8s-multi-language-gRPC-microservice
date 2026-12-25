@@ -273,24 +273,28 @@ func (m *RedisQuotaManager) Finalize(ctx context.Context, h Hold) (bool, error) 
 // HoldRecovery is implemented by quota managers that can list and re-schedule
 // the entries recovery has to check. The no-Redis manager does not implement it.
 type HoldRecovery interface {
-	// DueHolds returns up to limit entries of the ticket whose check is due at now,
-	// oldest due first.
-	DueHolds(ctx context.Context, ticketID string, now time.Time, limit int) ([]Hold, error)
+	// DueHolds reads up to limit index members of the ticket that are due at now,
+	// oldest due first. It returns the entries that still exist and how many
+	// members it read, which can be more: members whose entry is already gone are
+	// dropped. Callers decide whether more may be due from the number read, never
+	// from the number returned.
+	DueHolds(ctx context.Context, ticketID string, now time.Time, limit int) (holds []Hold, read int, err error)
 	// DeferHold moves the next check of a still-present entry to due.
 	DeferHold(ctx context.Context, h Hold, due time.Time) error
 }
 
-// DueHolds lists due entries from the ticket's index. Each member names the
+// DueHolds lists due entries from the ticket's index; see HoldRecovery. Each member names the
 // buyer and the token; the quantity and reservation come from that buyer's hash.
-func (m *RedisQuotaManager) DueHolds(ctx context.Context, ticketID string, now time.Time, limit int) ([]Hold, error) {
+func (m *RedisQuotaManager) DueHolds(ctx context.Context, ticketID string, now time.Time, limit int) ([]Hold, int, error) {
 	members, err := m.client.ZRangeByScore(ctx, holdIndexKey(ticketID), &redis.ZRangeBy{
 		Min: "-inf", Max: strconv.FormatInt(now.UnixMilli(), 10), Count: int64(limit),
 	}).Result()
 	if err != nil {
-		return nil, fmt.Errorf("redis list due holds: %w", err)
+		return nil, 0, fmt.Errorf("redis list due holds: %w", err)
 	}
-	if len(members) == 0 {
-		return nil, nil
+	read := len(members)
+	if read == 0 {
+		return nil, 0, nil
 	}
 	type pending struct {
 		member, user, token string
@@ -309,14 +313,14 @@ func (m *RedisQuotaManager) DueHolds(ctx context.Context, ticketID string, now t
 	}
 	if len(ps) > 0 {
 		if _, err := pipe.Exec(ctx); err != nil && !errors.Is(err, redis.Nil) {
-			return nil, fmt.Errorf("redis read holds: %w", err)
+			return nil, read, fmt.Errorf("redis read holds: %w", err)
 		}
 	}
 	out := make([]Hold, 0, len(ps))
 	for _, p := range ps {
 		v, err := p.cmd.Result()
 		if err != nil && !errors.Is(err, redis.Nil) {
-			return nil, fmt.Errorf("redis read hold: %w", err)
+			return nil, read, fmt.Errorf("redis read hold: %w", err)
 		}
 		qty, resID, ok := decodeEntry(v)
 		if err != nil || !ok {
@@ -329,10 +333,10 @@ func (m *RedisQuotaManager) DueHolds(ctx context.Context, ticketID string, now t
 	}
 	if len(orphans) > 0 {
 		if err := m.client.ZRem(ctx, holdIndexKey(ticketID), orphans...).Err(); err != nil {
-			return nil, fmt.Errorf("redis drop orphan index members: %w", err)
+			return nil, read, fmt.Errorf("redis drop orphan index members: %w", err)
 		}
 	}
-	return out, nil
+	return out, read, nil
 }
 
 // DeferHold re-schedules an entry's next check.

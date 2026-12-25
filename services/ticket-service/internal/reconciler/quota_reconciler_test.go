@@ -391,3 +391,52 @@ func TestReconciler_Run_ShouldRestartBuyerHoldChecks_WhenResumeTicketIsGone(t *t
 	require.NoError(t, r.Run(context.Background()))
 	assert.Greater(t, sw.checked["t00"], first, "checks restart from the top instead of being skipped")
 }
+
+// A pass that ran out of budget on one replica is continued by whichever replica
+// leads the next one, so rotating leaders cannot keep skipping the same tickets.
+func TestReconciler_Run_ShouldResumeBuyerHoldChecks_WhenLeaderChanges(t *testing.T) {
+	qm, rdb, cleanup := newTestRedisQuotaManager(t)
+	defer cleanup()
+
+	var tickets []*repository.Ticket
+	for i := 0; i < 14; i++ {
+		tickets = append(tickets, gaTicket(fmt.Sprintf("t%02d", i), 10, 0, 0))
+	}
+	repo := &stubTicketRepo{tickets: tickets}
+	sw := &hungrySweeper{checked: map[string]int{}}
+	// A new replica (a fresh Reconciler) leads every pass.
+	for pass := 0; pass < 4; pass++ {
+		r := reconciler.New(repo, sw, qm, rdb, 0, newTestLogger(t))
+		require.NoError(t, r.Run(context.Background()))
+	}
+	for _, tk := range tickets {
+		assert.Positive(t, sw.checked[tk.ID], "ticket %s was skipped by rotating leaders", tk.ID)
+	}
+}
+
+// pagedSweeper reads full pages whose members are mostly stale (few valid
+// entries) before it finds work, like an index with many members whose entry is
+// gone. Checked counts members read.
+type pagedSweeper struct {
+	stubSweeper
+	calls   int
+	removed int
+}
+
+func (p *pagedSweeper) RecoverBuyerHolds(_ context.Context, _ string, limit int) (repository.BuyerHoldStats, error) {
+	p.calls++
+	if p.calls <= 3 {
+		return repository.BuyerHoldStats{Checked: limit}, nil // a full page, none of it valid
+	}
+	p.removed++
+	return repository.BuyerHoldStats{Checked: 1, Removed: 1}, nil
+}
+
+func TestReconciler_Run_ShouldKeepReading_WhenFullPagesAreStale(t *testing.T) {
+	qm, rdb, cleanup := newTestRedisQuotaManager(t)
+	defer cleanup()
+	sw := &pagedSweeper{}
+	r := reconciler.New(&stubTicketRepo{tickets: []*repository.Ticket{gaTicket("t", 10, 0, 0)}}, sw, qm, rdb, 0, newTestLogger(t))
+	require.NoError(t, r.Run(context.Background()))
+	assert.Equal(t, 1, sw.removed, "the entry behind three stale pages is reached in the same pass")
+}

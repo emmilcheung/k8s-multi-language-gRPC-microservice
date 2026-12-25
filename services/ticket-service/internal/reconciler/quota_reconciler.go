@@ -12,6 +12,13 @@
 // MongoTicketRepository.RecoverBuyerHolds). That recovery never changes
 // availability, so it does not have to run first, and the time it takes cannot
 // make the MongoDB values used for availability old.
+//
+// A pass only runs on the replica holding the leader lease (one interval, not
+// released after a pass). A tick just before it expires finds it held, so
+// passes can be two intervals apart, and a crashed leader's pass waits for the
+// lease; a stranded entry is therefore removed within one interval plus 2
+// minutes normally and within two intervals plus 2 minutes after a missed tick
+// or a change of leader.
 package reconciler
 
 import (
@@ -38,6 +45,12 @@ const (
 	// leaderLockKey is the Redis key every ticket-service replica contends for
 	// before running a reconciliation pass.
 	leaderLockKey = "ticket-service:reconciler:leader"
+
+	// holdResumeKey holds the ticket at which the next pass resumes buyer-entry
+	// recovery. It is in Redis, not in the process, because a different replica
+	// may lead the next pass.
+	holdResumeKey = "ticket-service:reconciler:hold-resume"
+	holdResumeTTL = 24 * time.Hour
 )
 
 // releaseLeaderScript deletes the leader lock only if it still holds our token,
@@ -86,9 +99,11 @@ type Reconciler struct {
 	interval time.Duration
 	log      *zap.Logger
 
-	// holdResume is the ticket at which the next pass resumes buyer-entry
-	// recovery after a pass ran out of budget, so tickets behind the ones with
-	// many entries are reached in later passes. Empty means start from the top.
+	// holdResume is the in-process fallback for holdResumeKey (no Redis client,
+	// or Redis unreachable): the ticket at which the next pass resumes
+	// buyer-entry recovery after a pass ran out of budget, so tickets behind the
+	// ones with many entries are reached in later passes. Empty means start from
+	// the top.
 	holdResume string
 }
 
@@ -246,14 +261,15 @@ func (r *Reconciler) Run(ctx context.Context) error {
 // at the first ticket if that one no longer exists), so a ticket with a lot of
 // due entries cannot starve the ones behind it.
 func (r *Reconciler) recoverAllBuyerHolds(ctx context.Context, holds BuyerHoldRecoverer, tickets []string) {
+	resume := r.loadHoldResume(ctx)
 	start := 0
 	for i, id := range tickets {
-		if id == r.holdResume {
+		if id == resume {
 			start = i
 			break
 		}
 	}
-	r.holdResume = ""
+	r.storeHoldResume(ctx, "")
 	budget := holdsPerPass
 	for n := 0; n < len(tickets); n++ {
 		if ctx.Err() != nil {
@@ -261,15 +277,55 @@ func (r *Reconciler) recoverAllBuyerHolds(ctx context.Context, holds BuyerHoldRe
 		}
 		id := tickets[(start+n)%len(tickets)]
 		if budget <= 0 {
-			r.holdResume = id
+			r.storeHoldResume(ctx, id)
 			return
 		}
 		budget -= r.recoverBuyerHolds(ctx, holds, id, budget)
 	}
 }
 
-// recoverBuyerHolds examines one ticket's due entries, up to the ticket and pass
-// limits, and returns how many it examined.
+// loadHoldResume returns the ticket the previous pass stopped at, wherever that
+// pass ran. Empty if there is none or it cannot be read.
+func (r *Reconciler) loadHoldResume(ctx context.Context) string {
+	if r.redis == nil {
+		return r.holdResume
+	}
+	id, err := r.redis.Get(ctx, holdResumeKey).Result()
+	if err != nil {
+		if !errors.Is(err, redis.Nil) {
+			r.log.Warn("reconciler: read buyer-entry resume position", zap.Error(err))
+			return r.holdResume
+		}
+		return ""
+	}
+	return id
+}
+
+// storeHoldResume records where the next pass continues ("" clears it). A failed
+// write only means the next pass starts from the first ticket (or from this
+// replica's own position if it leads again).
+func (r *Reconciler) storeHoldResume(ctx context.Context, id string) {
+	r.holdResume = id
+	if r.redis == nil {
+		return
+	}
+	var err error
+	if id == "" {
+		err = r.redis.Del(ctx, holdResumeKey).Err()
+	} else {
+		err = r.redis.Set(ctx, holdResumeKey, id, holdResumeTTL).Err()
+	}
+	if err != nil {
+		r.log.Warn("reconciler: store buyer-entry resume position", zap.Error(err))
+	}
+}
+
+// recoverBuyerHolds reads one ticket's due index members, up to the ticket and
+// pass limits, and returns how many it read. Whether to read another batch
+// depends on how many members the last batch read, not on how many were still
+// valid: members whose entry is already gone leave the index but may hide more
+// due members behind them. Members read count against the limits, so a run of
+// stale members is bounded too.
 func (r *Reconciler) recoverBuyerHolds(ctx context.Context, holds BuyerHoldRecoverer, ticketID string, budget int) (used int) {
 	limit := holdsPerTicket
 	if budget < limit {
@@ -289,7 +345,7 @@ func (r *Reconciler) recoverBuyerHolds(ctx context.Context, holds BuyerHoldRecov
 			break
 		}
 		if st.Checked < batch {
-			break
+			break // fewer members than asked for were read: nothing else is due
 		}
 	}
 	if removed > 0 {
