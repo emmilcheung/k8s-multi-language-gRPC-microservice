@@ -175,7 +175,7 @@ func (c *Client) UpsertTicket(ctx context.Context, d Doc) error {
 	defer cancel()
 
 	version := d.Version
-	_, err = c.api.Index(callCtx, opensearchapi.IndexReq{
+	resp, err := c.api.Index(callCtx, opensearchapi.IndexReq{
 		Index:      c.index,
 		DocumentID: d.ID,
 		Body:       bytes.NewReader(body),
@@ -192,6 +192,15 @@ func (c *Client) UpsertTicket(ctx context.Context, d Doc) error {
 				zap.Int("version", d.Version),
 			)
 			return nil
+		}
+		// An error response can quote the document (its reason previews field
+		// values), and this error is logged: keep the status and type only.
+		if resp != nil && resp.Inspect().Response != nil && resp.Inspect().Response.IsError() {
+			errType := ""
+			if structErr != nil {
+				errType = structErr.Err.Type
+			}
+			return fmt.Errorf("search.UpsertTicket: status %d %s", resp.Inspect().Response.StatusCode, errType)
 		}
 		return fmt.Errorf("search.UpsertTicket: %w", err)
 	}

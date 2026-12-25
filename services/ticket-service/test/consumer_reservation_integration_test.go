@@ -134,9 +134,9 @@ func TestOrderConsumer_OrderCancelled_GA_ReleasesReservation(t *testing.T) {
 	payload, err := json.Marshal(map[string]interface{}{
 		"type": "orders.order.cancelled",
 		"data": map[string]interface{}{
-			"orderId":       "order-cancel-ga-1",
-			"ticketId":      "ticket-cancel-ga-1",
-			"reservationId": "resv-cancel-ga-1",
+			"orderId":       "dda4cce4-c9cf-597c-b580-2626b27deb94",
+			"ticketId":      "04a8df4b-3cfa-5e27-833c-6cafa9fd1c2e",
+			"reservationId": "d49ace5e-9bb8-58f9-bf6b-09da94b80973",
 		},
 	})
 	require.NoError(t, err)
@@ -151,7 +151,7 @@ func TestOrderConsumer_OrderCancelled_GA_ReleasesReservation(t *testing.T) {
 	reserver.mu.Lock()
 	defer reserver.mu.Unlock()
 
-	assert.Equal(t, []string{"resv-cancel-ga-1"}, reserver.releaseReservation, "should call ReleaseReservation with correct id")
+	assert.Equal(t, []string{"d49ace5e-9bb8-58f9-bf6b-09da94b80973"}, reserver.releaseReservation, "should call ReleaseReservation with correct id")
 	assert.Empty(t, reserver.releaseTicket, "should NOT call legacy ReleaseTicket for GA events")
 }
 
@@ -183,8 +183,8 @@ func TestOrderConsumer_OrderCancelled_Legacy_ReleasesTicket(t *testing.T) {
 	payload, err := json.Marshal(map[string]interface{}{
 		"type": "orders.order.cancelled",
 		"data": map[string]interface{}{
-			"orderId":  "order-cancel-leg-1",
-			"ticketId": "ticket-cancel-leg-1",
+			"orderId":  "a8ed9dda-82b7-5f9c-8dcd-fff889327d91",
+			"ticketId": "db36ade7-f97f-5d9f-884f-e7838c7952c5",
 			// No reservationId → legacy path
 		},
 	})
@@ -199,7 +199,7 @@ func TestOrderConsumer_OrderCancelled_Legacy_ReleasesTicket(t *testing.T) {
 
 	reserver.mu.Lock()
 	defer reserver.mu.Unlock()
-	assert.Equal(t, []string{"ticket-cancel-leg-1"}, reserver.releaseTicket)
+	assert.Equal(t, []string{"db36ade7-f97f-5d9f-884f-e7838c7952c5"}, reserver.releaseTicket)
 	assert.Empty(t, reserver.releaseReservation)
 }
 
@@ -231,9 +231,9 @@ func TestOrderConsumer_OrderCompleted_FinalizesReservation(t *testing.T) {
 	payload, err := json.Marshal(map[string]interface{}{
 		"type": "orders.order.completed",
 		"data": map[string]interface{}{
-			"orderId":       "order-comp-1",
-			"ticketId":      "ticket-comp-1",
-			"reservationId": "resv-comp-1",
+			"orderId":       "54e34e84-a910-5ad4-8f67-46b0f0f6ac7c",
+			"ticketId":      "648b3d0e-99b1-513f-9441-f12ecd77315e",
+			"reservationId": "cc806060-0881-5299-b616-6f1ab8db359d",
 			"quantity":      2,
 		},
 	})
@@ -249,8 +249,8 @@ func TestOrderConsumer_OrderCompleted_FinalizesReservation(t *testing.T) {
 	reserver.mu.Lock()
 	defer reserver.mu.Unlock()
 	require.Len(t, reserver.finalizeReservation, 1)
-	assert.Equal(t, "resv-comp-1", reserver.finalizeReservation[0][0])
-	assert.Equal(t, "order-comp-1", reserver.finalizeReservation[0][1])
+	assert.Equal(t, "cc806060-0881-5299-b616-6f1ab8db359d", reserver.finalizeReservation[0][0])
+	assert.Equal(t, "54e34e84-a910-5ad4-8f67-46b0f0f6ac7c", reserver.finalizeReservation[0][1])
 }
 
 // TestOrderConsumer_OrderCompleted_DuplicateEvent_IsIdempotent verifies that
@@ -285,9 +285,9 @@ func TestOrderConsumer_OrderCompleted_DuplicateEvent_IsIdempotent(t *testing.T) 
 	payload, err := json.Marshal(map[string]interface{}{
 		"type": "orders.order.completed",
 		"data": map[string]interface{}{
-			"orderId":       "order-comp-idem",
-			"ticketId":      "ticket-comp-idem",
-			"reservationId": "resv-comp-idem",
+			"orderId":       "161ed83c-b43a-506a-ac99-8dedc807b5a6",
+			"ticketId":      "636255c8-6b41-524f-8cc9-3a714414330e",
+			"reservationId": "6705e78e-3cfd-51b5-8364-985ae5eb4442",
 			"quantity":      1,
 		},
 	})
@@ -308,8 +308,8 @@ func TestOrderConsumer_OrderCompleted_DuplicateEvent_IsIdempotent(t *testing.T) 
 	defer reserver.mu.Unlock()
 	// Both calls should have used the same IDs.
 	for _, call := range reserver.finalizeReservation {
-		assert.Equal(t, "resv-comp-idem", call[0])
-		assert.Equal(t, "order-comp-idem", call[1])
+		assert.Equal(t, "6705e78e-3cfd-51b5-8364-985ae5eb4442", call[0])
+		assert.Equal(t, "161ed83c-b43a-506a-ac99-8dedc807b5a6", call[1])
 	}
 }
 
@@ -351,8 +351,8 @@ func TestOrderConsumer_OrderCompleted_MissingReservationId_RoutesToDLQ(t *testin
 	payload, err := json.Marshal(map[string]interface{}{
 		"type": "orders.order.completed",
 		"data": map[string]interface{}{
-			"orderId":  "order-comp-dlq",
-			"ticketId": "ticket-comp-dlq",
+			"orderId":  "7501cbc9-cfb8-5e69-ac1d-7e80f36e675c",
+			"ticketId": "03ab99f6-b907-5975-ad98-189683f5f839",
 			// No reservationId
 		},
 	})

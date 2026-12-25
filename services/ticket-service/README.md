@@ -16,7 +16,7 @@ Manages the lifecycle of tickets in the platform. Each ticket represents an even
 | Language | Go 1.23+ |
 | HTTP Framework | Echo v4 |
 | Database | MongoDB 7 (owns `tickets` collection) |
-| Messaging | Kafka (producer only) |
+| Messaging | Kafka (producer and consumers) |
 | Logging | zap (structured JSON) |
 | Metrics | Prometheus (`/metrics`) |
 | Tests | testify + testcontainers-go |
@@ -115,6 +115,9 @@ Published after a ticket is successfully created.
 
 ### `tickets.ticket.updated`
 Published after a ticket is successfully updated. Same envelope structure as above.
+
+### Consumed topics
+`orders.order.created`, `orders.order.cancelled` and `orders.order.completed` keep reservation state in sync; with `SEARCH_BACKEND=opensearch` the two ticket topics feed the search index. Retry, dead-letter and seated-order handling are described in [AGENTS.md](AGENTS.md#kafka--consumer-rules).
 
 ## Health Checks
 

@@ -3,6 +3,7 @@ package kafka
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math/rand"
 	"time"
@@ -51,9 +52,10 @@ type orderCancelledEvent struct {
 }
 
 type orderCancelledData struct {
-	OrderID       string `json:"orderId"`
-	TicketID      string `json:"ticketId"`
-	ReservationID string `json:"reservationId,omitempty"` // new GA field
+	OrderID       string   `json:"orderId"`
+	TicketID      string   `json:"ticketId"`
+	ReservationID string   `json:"reservationId,omitempty"` // new GA field
+	SeatIDs       []string `json:"seatIds,omitempty"`       // set for seated orders only
 }
 
 // orderCompletedEvent is the CloudEvents envelope for an orders.order.completed event.
@@ -64,10 +66,11 @@ type orderCompletedEvent struct {
 }
 
 type orderCompletedData struct {
-	OrderID       string `json:"orderId"`
-	TicketID      string `json:"ticketId"`
-	ReservationID string `json:"reservationId"` // required for GA finalize
-	Quantity      int    `json:"quantity,omitempty"`
+	OrderID       string   `json:"orderId"`
+	TicketID      string   `json:"ticketId"`
+	ReservationID string   `json:"reservationId"` // required for GA finalize
+	Quantity      int      `json:"quantity,omitempty"`
+	SeatIDs       []string `json:"seatIds,omitempty"` // set for seated orders only
 }
 
 // TicketReserver is the interface the consumer uses to manage ticket reservation state.
@@ -133,6 +136,13 @@ func NewOrderConsumer(brokers []string, groupID string, reserver TicketReserver,
 	return &OrderConsumer{consumer: c, producer: producer, reserver: reserver, log: log}, nil
 }
 
+// isSeated reports whether an order event belongs to a seated order. Its
+// reservationId then names a venue-service reservation, which venue-service
+// releases or finalizes; there is no stock to move here.
+func isSeated(seatIDs []string) bool {
+	return len(seatIDs) > 0
+}
+
 // Start begins consuming messages. It blocks until ctx is cancelled.
 // Designed to run in a dedicated goroutine.
 func (oc *OrderConsumer) Start(ctx context.Context) {
@@ -140,6 +150,7 @@ func (oc *OrderConsumer) Start(ctx context.Context) {
 		zap.Strings("topics", []string{TopicOrderCreated, TopicOrderCancelled, TopicOrderCompleted}),
 	)
 
+	held := HeldPartitions{}
 	for {
 		select {
 		case <-ctx.Done():
@@ -149,6 +160,7 @@ func (oc *OrderConsumer) Start(ctx context.Context) {
 		default:
 		}
 
+		held.Release(oc.consumer, oc.log)
 		msg, err := oc.consumer.ReadMessage(500 * time.Millisecond)
 		if err != nil {
 			// Timeout is not an error — just continue polling
@@ -161,12 +173,19 @@ func (oc *OrderConsumer) Start(ctx context.Context) {
 
 		topic := *msg.TopicPartition.Topic
 		if err := oc.processWithRetry(ctx, topic, msg); err != nil {
-			oc.log.Error("message processing failed after all retries and DLQ write",
+			// A shutdown cut the processing short: leave the record for the next run.
+			if ctx.Err() != nil {
+				continue
+			}
+			// Committing any later record of this partition would lose this one.
+			oc.log.Error("message not dead-lettered, it will be read again",
 				zap.String("topic", topic),
 				zap.Error(err),
 			)
+			held.Hold(oc.consumer, msg, oc.log)
 			continue
 		}
+		held.Forget(msg.TopicPartition)
 
 		// Commit offset only after successful processing or after DLQ routing.
 		// Per AGENTS.md §3.5: commit offsets AFTER successful processing.
@@ -178,7 +197,8 @@ func (oc *OrderConsumer) Start(ctx context.Context) {
 
 // processWithRetry attempts to handle the message up to maxRetries times with
 // exponential back-off + jitter between attempts. If all retries are exhausted,
-// the raw message is published to the dead-letter topic.
+// or at once for a malformed identifier, the raw message is published to the
+// dead-letter topic.
 func (oc *OrderConsumer) processWithRetry(ctx context.Context, topic string, msg *kafka.Message) error {
 	processCtx, span := startKafkaConsumerSpan(ctx, topic, msg.Headers)
 	defer span.End()
@@ -202,21 +222,28 @@ func (oc *OrderConsumer) processWithRetry(ctx context.Context, topic string, msg
 
 		if err := oc.handleMessage(processCtx, topic, msg.Value); err != nil {
 			lastErr = err
+			if errors.Is(err, ErrMalformedID) {
+				break
+			}
 			continue
 		}
 		return nil // success
 	}
 
-	// All retries exhausted — publish to DLQ so the message is never silently lost.
+	// A failure caused by shutting down says nothing about the record.
+	if ctx.Err() != nil {
+		return fmt.Errorf("context cancelled while processing: %w", ctx.Err())
+	}
+
+	// Publish to DLQ so the message is never silently lost.
 	if oc.producer != nil {
 		recordSpanError(span, lastErr)
 		if dlqErr := oc.producer.PublishToDLQ(processCtx, topic, msg.Key, msg.Value, msg.Headers, lastErr); dlqErr != nil {
 			recordSpanError(span, dlqErr)
 			return fmt.Errorf("publish to DLQ failed (original error: %w): %v", lastErr, dlqErr)
 		}
-		oc.log.Error("message routed to DLQ after exhausting retries",
+		oc.log.Error("message routed to DLQ",
 			zap.String("topic", topic),
-			zap.Int("attempts", maxRetries),
 			zap.Error(lastErr),
 		)
 		return nil // DLQ write succeeded; offset can be committed
@@ -261,7 +288,11 @@ func (oc *OrderConsumer) handleMessage(ctx context.Context, topic string, payloa
 func (oc *OrderConsumer) handleOrderCreated(ctx context.Context, payload []byte) error {
 	var event orderCreatedEvent
 	if err := json.Unmarshal(payload, &event); err != nil {
-		return fmt.Errorf("unmarshal order.created event: %w", err)
+		// The decoder's error can quote the payload, so it is not passed on.
+		return errors.New("unmarshal order.created event: invalid JSON or field type")
+	}
+	if err := checkOrderIDs(event.Data.OrderID, event.Data.TicketID, event.Data.ReservationID); err != nil {
+		return err
 	}
 
 	ticketID := event.Data.TicketID
@@ -279,7 +310,7 @@ func (oc *OrderConsumer) handleOrderCreated(ctx context.Context, payload []byte)
 
 	// Legacy path: set orderId on the ticket document.
 	if ticketID == "" || orderID == "" {
-		return fmt.Errorf("order.created event missing ticketId or orderId: %s", string(payload))
+		return errors.New("order.created event missing ticketId or orderId")
 	}
 
 	oc.log.Info("order.created: reserving ticket (legacy orderId path)",
@@ -297,12 +328,24 @@ func (oc *OrderConsumer) handleOrderCreated(ctx context.Context, payload []byte)
 
 // handleOrderCancelled handles orders.order.cancelled events.
 //
+// Seated orders (the event carries seatIds): nothing to do, see isSeated.
 // GA path: if the event carries a reservationId, call ReleaseReservation (idempotent).
 // Legacy path: fall back to clearing orderId on the ticket document.
 func (oc *OrderConsumer) handleOrderCancelled(ctx context.Context, payload []byte) error {
 	var event orderCancelledEvent
 	if err := json.Unmarshal(payload, &event); err != nil {
-		return fmt.Errorf("unmarshal order.cancelled event: %w", err)
+		// The decoder's error can quote the payload, so it is not passed on.
+		return errors.New("unmarshal order.cancelled event: invalid JSON or field type")
+	}
+	if err := checkOrderIDs(event.Data.OrderID, event.Data.TicketID, event.Data.ReservationID); err != nil {
+		return err
+	}
+
+	if isSeated(event.Data.SeatIDs) {
+		oc.log.Debug("order.cancelled: seated order, nothing to release here",
+			zap.String("orderId", event.Data.OrderID),
+		)
+		return nil
 	}
 
 	// GA path: release the quota-based reservation.
@@ -322,7 +365,7 @@ func (oc *OrderConsumer) handleOrderCancelled(ctx context.Context, payload []byt
 	ticketID := event.Data.TicketID
 	orderID := event.Data.OrderID
 	if ticketID == "" {
-		return fmt.Errorf("order.cancelled event missing ticketId and reservationId: %s", string(payload))
+		return errors.New("order.cancelled event missing ticketId and reservationId")
 	}
 
 	oc.log.Info("order.cancelled: releasing ticket (legacy orderId path)",
@@ -340,22 +383,34 @@ func (oc *OrderConsumer) handleOrderCancelled(ctx context.Context, payload []byt
 
 // handleOrderCompleted handles orders.order.completed events (payment captured).
 //
+// Seated orders (the event carries seatIds): nothing to do, see isSeated.
 // GA path: calls FinalizeReservation to transition the reservation from RESERVED → SOLD
 // and move the quantity from reserved to sold on the ticket. Idempotent.
 func (oc *OrderConsumer) handleOrderCompleted(ctx context.Context, payload []byte) error {
 	var event orderCompletedEvent
 	if err := json.Unmarshal(payload, &event); err != nil {
-		return fmt.Errorf("unmarshal order.completed event: %w", err)
+		// The decoder's error can quote the payload, so it is not passed on.
+		return errors.New("unmarshal order.completed event: invalid JSON or field type")
+	}
+	if err := checkOrderIDs(event.Data.OrderID, event.Data.TicketID, event.Data.ReservationID); err != nil {
+		return err
+	}
+
+	if isSeated(event.Data.SeatIDs) {
+		oc.log.Debug("order.completed: seated order, nothing to finalize here",
+			zap.String("orderId", event.Data.OrderID),
+		)
+		return nil
 	}
 
 	reservationID := event.Data.ReservationID
 	orderID := event.Data.OrderID
 
 	if reservationID == "" {
-		return fmt.Errorf("order.completed event missing reservationId: %s", string(payload))
+		return errors.New("order.completed event missing reservationId")
 	}
 	if orderID == "" {
-		return fmt.Errorf("order.completed event missing orderId: %s", string(payload))
+		return errors.New("order.completed event missing orderId")
 	}
 
 	oc.log.Info("order.completed: finalizing reservation",

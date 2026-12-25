@@ -10,6 +10,7 @@
 #   payment          — lint → unit → integration → build+scan
 #   proto            — buf lint [+ buf breaking on PRs] → committed stubs match
 #   ticket           — vet/lint → unit → integration → build+scan
+#   mcp-package      — build → unit (packages/ticketing-mcp-server)
 #   kong             — build.sh (renders kong.yml) → validate.sh (kong config parse via Docker)
 #   deploy-dev       — helm upgrade to dev namespace (only on main; requires AWS_DEPLOY_ROLE_ARN)
 #   deploy-staging   — helm upgrade to staging namespace (manual approval gate)
@@ -61,11 +62,16 @@ jobs:
       ticket:     ${{ steps.filter.outputs.ticket }}
       user:       ${{ steps.filter.outputs.user }}
       mcp:        ${{ steps.filter.outputs.mcp }}
+      mcp-package: ${{ steps.filter.outputs.mcp-package }}
       venue:      ${{ steps.filter.outputs.venue }}
       queue:      ${{ steps.filter.outputs.queue }}
       skip-ci:    ${{ steps.set-skip-ci.outputs.skip-ci }}
     steps:
       - uses: actions/checkout@v4
+
+      # Runs on every change, so the gate and filter cannot be edited unchecked.
+      - name: CI gate and path filter self-test
+        run: .github/scripts/test-ci-gate.sh
 
       - uses: dorny/paths-filter@v3
         id: filter
@@ -74,9 +80,12 @@ jobs:
             attendance:
               - 'services/attendance-service/**'
               - 'proto/**'
+              - 'libs/grpc-stubs/**'
               - '.github/workflows/ci.yml'
             auth:
               - 'services/auth-service/**'
+              - '.github/scripts/typecheck-with-specs.sh'
+              - '.github/scripts/test-typecheck-with-specs.sh'
               - '.github/workflows/ci.yml'
             client:
               - 'services/client/**'
@@ -93,6 +102,7 @@ jobs:
               - 'services/client/lib/graphql/operations/**'
             helm:
               - 'infra/helm/**'
+              - 'infra/queue-system/**'
               - '.github/workflows/ci.yml'
             kong:
               - 'services/kong-gateway/**'
@@ -103,6 +113,7 @@ jobs:
               - '.github/workflows/ci.yml'
             payment:
               - 'services/payment-service/**'
+              - '.github/scripts/typecheck-with-specs.sh'
               - '.github/workflows/ci.yml'
             proto:
               - 'proto/**'
@@ -114,17 +125,23 @@ jobs:
             ticket:
               - 'services/ticket-service/**'
               - 'proto/**'
+              - 'libs/grpc-stubs/**'
               - '.github/workflows/ci.yml'
             user:
               - 'services/user-service/**'
+              - '.github/scripts/typecheck-with-specs.sh'
               - 'proto/**'
               - '.github/workflows/ci.yml'
             mcp:
               - 'services/mcp-service/**'
               - '.github/workflows/ci.yml'
+            mcp-package:
+              - 'packages/ticketing-mcp-server/**'
+              - '.github/workflows/ci.yml'
             venue:
               - 'services/venue-service/**'
               - 'proto/**'
+              - 'libs/grpc-stubs/**'
               - '.github/workflows/ci.yml'
             queue:
               - 'services/queue-service/**'
@@ -133,6 +150,8 @@ jobs:
             # skip-ci: true if ONLY markdown/docs files changed (no code/config changes)
             ci-required:
               - 'services/**'
+              - 'packages/**'
+              - 'libs/**'
               - 'proto/**'
               - 'infra/**'
               - '.github/workflows/ci.yml'
@@ -141,6 +160,7 @@ jobs:
               - 'libs/grpc-stubs/**'
               - '.github/scripts/check-proto-stubs.sh'
               - 'docker-compose.yml'
+              - '.github/scripts/**'
 
       - name: Set skip-ci output (true if only markdown/docs changed)
         id: set-skip-ci
@@ -183,6 +203,12 @@ jobs:
 
       - name: Lint
         run: pnpm lint
+
+      - name: Typecheck script self-test
+        run: bash ../../.github/scripts/test-typecheck-with-specs.sh
+
+      - name: Typecheck (including tests)
+        run: pnpm typecheck
 
       - name: Unit tests
         run: pnpm test
@@ -703,6 +729,9 @@ jobs:
       - name: Lint
         run: pnpm lint
 
+      - name: Typecheck (including tests)
+        run: pnpm typecheck
+
       - name: Unit tests
         run: pnpm test
         env:
@@ -781,6 +810,9 @@ jobs:
 
       - name: Lint
         run: pnpm lint
+
+      - name: Typecheck (including tests)
+        run: pnpm typecheck
 
       - name: Unit tests
         run: pnpm test
@@ -899,6 +931,41 @@ jobs:
         with:
           sarif_file: trivy-results.sarif
 
+  # ── ticketing-mcp-server package (TypeScript / pnpm / Vitest) ──────────────
+  # Published to npm, so there is no image to build or scan.
+  mcp-package:
+    name: ticketing-mcp-server
+    runs-on: ubuntu-24.04
+    needs: changes
+    if: needs.changes.outputs.mcp-package == 'true'
+    permissions:
+      contents: read
+    defaults:
+      run:
+        working-directory: packages/ticketing-mcp-server
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: pnpm
+          cache-dependency-path: packages/ticketing-mcp-server/pnpm-lock.yaml
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile --silent
+
+      # tsconfig.json includes the specs, so this also type-checks them.
+      - name: Build
+        run: pnpm build
+
+      - name: Unit tests
+        run: pnpm test
+
   # ── proto (buf lint + breaking change detection + stub drift) ───────────────
   proto:
     name: proto
@@ -1004,6 +1071,22 @@ jobs:
     env:
       IMAGE_NAME: ghcr.io/${{ github.repository_owner }}/ticket-service
       CGO_ENABLED: "1"
+    services:
+      # For the search and reindex tests, which skip without OPENSEARCH_TEST_URL.
+      # Same image and settings as the `search` profile in docker-compose.yml.
+      opensearch:
+        image: opensearchproject/opensearch:2.17.1
+        env:
+          discovery.type: single-node
+          DISABLE_SECURITY_PLUGIN: "true"
+          OPENSEARCH_JAVA_OPTS: -Xms512m -Xmx512m
+        ports:
+          - 9200:9200
+        options: >-
+          --health-cmd "curl -fsS 'http://localhost:9200/_cluster/health?wait_for_status=yellow&timeout=3s'"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 12
     steps:
       - uses: actions/checkout@v4
 
@@ -1016,7 +1099,7 @@ jobs:
           cache-dependency-path: services/ticket-service/go.sum
 
       - name: go vet
-        run: go vet ./...
+        run: go vet -tags integration ./...
 
       - name: golangci-lint
         uses: golangci/golangci-lint-action@v7
@@ -1027,10 +1110,16 @@ jobs:
       - name: Unit tests
         run: go test -v -count=1 -run "^Test" ./internal/...
 
-      - name: Integration tests (Testcontainers — MongoDB + Kafka)
-        run: go test -v -count=1 -timeout 5m ./test/...
+      - name: Integration test runner self-test
+        run: scripts/test-run-integration-tests.sh
+
+      # Runs every package with -tags integration and fails unless each test that
+      # the tag adds to the build passed without skipping.
+      - name: Integration tests (Testcontainers — MongoDB + Kafka + Redis, OpenSearch)
+        run: scripts/run-integration-tests.sh
         env:
           TESTCONTAINERS_RYUK_DISABLED: "false"
+          OPENSEARCH_TEST_URL: http://localhost:9200
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
@@ -1782,29 +1871,14 @@ jobs:
     name: CI
     runs-on: ubuntu-24.04
     if: always()
-    needs: [changes, attendance, auth, client, expiration, graphql, helm-validate, queue, kong, mcp, order, payment, proto, ticket, user, venue, e2e]
+    needs: [changes, attendance, auth, client, expiration, graphql, helm-validate, queue, kong, mcp, mcp-package, order, payment, proto, ticket, user, venue, e2e]
     steps:
-      - name: Check all jobs passed (or skip if only markdown changed)
-        run: |
-          skip_ci='${{ needs.changes.outputs.skip-ci }}'
-          if [ "$skip_ci" = "true" ]; then
-            echo "✓ CI skipped — only markdown/docs files changed"
-            exit 0
-          fi
-          
-          results='${{ toJSON(needs) }}'
-          echo "$results" | python3 -c "
-          import sys, json
-          needs = json.load(sys.stdin)
-          failed = [
-            name for name, job in needs.items()
-            if job['result'] not in ('success', 'skipped')
-          ]
-          if failed:
-            print('Failed or cancelled jobs:', ', '.join(failed))
-            sys.exit(1)
-          print('All jobs passed or were skipped.')
-          "
+      - uses: actions/checkout@v4
+
+      - name: Check no needed job failed or was cancelled
+        run: python3 .github/scripts/ci-gate.py
+        env:
+          NEEDS_JSON: ${{ toJSON(needs) }}
 
   ci-expected:
     name: CIExpected

@@ -142,7 +142,7 @@ func (p *Producer) PublishToDLQ(ctx context.Context, sourceTopic string, key, pa
 	p.log.Error("routing message to DLQ",
 		zap.String("sourceTopic", sourceTopic),
 		zap.String("dlqTopic", dlqTopic),
-		zap.String("key", string(key)),
+		keyField(key),
 		zap.Error(processingErr),
 	)
 

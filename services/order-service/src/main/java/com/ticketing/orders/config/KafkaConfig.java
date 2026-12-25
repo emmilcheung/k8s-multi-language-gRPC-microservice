@@ -12,6 +12,9 @@ import org.springframework.kafka.core.KafkaTemplate;
 import org.springframework.kafka.listener.CommonErrorHandler;
 import org.springframework.kafka.listener.DeadLetterPublishingRecoverer;
 import org.springframework.kafka.listener.DefaultErrorHandler;
+import org.springframework.kafka.support.KafkaUtils;
+import org.springframework.kafka.support.LoggingProducerListener;
+import org.springframework.kafka.support.ProducerListener;
 import org.springframework.util.backoff.BackOff;
 import org.springframework.util.backoff.ExponentialBackOff;
 
@@ -37,6 +40,13 @@ import java.util.Map;
 @EnableKafka
 public class KafkaConfig {
 
+    // Keys and payloads can hold customer data, and Spring Kafka prints the whole record
+    // when it logs a failed send at DEBUG.
+    static {
+        KafkaUtils.setProducerRecordFormatter(
+                record -> "topic=" + record.topic() + " partition=" + record.partition());
+    }
+
     /** Injected from {@code spring.kafka.bootstrap-servers} / {@code KAFKA_BROKERS} env var. */
     @Value("${spring.kafka.bootstrap-servers}")
     private String bootstrapServers;
@@ -61,6 +71,18 @@ public class KafkaConfig {
         admin.setAutoCreate(false);
         admin.setFatalIfBrokerNotAvailable(false);
         return admin;
+    }
+
+    /**
+     * Logs a failed send with its topic, partition and cause, but without key and payload.
+     * It replaces Boot's default listener, so it covers every send through the template:
+     * the outbox relay and the .dlq publish.
+     */
+    @Bean
+    public ProducerListener<Object, Object> kafkaProducerListener() {
+        LoggingProducerListener<Object, Object> listener = new LoggingProducerListener<>();
+        listener.setIncludeContents(false);
+        return listener;
     }
 
     // ── Error handler with DLQ ────────────────────────────────────────────────
@@ -102,14 +124,15 @@ public class KafkaConfig {
      * when a later record on the same partition is processed. Spring applies it only with
      * ack mode {@code MANUAL_IMMEDIATE} (set in {@code application.yml}) and ignores it
      * otherwise. A .dlq can still hold duplicates, for example when an acknowledgement is
-     * lost or the service stops between the publish and the commit; deduplicate by the
-     * original topic, partition and offset.
+     * lost, or the offset commit fails or the service stops after the publish and a rebalance
+     * redelivers the record; deduplicate by the original topic, partition and offset.
      *
      * <p>If publishing to the .dlq topic fails (broker down, topic missing, no acknowledgement
      * within {@link #DLQ_SEND_TIMEOUT}), the recoverer throws. The error handler then does not
      * commit the record: it seeks back to it and runs the retry cycle again, logging the
      * failure each time. The record is never skipped, so nothing is lost; the partition stays
-     * blocked until the .dlq topic accepts the record. That is deliberate: a missing .dlq
+     * blocked until the .dlq topic accepts the record, and the other partitions of the same
+     * consumer are delayed while this one retries. That is deliberate: a missing .dlq
      * topic is an operations fault that should be visible as consumer lag and error logs.
      */
     public static DefaultErrorHandler deadLetterErrorHandler(KafkaOperations<String, String> operations,

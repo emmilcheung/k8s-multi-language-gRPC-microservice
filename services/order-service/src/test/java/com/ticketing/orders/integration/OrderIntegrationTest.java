@@ -30,6 +30,7 @@ import org.springframework.boot.test.context.TestConfiguration;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Primary;
 import org.springframework.http.MediaType;
+import org.springframework.test.annotation.DirtiesContext;
 import org.springframework.test.context.ActiveProfiles;
 import org.springframework.test.context.DynamicPropertyRegistry;
 import org.springframework.test.context.DynamicPropertySource;
@@ -81,6 +82,7 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
 @SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT)
 @AutoConfigureMockMvc
 @ActiveProfiles("test")
+@DirtiesContext // stops this context from polling its containers once they are gone
 @Testcontainers
 class OrderIntegrationTest {
 
@@ -663,7 +665,7 @@ class OrderIntegrationTest {
             for (int i = 0; i < 5; i++) {
                 calls.add(pool.submit(() -> {
                     start.await();
-                    orderService.markComplete(orderId);
+                    orderService.markComplete(orderId, null);
                     return null;
                 }));
             }
@@ -738,10 +740,14 @@ class OrderIntegrationTest {
                   "data":{
                     "id":"%s",
                     "title":"%s",
-                    "price":"120.50"
+                    "price":"120.50",
+                    "version":2
                   }
                 }
                 """.formatted(UUID.randomUUID(), OffsetDateTime.now(), ticketId, updatedTitle);
+
+        // Events apply to a copy whose source version is known.
+        jdbcTemplate.update("UPDATE order_tickets SET ticket_version = 1 WHERE id = ?", ticketId);
 
         publish("tickets.ticket.updated", event);
 
