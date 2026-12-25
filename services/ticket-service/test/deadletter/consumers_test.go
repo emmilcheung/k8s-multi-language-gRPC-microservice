@@ -7,14 +7,33 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path"
+	"sync"
 	"testing"
 
+	"github.com/google/uuid"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/zap"
 
 	appkafka "github.com/acme/ticket-service/internal/kafka"
 	"github.com/acme/ticket-service/internal/search"
 )
+
+// The consumers accept only UUIDs, so the harness's short names are sent as
+// UUIDs and turned back into names for the handler.
+var idNames sync.Map
+
+func testID(name string) string {
+	id := uuid.NewSHA1(uuid.Nil, []byte(name)).String()
+	idNames.Store(id, name)
+	return id
+}
+
+func testName(id string) string {
+	if name, ok := idNames.Load(id); ok {
+		return name.(string)
+	}
+	return id
+}
 
 // finalizeReserver hands each finalized reservation id to the test.
 type finalizeReserver func(reservationID string) error
@@ -24,7 +43,7 @@ func (f finalizeReserver) ReleaseTicket(context.Context, string) error         {
 func (f finalizeReserver) ReleaseReservation(context.Context, string) error    { return nil }
 
 func (f finalizeReserver) FinalizeReservation(_ context.Context, reservationID, _ string) error {
-	return f(reservationID)
+	return f(testName(reservationID))
 }
 
 func TestOrderConsumerDeadLetters(t *testing.T) {
@@ -35,7 +54,7 @@ func TestOrderConsumerDeadLetters(t *testing.T) {
 		deadLetters: []string{source + ".dlq"},
 		attempts:    3,
 		record: func(id string) []byte {
-			return fmt.Appendf(nil, `{"data":{"orderId":%q,"reservationId":%q,"seatIds":null}}`, id, id)
+			return fmt.Appendf(nil, `{"data":{"orderId":%q,"reservationId":%q,"seatIds":null}}`, testID(id), testID(id))
 		},
 		malformed: []string{
 			`{"` + payloadMarker,
@@ -67,7 +86,7 @@ func fakeOpenSearch(t *testing.T, handle func(id string) error) string {
 		}
 		_ = json.NewDecoder(r.Body).Decode(&doc)
 		w.Header().Set("Content-Type", "application/json")
-		if err := handle(path.Base(r.URL.Path)); err != nil {
+		if err := handle(testName(path.Base(r.URL.Path))); err != nil {
 			w.WriteHeader(http.StatusBadRequest)
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"status": http.StatusBadRequest,
@@ -89,7 +108,7 @@ func TestSearchIndexerDeadLetters(t *testing.T) {
 	const source = appkafka.TopicTicketUpdated
 	record := func(id string) []byte {
 		return fmt.Appendf(nil, `{"data":{"id":%q,"title":%q,"price":%q,"version":1}}`,
-			id, payloadMarker, payloadMarker)
+			testID(id), payloadMarker, payloadMarker)
 	}
 	runDeadLetterTests(t, consumerUnderTest{
 		source:      source,

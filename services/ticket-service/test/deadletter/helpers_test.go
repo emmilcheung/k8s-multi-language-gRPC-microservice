@@ -142,12 +142,18 @@ func (b *deadLetterBroker) count(t *testing.T, topic string) int64 {
 
 func (b *deadLetterBroker) produce(t *testing.T, topic string, partition int32, value []byte) int64 {
 	t.Helper()
+	return b.produceKeyed(t, topic, partition, nil, value)
+}
+
+func (b *deadLetterBroker) produceKeyed(t *testing.T, topic string, partition int32, key, value []byte) int64 {
+	t.Helper()
 	p, err := confluent.NewProducer(&confluent.ConfigMap{"bootstrap.servers": b.brokers})
 	require.NoError(t, err)
 	defer p.Close()
 	delivered := make(chan confluent.Event, 1)
 	require.NoError(t, p.Produce(&confluent.Message{
 		TopicPartition: confluent.TopicPartition{Topic: &topic, Partition: partition},
+		Key:            key,
 		Value:          value,
 	}, delivered))
 	msg := (<-delivered).(*confluent.Message)

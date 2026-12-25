@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"testing"
 
+	"github.com/google/uuid"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/testcontainers/testcontainers-go"
@@ -43,10 +44,10 @@ func TestOrderEventsAgainstRealRepository(t *testing.T) {
 	// venue reservation id, a general admission order has only a reservation
 	// id, and an order from before reservations has neither.
 	event := func(reservationID, seatIDs string) []byte {
-		return fmt.Appendf(nil, `{"data":{"orderId":"o","userId":%q,"ticketId":"t","reservationId":%s,"quantity":1,"version":1,"seatIds":%s}}`,
-			payloadMarker, reservationID, seatIDs)
+		return fmt.Appendf(nil, `{"data":{"orderId":%q,"userId":%q,"ticketId":%q,"reservationId":%s,"quantity":1,"version":1,"seatIds":%s}}`,
+			uuid.NewString(), payloadMarker, uuid.NewString(), reservationID, seatIDs)
 	}
-	unknown, seats := `"3f0f8a52-0000-4000-8000-000000000000"`, `["seat-1","seat-2"]`
+	unknown, seats := `"3f0f8a52-0000-4000-8000-000000000000"`, `["3f0f8a52-0000-4000-8000-000000000001","3f0f8a52-0000-4000-8000-000000000002"]`
 
 	tests := []struct {
 		name        string
