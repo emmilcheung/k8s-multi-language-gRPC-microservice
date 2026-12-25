@@ -17,6 +17,9 @@ import (
 	"github.com/stretchr/testify/require"
 	"github.com/testcontainers/testcontainers-go"
 	"github.com/testcontainers/testcontainers-go/wait"
+	"go.opentelemetry.io/otel"
+	sdktrace "go.opentelemetry.io/otel/sdk/trace"
+	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zaptest/observer"
 )
@@ -25,6 +28,13 @@ const (
 	sourcePartitions = 2
 	waitLimit        = 90 * time.Second
 	payloadMarker    = "marker-PAYLOAD"
+
+	// Order ids of the test records.
+	idBad   = "00000000-0000-4000-8000-000000000001"
+	idAfter = "00000000-0000-4000-8000-000000000002"
+	idOther = "00000000-0000-4000-8000-000000000003"
+	idSlow  = "00000000-0000-4000-8000-000000000004"
+	idGood  = "00000000-0000-4000-8000-000000000005"
 )
 
 // consumerUnderTest adapts one service's production consumer.
@@ -35,8 +45,9 @@ type consumerUnderTest struct {
 	deadLetters []string // every .dlq the consumer could write to
 	attempts    int      // handler calls per record before it is dead-lettered
 	record      func(id string) []byte
-	malformed   []string
+	malformed   []string // values that must reach the .dlq
 	valid       []string // ids that must be committed without a .dlq copy
+	validValues []string // other values that must be committed without a .dlq copy
 	start       func(t *testing.T, brokers, group string, log *zap.Logger, handle func(id string) error) (run func(context.Context))
 }
 
@@ -116,6 +127,26 @@ func (b *deadLetterBroker) createTopic(t *testing.T, topic string, partitions in
 	}, waitLimit, 200*time.Millisecond, "topic %s not ready", topic)
 }
 
+// errorHeaders returns the x-dlq-* headers of every record in the topic.
+func (b *deadLetterBroker) errorHeaders(t *testing.T, topic string) []string {
+	t.Helper()
+	want := b.count(t, topic)
+	c := b.groupConsumer(t, "headers")
+	defer c.Close() //nolint:errcheck
+	require.NoError(t, c.Assign([]confluent.TopicPartition{{Topic: &topic, Partition: 0, Offset: confluent.OffsetBeginning}}))
+	var headers []string
+	for range want {
+		msg, err := c.ReadMessage(waitLimit)
+		require.NoError(t, err)
+		for _, header := range msg.Headers {
+			if strings.HasPrefix(header.Key, "x-dlq-") {
+				headers = append(headers, string(header.Value))
+			}
+		}
+	}
+	return headers
+}
+
 // count returns the number of records in the topic.
 func (b *deadLetterBroker) count(t *testing.T, topic string) int64 {
 	t.Helper()
@@ -130,7 +161,7 @@ func (b *deadLetterBroker) count(t *testing.T, topic string) int64 {
 	return total
 }
 
-func (b *deadLetterBroker) produce(t *testing.T, topic string, partition int32, value []byte) int64 {
+func (b *deadLetterBroker) produce(t *testing.T, topic string, partition int32, value []byte, key ...byte) int64 {
 	t.Helper()
 	p, err := confluent.NewProducer(&confluent.ConfigMap{"bootstrap.servers": b.brokers})
 	require.NoError(t, err)
@@ -138,6 +169,7 @@ func (b *deadLetterBroker) produce(t *testing.T, topic string, partition int32, 
 	delivered := make(chan confluent.Event, 1)
 	require.NoError(t, p.Produce(&confluent.Message{
 		TopicPartition: confluent.TopicPartition{Topic: &topic, Partition: partition},
+		Key:            key,
 		Value:          value,
 	}, delivered))
 	msg := (<-delivered).(*confluent.Message)
@@ -297,11 +329,19 @@ func runDeadLetterTests(t *testing.T, c consumerUnderTest) {
 
 		var last int64
 		for _, value := range c.malformed {
-			last = b.produce(t, c.source, 0, []byte(value))
+			last = b.produce(t, c.source, 0, []byte(value), []byte(payloadMarker)...)
 		}
 		for _, id := range c.valid {
 			last = b.produce(t, c.source, 0, c.record(id))
 		}
+		for _, value := range c.validValues {
+			last = b.produce(t, c.source, 0, []byte(value))
+		}
+
+		spans := tracetest.NewSpanRecorder()
+		previous := otel.GetTracerProvider()
+		otel.SetTracerProvider(sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(spans)))
+		t.Cleanup(func() { otel.SetTracerProvider(previous) })
 
 		core, logs := observer.New(zap.DebugLevel)
 		ctx, cancel := context.WithCancel(context.Background())
@@ -317,6 +357,12 @@ func runDeadLetterTests(t *testing.T, c consumerUnderTest) {
 		stop()
 		assert.Equal(t, before+int64(len(c.malformed)), b.count(t, c.dlq()), ".dlq copies")
 		assertNoPayload(t, logs)
+		for _, header := range b.errorHeaders(t, c.dlq()) {
+			assert.NotContains(t, header, payloadMarker, ".dlq header")
+		}
+		for _, span := range spans.Ended() {
+			assert.NotContains(t, fmt.Sprint(span.Status(), span.Events(), span.Attributes()), payloadMarker, "span")
+		}
 	})
 }
 
@@ -332,14 +378,14 @@ func runHoldAndShutdownTests(t *testing.T, b *deadLetterBroker, c consumerUnderT
 		}
 		before := b.count(t, c.dlq())
 
-		failed := b.produce(t, c.source, 0, c.record("bad"))
-		b.produce(t, c.source, 0, c.record("after"))
-		other := b.produce(t, c.source, 1, c.record("other"))
+		failed := b.produce(t, c.source, 0, c.record(idBad))
+		b.produce(t, c.source, 0, c.record(idAfter))
+		other := b.produce(t, c.source, 1, c.record(idOther))
 
 		var seen calls
 		handle := func(id string) error {
 			seen.add(id)
-			if id == "bad" {
+			if id == idBad {
 				return fmt.Errorf("handler failure")
 			}
 			return nil
@@ -350,14 +396,14 @@ func runHoldAndShutdownTests(t *testing.T, b *deadLetterBroker, c consumerUnderT
 		}
 		assertHeld := func() {
 			t.Helper()
-			require.Zero(t, seen.of("after"), "the record behind the failed one was handled")
+			require.Zero(t, seen.of(idAfter), "the record behind the failed one was handled")
 			require.Equal(t, failed, b.committed(t, group, c.source, 0), "offset moved past the failed record")
 			require.Equal(t, before, b.count(t, c.dlq()))
 		}
 
 		stop := start()
 		waitFor(t, "record not tried again", func() bool {
-			return seen.of("after") > 0 || seen.of("bad") >= 2*c.attempts
+			return seen.of(idAfter) > 0 || seen.of(idBad) >= 2*c.attempts
 		})
 		waitFor(t, "other partition held up", func() bool {
 			return b.committed(t, group, c.source, 1) == other+1
@@ -366,10 +412,10 @@ func runHoldAndShutdownTests(t *testing.T, b *deadLetterBroker, c consumerUnderT
 		stop()
 
 		// Still held by a new consumer of the same group.
-		tried := seen.of("bad")
+		tried := seen.of(idBad)
 		stop = start()
 		waitFor(t, "record not tried after restart", func() bool {
-			return seen.of("after") > 0 || seen.of("bad") >= tried+c.attempts
+			return seen.of(idAfter) > 0 || seen.of(idBad) >= tried+c.attempts
 		})
 		assertHeld()
 
@@ -381,7 +427,7 @@ func runHoldAndShutdownTests(t *testing.T, b *deadLetterBroker, c consumerUnderT
 		})
 		stop()
 		assert.Equal(t, before+1, b.count(t, c.dlq()), ".dlq copies")
-		assert.Equal(t, 1, seen.of("after"))
+		assert.Equal(t, 1, seen.of(idAfter))
 	})
 
 	// The first case stops during the back-off, the second in the last attempt.
@@ -390,7 +436,7 @@ func runHoldAndShutdownTests(t *testing.T, b *deadLetterBroker, c consumerUnderT
 			group := "shutdown-" + strings.ReplaceAll(name, " ", "-")
 			b.skipExisting(t, group, c.source)
 			before := b.count(t, c.dlq())
-			offset := b.produce(t, c.source, 0, c.record("slow"))
+			offset := b.produce(t, c.source, 0, c.record(idSlow))
 
 			ctx, cancel := context.WithCancel(context.Background())
 			var seen calls

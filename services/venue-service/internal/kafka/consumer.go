@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/confluentinc/confluent-kafka-go/v2/kafka"
+	"github.com/google/uuid"
 	"go.uber.org/zap"
 )
 
@@ -42,6 +43,10 @@ type OrderEventData struct {
 	OrderID       string `json:"orderId"`
 	ReservationID string `json:"reservationId"`
 }
+
+// errMalformedID marks a record that no retry can fix. It names the field only,
+// never the value.
+var errMalformedID = errors.New("malformed event: identifier is not a UUID")
 
 // OrderEventHandler is implemented by the service layer to process order events.
 type OrderEventHandler interface {
@@ -96,7 +101,7 @@ func (p *Producer) PublishToDLQ(ctx context.Context, sourceTopic string, key, pa
 	p.log.Error("routing message to DLQ",
 		zap.String("sourceTopic", sourceTopic),
 		zap.String("dlqTopic", dlqTopic),
-		zap.String("key", string(key)),
+		keyField(key),
 		zap.Error(processingErr),
 	)
 
@@ -222,7 +227,8 @@ func (oc *OrderConsumer) Start(ctx context.Context) {
 
 // processWithRetry attempts to handle the message up to maxRetries times with
 // exponential back-off + jitter between attempts. If all retries are exhausted,
-// the raw message is published to the dead-letter topic.
+// or at once for a malformed identifier, the raw message is published to the
+// dead-letter topic.
 func (oc *OrderConsumer) processWithRetry(ctx context.Context, topic string, msg *kafka.Message) error {
 	processCtx, span := startKafkaConsumerSpan(ctx, topic, msg.Headers)
 	defer span.End()
@@ -246,6 +252,9 @@ func (oc *OrderConsumer) processWithRetry(ctx context.Context, topic string, msg
 
 		if err := oc.processMessage(processCtx, topic, msg.Value); err != nil {
 			lastErr = err
+			if errors.Is(err, errMalformedID) {
+				break
+			}
 			continue
 		}
 		return nil // success
@@ -263,9 +272,8 @@ func (oc *OrderConsumer) processWithRetry(ctx context.Context, topic string, msg
 			recordSpanError(span, dlqErr)
 			return fmt.Errorf("publish to DLQ failed (original error: %w): %v", lastErr, dlqErr)
 		}
-		oc.log.Error("message routed to DLQ after exhausting retries",
+		oc.log.Error("message routed to DLQ",
 			zap.String("topic", topic),
-			zap.Int("attempts", maxRetries),
 			zap.Error(lastErr),
 		)
 		return nil // DLQ write succeeded; offset can be committed
@@ -273,6 +281,22 @@ func (oc *OrderConsumer) processWithRetry(ctx context.Context, topic string, msg
 
 	recordSpanError(span, lastErr)
 	return fmt.Errorf("message processing failed after %d attempts (no DLQ producer configured): %w", maxRetries, lastErr)
+}
+
+// isUUID reports whether s is a UUID in the 36-character form order-service
+// writes. uuid.Parse alone also accepts wrappers it does not check.
+func isUUID(s string) bool {
+	_, err := uuid.Parse(s)
+	return len(s) == 36 && err == nil
+}
+
+// keyField logs a record key only when it is an order id: any other key is
+// unvalidated data.
+func keyField(key []byte) zap.Field {
+	if !isUUID(string(key)) {
+		return zap.Skip()
+	}
+	return zap.String("key", string(key))
 }
 
 // exponentialBackoffWithJitter returns a duration using full-jitter exponential back-off.
@@ -301,6 +325,14 @@ func (oc *OrderConsumer) processMessage(ctx context.Context, topic string, value
 	// "data": null decodes without error but names no order at all.
 	if data.OrderID == "" && data.ReservationID == "" {
 		return errors.New("malformed event: orderId and reservationId are both empty")
+	}
+
+	// Both ids are optional here, but one that is present is logged and queried.
+	if data.OrderID != "" && !isUUID(data.OrderID) {
+		return fmt.Errorf("orderId: %w", errMalformedID)
+	}
+	if data.ReservationID != "" && !isUUID(data.ReservationID) {
+		return fmt.Errorf("reservationId: %w", errMalformedID)
 	}
 
 	// Only process events that carry a reservationId — GA orders without a

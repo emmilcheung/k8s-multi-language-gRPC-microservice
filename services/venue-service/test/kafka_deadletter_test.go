@@ -3,12 +3,15 @@ package test
 import (
 	"context"
 	"fmt"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
 	"go.uber.org/zap"
 
 	appkafka "github.com/acme/venue-service/internal/kafka"
+	"github.com/acme/venue-service/internal/repository"
+	"github.com/acme/venue-service/internal/service"
 )
 
 type reservationHandler func(reservationID string) error
@@ -19,6 +22,40 @@ func (h reservationHandler) OnOrderCancelled(_ context.Context, reservationID st
 
 func (h reservationHandler) OnOrderCompleted(_ context.Context, reservationID, _ string) error {
 	return h(reservationID)
+}
+
+// quotingRepo fails as Postgres does on a malformed UUID: the error repeats it.
+type quotingRepo struct {
+	repository.ReservationRepository
+}
+
+func (quotingRepo) ReleaseReservation(_ context.Context, reservationID, _ string) error {
+	return fmt.Errorf("invalid input syntax for type uuid: %q", reservationID)
+}
+
+func (quotingRepo) FinalizeReservation(_ context.Context, reservationID, orderID string) error {
+	return fmt.Errorf("invalid input syntax for type uuid: %q %q", reservationID, orderID)
+}
+
+// markedToService sends records carrying the marker through the real service
+// handler, and the rest to the test's handler.
+type markedToService struct {
+	service *service.VenueService
+	reservationHandler
+}
+
+func (h markedToService) OnOrderCancelled(ctx context.Context, reservationID string) error {
+	if strings.Contains(reservationID, payloadMarker) {
+		return h.service.OnOrderCancelled(ctx, reservationID)
+	}
+	return h.reservationHandler(reservationID)
+}
+
+func (h markedToService) OnOrderCompleted(ctx context.Context, reservationID, orderID string) error {
+	if strings.Contains(reservationID+orderID, payloadMarker) {
+		return h.service.OnOrderCompleted(ctx, reservationID, orderID)
+	}
+	return h.reservationHandler(reservationID)
 }
 
 func TestOrderConsumerDeadLetters(t *testing.T) {
@@ -41,16 +78,20 @@ func TestOrderConsumerDeadLetters(t *testing.T) {
 					`{"specversion":"1.0","time":"` + payloadMarker + `","data":{}}`,
 					`{"specversion":"1.0","data":"` + payloadMarker + `"}`,
 					`{"specversion":"1.0","data":null}`,
+					`{"specversion":"1.0","data":{"orderId":"` + idBad + `","reservationId":"` + payloadMarker + `"}}`,
+					`{"specversion":"1.0","data":{"orderId":"` + payloadMarker + `","reservationId":"` + idBad + `"}}`,
+					`{"specversion":"1.0","data":{"orderId":"` + payloadMarker + `","reservationId":null}}`,
 				},
 				// A general-admission order has no reservation and is not a failure.
-				valid: []string{"good"},
+				valid:       []string{idGood},
+				validValues: []string{`{"specversion":"1.0","data":{"orderId":"` + idGood + `","reservationId":null}}`},
 				start: func(t *testing.T, brokers, group string, log *zap.Logger, handle func(string) error) func(context.Context) {
 					t.Helper()
 					producer, err := appkafka.NewProducer([]string{brokers}, log)
 					require.NoError(t, err)
 					t.Cleanup(producer.Close)
 					consumer, err := appkafka.NewOrderConsumer([]string{brokers}, group,
-						reservationHandler(handle), producer, log)
+						markedToService{service.NewVenueService(quotingRepo{}, nil, log), handle}, producer, log)
 					require.NoError(t, err)
 					return consumer.Start
 				},
