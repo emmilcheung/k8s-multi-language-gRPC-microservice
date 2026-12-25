@@ -1158,6 +1158,33 @@ describe('PaymentsService.processOrderCreatedEvent', () => {
       service.processOrderCreatedEvent({ orderId: 'order-1', userId: 'user-1', amount: 1000 }),
     ).rejects.toThrow('DB connection lost');
   });
+
+  it('processOrderCreatedEvent should keep event fields out of the logs when a query fails', async () => {
+    const service = createService({
+      logger,
+      repo,
+      orderServiceClient,
+      stripe,
+      paymentVaultProvider,
+      config: makeConfig('test_mock'),
+      db: makeDb(),
+    });
+    repo.findByOrderId.mockRejectedValue(
+      new Error('Failed query: select 1\nparams: user-marker-7f3a,918273'),
+    );
+
+    await expect(
+      service.processOrderCreatedEvent({
+        orderId: 'order-1',
+        userId: 'user-marker-7f3a',
+        amount: 918273,
+      }),
+    ).rejects.toThrow('Failed query');
+
+    const logged = JSON.stringify([logger.error.mock.calls, logger.warn.mock.calls]);
+    expect(logged).not.toContain('user-marker-7f3a');
+    expect(logged).not.toContain('918273');
+  });
 });
 
 describe('PaymentsService Stripe webhook idempotency', () => {

@@ -18,6 +18,7 @@ import { eq } from 'drizzle-orm';
 import * as fs from 'fs';
 import * as path from 'path';
 import * as schema from '../src/database/schema';
+import { endPool } from './end-pool';
 import { OutboxRelayService } from '../src/modules/payments/outbox-relay.service';
 import type { PinoLogger } from 'nestjs-pino';
 import type { ConfigService } from '@nestjs/config';
@@ -71,7 +72,7 @@ beforeAll(async () => {
 });
 
 afterAll(async () => {
-  await pool.end();
+  await endPool(pool);
   await pgContainer.stop();
 });
 

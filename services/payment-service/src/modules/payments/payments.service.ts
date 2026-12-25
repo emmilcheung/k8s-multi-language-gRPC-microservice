@@ -17,6 +17,8 @@ import { PaymentsRepository } from './payments.repository';
 import { OrderServiceClient } from './order-service.client';
 import { STRIPE_CLIENT } from './stripe.constants';
 import { buildOutboxRow } from './outbox-row';
+import { safeErrorFields } from '../../common/logging/safe-error';
+import { expiresAtSchema } from '../../kafka/order-events';
 import {
   type Payment,
   type SavedPaymentMethod,
@@ -785,6 +787,7 @@ export class PaymentsService {
     userId: string;
     amount: number;
     currency?: string;
+    expiresAt?: string;
   }): Promise<void> {
     this.logger.info(
       { orderId: event.orderId, mock: this.isMockMode },
@@ -820,6 +823,24 @@ export class PaymentsService {
         return;
       }
 
+      // A replayed or late event can name an order that has since expired or
+      // been cancelled. Once the payment window is over, nothing may be charged.
+      // An expiry that cannot be read is treated as passed.
+      if (
+        event.expiresAt !== undefined &&
+        !(
+          expiresAtSchema.safeParse(event.expiresAt).success &&
+          Date.parse(event.expiresAt) > Date.now()
+        )
+      ) {
+        this.auditInfo('payment.order_created.ignored', {
+          orderId: event.orderId,
+          mode: 'mock',
+          reason: 'order_expired',
+        });
+        return;
+      }
+
       this.auditInfo('payment.order_created.mock_autocomplete', {
         orderId: event.orderId,
         userId: event.userId,
@@ -836,13 +857,15 @@ export class PaymentsService {
         event.currency ?? 'usd',
       );
     } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Unknown error';
       this.auditError('payment.order_created.failed', {
         orderId: event.orderId,
         mode: this.isMockMode ? 'mock' : 'real',
-        ...this.errorAuditDetails(err),
+        ...safeErrorFields(err),
       });
-      this.logger.error({ orderId: event.orderId, err: msg }, 'Failed to process order event');
+      this.logger.error(
+        { orderId: event.orderId, ...safeErrorFields(err) },
+        'Failed to process order event',
+      );
       // Re-throw so the Kafka consumer can route to DLQ
       throw err;
     }

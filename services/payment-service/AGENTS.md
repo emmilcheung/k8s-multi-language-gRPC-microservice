@@ -98,6 +98,11 @@ Same base conventions as all NestJS services — see [auth-service AGENTS.md](..
 - **Idempotency is mandatory.** The same event can be delivered more than once — check whether a payment record already exists for the `orderId` before processing.
 - Commit offsets **after** successful processing (not before).
 - On failure: retry with exponential back-off (max 3 attempts), then route to the topic's DLT (`<topic>.dlq`). Never discard a message silently.
+- If the DLT publish fails, the record stays uncommitted: its partition is paused and the record is fetched again until the DLT accepts it. Never throw out of the batch handler; KafkaJS stops the consumer for good on errors it considers not retriable.
+- A group with no committed offset reads from the earliest retained record, so handlers must be safe to replay.
+- The consumer connects in the background and keeps trying. `/healthz/ready` is 503 until it has joined; liveness does not depend on it.
+- Log `safeErrorFields(err)` for processing failures, not the error message: a failed query's message contains the event's fields.
+- Event fields are validated in `src/kafka/order-events.ts` before anything logs or stores them: ids are UUIDs, `expiresAt` is an ISO 8601 date-time with `Z` or an offset, `reason` is an upper-case code. An invalid record goes to the `.dlq` without retries, and only field names are logged.
 - Separate Kafka polling/offset management from business logic handler functions.
 
 ### Producer (via outbox relay)
