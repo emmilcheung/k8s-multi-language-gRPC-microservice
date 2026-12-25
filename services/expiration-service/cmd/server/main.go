@@ -2,7 +2,6 @@ package main
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"os"
 	"os/signal"
@@ -97,10 +96,9 @@ func main() {
 	consumerCtx, cancelConsumer := context.WithCancel(context.Background())
 	go func() {
 		consumer.Start(consumerCtx, func(ctx context.Context, data appkafka.OrderCreatedData) error {
-			expiresAt, err := time.Parse(time.RFC3339, data.ExpiresAt)
+			expiresAt, err := data.Expiry()
 			if err != nil {
-				// The parse error quotes the value, which must not reach the logs.
-				return errors.New("parse expiresAt: not an RFC 3339 time")
+				return err
 			}
 			return sched.ScheduleExpiration(ctx, data.OrderID, expiresAt)
 		})

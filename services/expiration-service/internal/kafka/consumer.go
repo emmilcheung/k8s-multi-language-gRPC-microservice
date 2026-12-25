@@ -97,7 +97,8 @@ func (c *Consumer) Start(ctx context.Context, handler OrderCreatedHandler) {
 			}
 			c.log.Error("message not dead-lettered, it will be read again",
 				zap.String("topic", TopicOrderCreated),
-				keyField(msg.Key),
+				zap.Int32("partition", msg.TopicPartition.Partition),
+				zap.Int64("offset", int64(msg.TopicPartition.Offset)),
 				zap.Error(err),
 			)
 			held.hold(c.c, msg, c.log)
@@ -131,7 +132,7 @@ func (c *Consumer) processMessage(ctx context.Context, msg *confluent.Message, h
 	if c.producer == nil {
 		return fmt.Errorf("no DLQ producer configured: %w", processErr)
 	}
-	if dlqErr := c.producer.PublishToDLQ(processCtx, TopicOrderCreated, msg.Key, msg.Value, msg.Headers, processErr); dlqErr != nil {
+	if dlqErr := c.producer.PublishToDLQ(processCtx, msg, processErr); dlqErr != nil {
 		recordSpanError(span, dlqErr)
 		return fmt.Errorf("publish to DLQ failed (original error: %w): %v", processErr, dlqErr)
 	}
@@ -159,6 +160,10 @@ func (c *Consumer) handle(ctx, processCtx context.Context, msg *confluent.Messag
 	// The order id is logged and becomes the scheduler's task id.
 	if !isUUID(data.OrderID) {
 		return errors.New("malformed event: orderId is not a UUID")
+	}
+	// Checked here so that a bad date is not retried like a scheduler failure.
+	if _, err := data.Expiry(); err != nil {
+		return err
 	}
 
 	var lastErr error
@@ -193,15 +198,6 @@ func (c *Consumer) handle(ctx, processCtx context.Context, msg *confluent.Messag
 func isUUID(s string) bool {
 	_, err := uuid.Parse(s)
 	return len(s) == 36 && err == nil
-}
-
-// keyField logs a record key only when it is an order id: any other key is
-// unvalidated data.
-func keyField(key []byte) zap.Field {
-	if !isUUID(string(key)) {
-		return zap.Skip()
-	}
-	return zap.String("key", string(key))
 }
 
 // exponentialBackoffWithJitter returns a duration using full-jitter exponential back-off.

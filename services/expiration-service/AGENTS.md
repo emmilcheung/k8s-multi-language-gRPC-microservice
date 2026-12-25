@@ -90,7 +90,7 @@ Same general Go conventions as the Go services — see [ticket-service AGENTS.md
 
 - Topic consumed: `orders.order.created`; consumer group `expiration-service`.
 - Manual commit: only after the expiration is scheduled, or after `orders.order.created.dlq` has accepted the record. See [§04](../../docs/04-asynchronous-messaging.md#consumer-rules).
-- A record whose `orderId` is not a UUID is dead-lettered without retries, and its values are not logged.
+- A record that does not decode, or whose `orderId` is not a UUID or `expiresAt` not a date-time, is dead-lettered without retries, and its values are not logged. Dead-letter logs carry topic, partition and offset, never the key.
 
 ---
 

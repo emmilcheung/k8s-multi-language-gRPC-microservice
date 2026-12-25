@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/stretchr/testify/require"
 	"go.uber.org/zap"
@@ -30,8 +29,11 @@ func TestOrderConsumerDeadLetters(t *testing.T) {
 			`{"specversion":"1.0","data":null}`,
 			`{"specversion":"1.0","data":{"orderId":"` + idBad + `","expiresAt":"` + payloadMarker + `"}}`,
 			string(record(payloadMarker)),
+			`{"specversion":"1.0","data":{"orderId":"` + idBad + `"}}`,
 		},
 		valid: []string{idGood},
+		// Java leaves the seconds out when they are zero.
+		validValues: []string{`{"specversion":"1.0","data":{"orderId":"` + idGood + `","expiresAt":"2026-01-01T10:00Z"}}`},
 		start: func(t *testing.T, brokers, group string, log *zap.Logger, handle func(string) error) func(context.Context) {
 			t.Helper()
 			producer, err := appkafka.NewProducer([]string{brokers}, log)
@@ -43,8 +45,8 @@ func TestOrderConsumerDeadLetters(t *testing.T) {
 			return func(ctx context.Context) {
 				consumer.Start(ctx, func(_ context.Context, data appkafka.OrderCreatedData) error {
 					// As in cmd/server: an unparsable expiry fails the record.
-					if _, err := time.Parse(time.RFC3339, data.ExpiresAt); err != nil {
-						return fmt.Errorf("parse expiresAt: not an RFC 3339 time")
+					if _, err := data.Expiry(); err != nil {
+						return err
 					}
 					// As a scheduler or database error would, quote the id.
 					if strings.Contains(data.OrderID, payloadMarker) {

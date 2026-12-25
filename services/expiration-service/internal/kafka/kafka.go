@@ -3,6 +3,7 @@ package kafka
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"time"
 
@@ -37,6 +38,18 @@ type OrderCreatedData struct {
 	TicketPrice float64 `json:"ticketPrice"`
 	ExpiresAt   string  `json:"expiresAt"` // ISO-8601
 	Version     int     `json:"version"`
+}
+
+// Expiry reads expiresAt, which order-service writes with Java's
+// OffsetDateTime.toString(): that omits the seconds when they are zero.
+func (d OrderCreatedData) Expiry() (time.Time, error) {
+	for _, layout := range []string{time.RFC3339, "2006-01-02T15:04Z07:00"} {
+		if at, err := time.Parse(layout, d.ExpiresAt); err == nil {
+			return at, nil
+		}
+	}
+	// The parse error quotes the value, which must not reach the logs.
+	return time.Time{}, errors.New("malformed event: expiresAt is not an ISO 8601 date-time")
 }
 
 // ExpirationCompleteData is the domain payload of the expiration.order.expiration_complete event.
@@ -151,7 +164,8 @@ func (p *Producer) PublishExpirationComplete(ctx context.Context, orderID string
 
 // PublishToDLQ routes a failed raw Kafka message to <sourceTopic>.dlq.
 // Headers carry the source topic and the error that caused the failure for observability.
-func (p *Producer) PublishToDLQ(ctx context.Context, sourceTopic string, key, payload []byte, sourceHeaders []confluent.Header, processingErr error) error {
+func (p *Producer) PublishToDLQ(ctx context.Context, source *confluent.Message, processingErr error) error {
+	sourceTopic := *source.TopicPartition.Topic
 	dlqTopic := sourceTopic + ".dlq"
 	spanCtx, span, _ := startKafkaProducerSpan(ctx, dlqTopic)
 	defer span.End()
@@ -159,11 +173,12 @@ func (p *Producer) PublishToDLQ(ctx context.Context, sourceTopic string, key, pa
 	p.log.Error("routing message to DLQ",
 		zap.String("sourceTopic", sourceTopic),
 		zap.String("dlqTopic", dlqTopic),
-		keyField(key),
+		zap.Int32("partition", source.TopicPartition.Partition),
+		zap.Int64("offset", int64(source.TopicPartition.Offset)),
 		zap.Error(processingErr),
 	)
 
-	headers := append([]confluent.Header{}, sourceHeaders...)
+	headers := append([]confluent.Header{}, source.Headers...)
 	headers = append(headers,
 		confluent.Header{Key: "x-dlq-source-topic", Value: []byte(sourceTopic)},
 		confluent.Header{Key: "x-dlq-error", Value: []byte(processingErr.Error())},
@@ -173,8 +188,8 @@ func (p *Producer) PublishToDLQ(ctx context.Context, sourceTopic string, key, pa
 	deliveryChan := make(chan confluent.Event, 1)
 	err := p.p.Produce(&confluent.Message{
 		TopicPartition: confluent.TopicPartition{Topic: &dlqTopic, Partition: confluent.PartitionAny},
-		Key:            key,
-		Value:          payload,
+		Key:            source.Key,
+		Value:          source.Value,
 		Headers:        headers,
 	}, deliveryChan)
 	if err != nil {
