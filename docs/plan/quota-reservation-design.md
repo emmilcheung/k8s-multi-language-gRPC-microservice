@@ -292,14 +292,26 @@ safe. A new entry is first checked 2 minutes after it was created. An entry foun
 live is checked again 1 minute later, i.e. in every pass.
 
 Latency: a stranded entry is removed by the first pass after its first check
-becomes due, so within about **one reconcile interval plus 2 minutes** (5 + 2
-minutes by default) however often it was seen live before. Work per pass is
-bounded: 1,000 entries per ticket and 10,000 per pass. If a ticket has more live
-entries than that, each pass checks the entries that were checked longest ago, so
-a stranded entry is found within `ceil(live entries of the ticket / 1,000)` passes
-(and the same with 10,000 across all tickets). A pass that runs out of budget
-continues with the next ticket in the following pass; if that ticket no longer
-exists it starts again from the first one.
+becomes due, however often it was seen live before. When every tick leads to a
+pass that is **one reconcile interval plus 2 minutes** (5 + 2 minutes by
+default). The pass only runs on the replica that wins the leader lease, which
+lasts one interval and is not released after a successful pass (unchanged from
+main). A tick that arrives just before the lease expires finds it held, so a
+pass can be missed, and when the leader crashes mid-pass the next pass waits for
+the lease to expire. The bound that includes a missed tick or a leader change is
+therefore **two reconcile intervals plus 2 minutes** (12 minutes by default);
+each further missed tick adds one interval.
+
+Work per pass is bounded: the index members read (including ones whose entry is
+already gone, which are dropped as they are found) count against 1,000 per
+ticket and 10,000 per pass. Whether another batch is read depends on how many
+members the last batch read, not on how many still had an entry. If a ticket has
+more live entries than that, each pass checks the entries that were checked
+longest ago, so a stranded entry is found within `ceil(live entries of the
+ticket / 1,000)` passes (and the same with 10,000 across all tickets). A pass
+that runs out of budget stores the ticket it stopped at in Redis, so the next
+pass continues there whichever replica leads it; if that ticket no longer exists
+it starts again from the first one.
 
 Losing one Redis key (the keys have no TTL, but Redis can lose data on a
 failover or a flush) is handled without manual action:
@@ -308,7 +320,7 @@ failover or a flush) is handled without manual action:
 |---|---|
 | availability | reserve answers "reseed required" and reseeds from MongoDB; the pass recomputes it |
 | a buyer's hash | those holds are forgotten: the count drops to what is left (never above), index members without an entry are dropped when found, and a later release of a forgotten hold removes nothing and lowers nothing else; the pass recomputes availability |
-| the index | the entries stay and count, but are not checked until the buyer's next attempt (accepted or **refused**) puts the members back; they are then checked about one reconcile interval plus 2 minutes later |
+| the index | the entries stay and count, but are not checked until the buyer's next attempt (accepted or **refused**) puts the members back; they are then checked within the latency bound above |
 
 What a buyer can do while their entries are lost: after their hash is lost they
 can reserve up to the cap again, so for a while they may hold more than the cap
