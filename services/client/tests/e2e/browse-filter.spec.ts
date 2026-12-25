@@ -4,10 +4,14 @@ import { signup, uniqueEmail, createTicketViaApi } from "./_helpers/flows";
 test.describe("browse filter", () => {
   test.setTimeout(60_000);
 
-  // Generate unique tag per test run to avoid collisions with other tests
-  const tag = uniqueEmail("browse-tag").split("@")[0];
+  // Each seeding gets its own tag. Playwright can run beforeAll again in the same
+  // worker process, and a tag fixed at file load would then name two sets of
+  // tickets, so every title would match two cards.
+  let tag: string;
 
   test.beforeAll(async ({ browser }) => {
+    tag = uniqueEmail("browse-tag").split("@")[0];
+
     // Sign up and create test tickets
     const context = await browser.newContext();
     const page = await context.newPage();
@@ -102,10 +106,10 @@ test.describe("browse filter", () => {
     });
 
     // Comedy ($15) and Concert-B ($22) should be visible
-    await expect(page.getByText(`Comedy-${tag}`)).toBeVisible({
+    await expect(page.getByRole("heading", { name: `Comedy-${tag}` })).toBeVisible({
       timeout: 5000,
     });
-    await expect(page.getByText(`Concert-${tag}-B`)).toBeVisible({
+    await expect(page.getByRole("heading", { name: `Concert-${tag}-B` })).toBeVisible({
       timeout: 5000,
     });
 
