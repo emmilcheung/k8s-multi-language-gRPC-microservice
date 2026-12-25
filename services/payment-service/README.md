@@ -105,7 +105,7 @@ Liveness probe — returns `200` if the process is running.
 
 ### `GET /healthz/ready`
 
-Readiness probe — returns `200` when PostgreSQL and Kafka are reachable, `503` otherwise.
+Readiness probe — returns `200` when PostgreSQL and Kafka are reachable, `503` otherwise. Kafka counts as unreachable if it has not answered in 5 seconds.
 
 ### `GET /metrics`
 
@@ -165,7 +165,21 @@ The consumer and the outbox relay connect in the background and keep trying whil
 
 ## Shutdown
 
-On `SIGTERM` or `SIGINT` the service lets running requests and the record, refund or outbox row in progress finish, stops the consumer and the relay, closes Postgres last and exits `0`. After 25 seconds it gives up and exits `1`, inside the chart's 30 second grace period.
+On `SIGTERM` or `SIGINT` the service lets running requests, the database and payment provider work of the record or refund in progress finish, stops the consumer and the relay, closes Postgres last and exits `0`.
+
+Kafka gets limited time, so a broker that is silent or gone does not hold the exit:
+
+| Wait | Limit at shutdown |
+|---|---|
+| A send (outbox row or `.dlq`) or a connect already under way | 3 s |
+| Consumer disconnect | 7 s |
+| Producer disconnect | 2 s |
+
+A send that is given up leaves the outbox row unpublished, or the record uncommitted. It is sent again later and may then arrive twice. A consumer disconnect that is given up leaves its group member behind until the session expires (30 s), which delays the next instance's join.
+
+After 25 seconds the service gives up and exits `1`, inside the chart's 30 second grace period. Database, provider or request work that hangs can still cause this.
+
+Signals that arrive while the modules are still loading (about the first second) or during the migration step are ignored; the pod is then killed at the end of the grace period.
 
 ### Produced topics (planned)
 

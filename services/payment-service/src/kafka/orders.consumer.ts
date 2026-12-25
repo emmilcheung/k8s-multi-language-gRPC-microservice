@@ -7,6 +7,13 @@ import { PaymentsService } from '../modules/payments/payments.service';
 import { withKafkaConsumerSpan, withKafkaProducerSpan } from './trace-context';
 import { buildKafkaClientOptions } from './kafka.config';
 import { isAnyBrokerReachable } from './broker-probe';
+import {
+  AbandonedCallError,
+  CONSUMER_DISCONNECT_SHUTDOWN_MS,
+  KAFKA_CALL_SHUTDOWN_MS,
+  PRODUCER_DISCONNECT_SHUTDOWN_MS,
+  within,
+} from './bounded-wait';
 import { OrdersConsumerStatus } from './consumer-status';
 import { safeErrorFields } from '../common/logging/safe-error';
 import { orderCreatedSchema, orderUnfulfillableSchema } from './order-events';
@@ -32,6 +39,8 @@ export class OrdersConsumer implements OnModuleInit, OnModuleDestroy {
   /** Aborted on shutdown; cuts short every wait. */
   private readonly shutdown = new AbortController();
   private readonly resumeTimers = new Set<NodeJS.Timeout>();
+  /** The record in progress, if any. */
+  private record: Promise<unknown> = Promise.resolve();
 
   constructor(
     @InjectPinoLogger(OrdersConsumer.name)
@@ -55,7 +64,16 @@ export class OrdersConsumer implements OnModuleInit, OnModuleDestroy {
     this.shutdown.abort();
     for (const timer of this.resumeTimers) clearTimeout(timer);
     this.resumeTimers.clear();
-    await this.connecting;
+    // Database and provider work finishes however long it takes; no further
+    // record starts. Only the waits for Kafka are limited.
+    await this.record.catch(() => undefined);
+    try {
+      // Joining the group can wait for a dead member's session to expire.
+      await within(this.connecting, KAFKA_CALL_SHUTDOWN_MS);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      this.logger.warn({ err: msg }, 'Not waiting for the Kafka consumer to start any longer');
+    }
     await this.disconnect();
     this.status.markStopped();
   }
@@ -129,15 +147,23 @@ export class OrdersConsumer implements OnModuleInit, OnModuleDestroy {
     const { consumer, producer } = this;
     this.consumer = null;
     this.producer = null;
-    try {
-      await consumer?.disconnect();
-    } catch {
-      /* ignore if never connected */
+    if (consumer) {
+      await this.leave(consumer.disconnect(), CONSUMER_DISCONNECT_SHUTDOWN_MS, 'consumer');
     }
+    if (producer) {
+      await this.leave(producer.disconnect(), PRODUCER_DISCONNECT_SHUTDOWN_MS, 'producer');
+    }
+  }
+
+  /** Waited for in full while the service runs; the limit only counts at shutdown. */
+  private async leave(work: Promise<void>, ms: number, client: string): Promise<void> {
     try {
-      await producer?.disconnect();
-    } catch {
-      /* ignore if never connected */
+      await within(work, ms, this.shutdown.signal);
+    } catch (err) {
+      // Otherwise it never connected. The broker drops a silent member by itself.
+      if (err instanceof AbandonedCallError) {
+        this.logger.warn({ client, err: err.message }, 'Kafka disconnect given up');
+      }
     }
   }
 
@@ -163,7 +189,9 @@ export class OrdersConsumer implements OnModuleInit, OnModuleDestroy {
       for (const message of payload.batch.messages) {
         if (!payload.isRunning() || payload.isStale() || this.stopping) return;
 
-        if (!(await this.handleMessage(topic, message))) {
+        const handled = this.handleMessage(topic, message);
+        this.record = handled;
+        if (!(await handled)) {
           if (!this.stopping) {
             this.logger.error(
               { topic, partition, offset: message.offset, retryInMs: DLQ_REDELIVERY_DELAY_MS },
@@ -277,7 +305,7 @@ export class OrdersConsumer implements OnModuleInit, OnModuleDestroy {
     try {
       await withKafkaProducerSpan(`kafka publish ${dlqTopic}`, undefined, async (headers) => {
         if (!this.producer) throw new Error('Kafka producer is not connected');
-        await this.producer.send({
+        const sent = this.producer.send({
           topic: dlqTopic,
           messages: [
             {
@@ -287,6 +315,8 @@ export class OrdersConsumer implements OnModuleInit, OnModuleDestroy {
             },
           ],
         });
+        // Given up at shutdown: the record stays uncommitted and comes again.
+        await within(sent, KAFKA_CALL_SHUTDOWN_MS, this.shutdown.signal);
       });
       return true;
     } catch (err) {

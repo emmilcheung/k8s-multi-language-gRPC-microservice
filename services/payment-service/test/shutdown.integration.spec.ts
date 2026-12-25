@@ -127,7 +127,7 @@ async function startService(): Promise<Service> {
   return service;
 }
 
-/** Sends SIGTERM and expects exit 0 within the chart's grace period. */
+/** After a signal, expects exit 0 within the chart's grace period. */
 async function expectCleanExit(running: Service): Promise<void> {
   const exit = await Promise.race([
     running.exited,
@@ -259,6 +259,8 @@ describe('payment-service process', () => {
       expect(await response).toBe(200);
       expect(await query).toEqual({ data: { payment: null } });
       await expectCleanExit(running);
+      // With a healthy broker the group is left properly.
+      expect(running.output()).not.toContain('abandoned');
     } finally {
       await lock.end();
       await producer.disconnect();
@@ -272,6 +274,62 @@ describe('payment-service process', () => {
     const [offsets] = await admin.fetchOffsets({ groupId: 'payment-service', topics: [TOPIC] });
     await admin.disconnect();
     expect(offsets.partitions.map((p) => p.offset)).toEqual(['1']);
+  }, 180_000);
+
+  it('should exit 0 on SIGINT', async () => {
+    const running = await startService();
+
+    running.process.kill('SIGINT');
+
+    await expectCleanExit(running);
+    expect(running.output()).toContain('SIGINT received');
+  });
+
+  it('should exit 0 and keep the row when the broker stops answering', async () => {
+    await startKafka();
+    const running = await startService();
+    await until('readiness', () => ready(running));
+    execFileSync('docker', ['pause', kafkaContainer!.getId()]);
+    try {
+      const id = await insertOutboxRow();
+      // Long enough for the relay to be in the middle of sending it.
+      await new Promise((resolve) => setTimeout(resolve, 1500));
+
+      running.process.kill('SIGTERM');
+
+      await expectCleanExit(running);
+      expect(await published(id)).toBe(false);
+      await db.query('DELETE FROM outbox WHERE id = $1', [id]);
+    } finally {
+      execFileSync('docker', ['unpause', kafkaContainer!.getId()]);
+    }
+  }, 180_000);
+
+  it('should exit 0 on SIGTERM while waiting to join a group with a dead member', async () => {
+    await startKafka();
+    const dead = await startService();
+    await until('readiness', () => ready(dead));
+    dead.process.kill('SIGKILL');
+    await dead.exited;
+    const running = await startService();
+    const admin = kafkaClient().admin();
+    await admin.connect();
+    // The broker waits for the dead member until its session expires.
+    await until('the join to be waiting', async () => {
+      const { groups } = await admin.describeGroups(['payment-service']);
+      return groups[0]?.state === 'PreparingRebalance';
+    });
+
+    running.process.kill('SIGTERM');
+
+    await expectCleanExit(running);
+    // Both members have to expire before a later instance can join.
+    await until(
+      'the group to empty',
+      async () => (await admin.describeGroups(['payment-service'])).groups[0]?.state === 'Empty',
+      90_000,
+    );
+    await admin.disconnect();
   }, 180_000);
 
   it('should exit 0 on SIGTERM when the broker has gone away', async () => {

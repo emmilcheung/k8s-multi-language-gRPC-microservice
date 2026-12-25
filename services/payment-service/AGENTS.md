@@ -109,6 +109,7 @@ Same base conventions as all NestJS services — see [auth-service AGENTS.md](..
 ### Shutdown
 
 - Anything that uses Postgres or Kafka in the background stops in `onModuleDestroy` and waits for its work in progress. The pool closes in `onApplicationShutdown`, after the HTTP server.
+- Every wait for Kafka on the way down is limited with `within` (`kafka/bounded-wait.ts`), because KafkaJS retries far past the grace period. Never wrap database or payment provider work in it. A given-up send leaves its row unpublished or its record uncommitted.
 
 ### Producer (via outbox relay)
 

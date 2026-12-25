@@ -11,6 +11,11 @@ import { outbox } from '../../database/schema';
 import { withKafkaProducerSpan } from '../../kafka/trace-context';
 import { buildKafkaClientOptions } from '../../kafka/kafka.config';
 import { isAnyBrokerReachable } from '../../kafka/broker-probe';
+import {
+  KAFKA_CALL_SHUTDOWN_MS,
+  PRODUCER_DISCONNECT_SHUTDOWN_MS,
+  within,
+} from '../../kafka/bounded-wait';
 
 const RELAY_BATCH_SIZE = 50;
 
@@ -62,15 +67,30 @@ export class OutboxRelayService implements OnModuleInit, OnModuleDestroy {
     this.connecting = this.connectUntilStarted();
   }
 
-  /** Lets the row in progress finish before the producer and the database close. */
+  /**
+   * Ends every transaction before the database closes. Kafka gets a limited time:
+   * a row whose send is given up stays unpublished.
+   */
   async onModuleDestroy() {
     this.shutdown.abort();
-    await this.connecting;
+    await this.awaitKafka(this.connecting, KAFKA_CALL_SHUTDOWN_MS, 'connect');
+    // Database work finishes normally; the sends inside it are bounded.
     await Promise.all(this.inFlight);
+    if (this.producer) {
+      await this.awaitKafka(
+        this.producer.disconnect(),
+        PRODUCER_DISCONNECT_SHUTDOWN_MS,
+        'disconnect',
+      );
+    }
+  }
+
+  private async awaitKafka(work: Promise<void>, ms: number, call: string): Promise<void> {
     try {
-      await this.producer?.disconnect();
-    } catch {
-      /* ignore */
+      await within(work, ms);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      this.logger.warn({ call, err: msg }, 'Outbox relay: not waiting for Kafka any longer');
     }
   }
 
@@ -150,7 +170,9 @@ export class OutboxRelayService implements OnModuleInit, OnModuleDestroy {
    * On a publish failure the loop stops and commits the rows already marked, rather
    * than rolling the whole batch back: the failed row and everything after it stay
    * unpublished and are retried on the next tick. Consumers must still be idempotent
-   * (at-least-once), but this avoids needlessly re-publishing rows that already
+   * (at-least-once). That includes a send given up at shutdown, which may still
+   * reach Kafka: order-service, the consumer of these topics, changes an order
+   * only from a state that allows it, so a second copy does nothing. This avoids needlessly re-publishing rows that already
    * succeeded in this batch.
    *
    * Stopping — rather than skipping the failed row and continuing — is what preserves
@@ -186,7 +208,7 @@ export class OutboxRelayService implements OnModuleInit, OnModuleDestroy {
               `kafka publish ${row.topic}`,
               row.traceHeaders,
               async (headers) => {
-                await this.producer!.send({
+                const sent = this.producer!.send({
                   topic: row.topic,
                   messages: [
                     {
@@ -196,6 +218,7 @@ export class OutboxRelayService implements OnModuleInit, OnModuleDestroy {
                     },
                   ],
                 });
+                await within(sent, KAFKA_CALL_SHUTDOWN_MS, this.shutdown.signal);
               },
             );
           } catch (err) {
