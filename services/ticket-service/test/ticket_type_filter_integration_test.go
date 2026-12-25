@@ -1,4 +1,6 @@
-// Tests the ticketType filter of ticketsConnection against a real MongoDB.
+//go:build integration
+
+// Tests ticketsConnection paging and its ticketType filter against a real MongoDB.
 package integration_test
 
 import (
@@ -59,4 +61,41 @@ func TestTicketsConnection_TicketTypeFilterPagesThroughMatchingTickets(t *testin
 
 	assert.Equal(t, []string{"type SEATED_MANUAL", "type SEATED_AUTO"}, titles(graph.TicketTypeSeated))
 	assert.Equal(t, []string{"type ", "type GA"}, titles(graph.TicketTypeGeneralAdmission))
+}
+
+func TestTicketsConnection_LargestPageReturnsTheRequestedSize(t *testing.T) {
+	ctx := context.Background()
+	mongoContainer, err := tcmongo.Run(ctx, "mongo:7")
+	require.NoError(t, err)
+	defer func() { _ = mongoContainer.Terminate(ctx) }()
+	mongoURI, err := mongoContainer.ConnectionString(ctx)
+	require.NoError(t, err)
+	repo, err := repository.NewMongoTicketRepository(ctx, mongoURI, dbName(t.Name()))
+	require.NoError(t, err)
+	defer func() { _ = repo.Close(ctx) }()
+
+	const total = 105
+	for range total {
+		require.NoError(t, repo.Create(ctx, &repository.Ticket{
+			Title: "show", Price: "10.00", UserID: "user-1", Quota: 5, TicketType: "GA",
+		}))
+	}
+	svc := service.NewTicketService(repo, &noopPublisher{}, zap.NewNop(), &stubVenueClient{}, &stubSavedEventRepo{})
+	query := (&graph.Resolver{TicketService: svc}).Query()
+
+	first := 100
+	page, err := query.TicketsConnection(ctx, nil, &first, nil)
+	require.NoError(t, err)
+	require.Len(t, page.Edges, 100)
+	assert.True(t, page.PageInfo.HasNextPage)
+
+	rest, err := query.TicketsConnection(ctx, nil, &first, page.PageInfo.EndCursor)
+	require.NoError(t, err)
+	assert.False(t, rest.PageInfo.HasNextPage)
+
+	seen := map[string]bool{}
+	for _, edge := range append(page.Edges, rest.Edges...) {
+		seen[edge.Node.ID] = true
+	}
+	assert.Len(t, seen, total)
 }

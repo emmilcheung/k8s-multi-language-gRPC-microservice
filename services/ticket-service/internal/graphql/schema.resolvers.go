@@ -9,9 +9,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"time"
 
 	"github.com/acme/ticket-service/internal/repository"
+	"github.com/acme/ticket-service/internal/search"
 	"github.com/acme/ticket-service/internal/service"
 	"go.uber.org/zap"
 )
@@ -204,6 +206,12 @@ func (r *queryResolver) TicketsConnection(ctx context.Context, filter *TicketFil
 		afterCursor := cursorIn
 		var endCursor string
 		exhausted := false
+		// unreadMatch records that the page filled while the current batch still
+		// held a match, which the next page must be able to reach.
+		unreadMatch := false
+		matches := func(res search.Result) bool {
+			return filter.TicketType == nil || gqlTicketType(res.Ticket.TicketType) == *filter.TicketType
+		}
 
 		var iter int
 		for iter = 0; len(pageItems) < limit && iter < maxRefill; iter++ {
@@ -227,11 +235,12 @@ func (r *queryResolver) TicketsConnection(ctx context.Context, filter *TicketFil
 			if batchNextCursor != "" {
 				afterCursor = batchNextCursor
 			}
-			for _, res := range results {
-				if filter.TicketType == nil || gqlTicketType(res.Ticket.TicketType) == *filter.TicketType {
+			for i, res := range results {
+				if matches(res) {
 					pageItems = append(pageItems, pageItem{gql: mapTicketToGQL(res.Ticket), cursor: res.Cursor})
 					endCursor = res.Cursor
 					if len(pageItems) == limit {
+						unreadMatch = slices.ContainsFunc(results[i+1:], matches)
 						break
 					}
 				}
@@ -250,13 +259,13 @@ func (r *queryResolver) TicketsConnection(ctx context.Context, filter *TicketFil
 		for i, item := range pageItems {
 			edges[i] = &TicketEdge{Node: item.gql, Cursor: item.cursor}
 		}
-		// hasNextPage = !exhausted (exhausted means the index returned fewer
-		// raw hits than the page size, so nothing more to fetch). If maxRefill was
-		// hit before filling the page, exhausted is still false — correctly signals
-		// more results exist. When the page is empty but !exhausted, use afterCursor
-		// (which is now the last raw hit's cursor) as endCursor so the client
+		// More results exist if the index has more hits (exhausted means it
+		// returned fewer raw hits than the page size; it stays false when
+		// maxRefill stops the loop early) or if the last batch still holds a
+		// match that did not fit. When the page is empty but the index has more,
+		// use afterCursor (the last raw hit's cursor) as endCursor so the client
 		// advances past the stalled block rather than re-requesting the same page.
-		hasNextPage := !exhausted
+		hasNextPage := !exhausted || unreadMatch
 		if endCursor == "" && hasNextPage && afterCursor != "" {
 			endCursor = afterCursor
 		}

@@ -833,6 +833,10 @@ func (r *MongoTicketRepository) FindByIDs(ctx context.Context, ids []string) ([]
 	return out, nil
 }
 
+// maxFindLimit is the most rows FindAll returns: the largest public page (100)
+// plus the one extra row callers read to learn whether another page follows.
+const maxFindLimit = 101
+
 // FindAll returns a page of tickets ordered by createdAt descending (newest first).
 // p.After is a compound cursor "<createdAtUnixMilli>:<id>" from the last ticket seen.
 // p.Limit caps results (max 100, default 20).
@@ -842,9 +846,10 @@ func (r *MongoTicketRepository) FindAll(ctx context.Context, p PaginationParams)
 	defer cancel()
 
 	limit := p.Limit
-	if limit <= 0 || limit > 100 {
+	if limit <= 0 {
 		limit = 20
 	}
+	limit = min(limit, maxFindLimit)
 
 	filter := bson.M{}
 	if p.After != "" {
