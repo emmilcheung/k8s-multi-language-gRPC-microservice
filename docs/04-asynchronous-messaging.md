@@ -82,4 +82,7 @@ Reference implementations: `order-service` (JPA native query), `payment-service`
 - Use consumer group IDs named after the service: `order-service`, `notification-service`.
 - Commit offsets **after** successful processing, not before.
 - On processing failure: retry with back-off (exponential, max 3 attempts), then route to a **Dead Letter Topic** (`<original-topic>.dlq`). Never silently discard a message.
+- Dead-letter topics are provisioned in `infra/helm/files/topics.yaml` (managed Kafka does not auto-create topics) and have fewer partitions than their source, so a consumer must not publish to the source partition number: publish to `<topic>.dlq` with no fixed partition (key-hashed) and keep the original topic, partition and offset in the `kafka_dlt-original-*` headers. order-service does this in `KafkaConfig`.
+- If publishing to the `.dlq` fails, do not skip the record. order-service redelivers it and repeats the retry cycle until the `.dlq` accepts it, so the partition stalls (consumer lag, repeated error logs) instead of losing the event.
+- order-service used to dead-letter to `<topic>-dlt`. Records already in a `-dlt` topic (only possible where the broker auto-creates topics, e.g. local compose) are not read or moved by any service; read them with a console consumer and replay or delete them by hand, then delete the topic. Nothing new is written there.
 - Do not mix business logic with offset management — separate the Kafka polling loop from the handler function.

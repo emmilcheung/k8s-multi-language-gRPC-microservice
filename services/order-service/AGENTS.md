@@ -105,7 +105,7 @@ src/
 - Consumer group: `order-service`.
 - **Idempotent handlers** — the same message may arrive more than once. Check for existing state before processing.
 - Commit offsets after successful processing.
-- On failure: retry with back-off (Spring Kafka `RetryTemplate`), then route to DLT. Never silently discard.
+- On failure: retry with back-off (Spring Kafka `RetryTemplate`), then route to `<original-topic>.dlq` (`KafkaConfig`; topics provisioned in `infra/helm/files/topics.yaml`). If the .dlq publish itself fails the record is not skipped: the consumer redelivers it and retries the cycle until the .dlq accepts it. Never silently discard.
 
 ### Producer (via transactional outbox)
 
