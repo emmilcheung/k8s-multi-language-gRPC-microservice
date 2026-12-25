@@ -26,6 +26,7 @@ type AttendanceService interface {
 	GetAdmissionPassForBuyer(ctx context.Context, ticketID string, orderID *string, buyerUserID string) (*repository.AdmissionCredential, error)
 	// GetAdmissionPassByCredentialID returns a credential looked up by its primary key.
 	// Used by the Apollo Federation entity resolver, which receives the credential ID.
+	ListAdmissionPasses(ctx context.Context, ticketID string, orderID *string, buyerUserID string) (*HeldPasses, error)
 	GetAdmissionPassByCredentialID(ctx context.Context, credentialID string) (*repository.AdmissionCredential, error)
 	// GetAttendancePolicy returns the attendance policy for an event.
 	GetAttendancePolicy(ctx context.Context, eventID string) (*repository.AttendancePolicy, error)

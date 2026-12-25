@@ -153,6 +153,11 @@ type CredentialRepository interface {
 	FindByTicketID(ctx context.Context, ticketID string) (*AdmissionCredential, error)
 	FindByTicketAndBuyer(ctx context.Context, ticketID, buyerUserID string) (*AdmissionCredential, error)
 	FindByTicketAndOrder(ctx context.Context, ticketID, orderID string) (*AdmissionCredential, error)
+	// ListForHolder returns every credential of the orders in question, including
+	// those other users now hold, so each pass can be numbered within its order.
+	// With orderID it covers that order; without, every order in which
+	// buyerUserID holds a pass for the ticket. Callers must filter by holder.
+	ListForHolder(ctx context.Context, ticketID string, orderID *string, buyerUserID string) ([]*AdmissionCredential, error)
 	// FindByIssuanceKey returns the credential for the given idempotency key.
 	// Returns ErrNotFound if no credential exists for the key.
 	FindByIssuanceKey(ctx context.Context, issuanceKey string) (*AdmissionCredential, error)

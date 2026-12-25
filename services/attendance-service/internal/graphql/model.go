@@ -54,6 +54,23 @@ type EventCheckin struct {
 	Source      CheckinSource `json:"source"`
 }
 
+// One pass the signed-in user holds.
+type HeldAdmissionPass struct {
+	Pass *AdmissionPass `json:"pass"`
+	// 1-based position among all passes of the order; stable when others are transferred.
+	Number int `json:"number"`
+	// Set for seated orders.
+	SeatID *string `json:"seatId,omitempty"`
+}
+
+type HeldAdmissionPasses struct {
+	Passes []*HeldAdmissionPass `json:"passes"`
+	// Passes issued so far for the covered orders, whoever holds them now.
+	IssuedCount int `json:"issuedCount"`
+	// True when the order has passes and the signed-in user holds none of them.
+	NotHeld bool `json:"notHeld"`
+}
+
 type Mutation struct {
 }
 

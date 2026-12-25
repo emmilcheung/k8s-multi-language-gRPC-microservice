@@ -142,6 +142,10 @@ func (r *credRepoDouble) FindByTicketAndBuyer(_ context.Context, _, _ string) (*
 	return nil, repository.ErrNotFound
 }
 
+func (r *credRepoDouble) ListForHolder(_ context.Context, _ string, _ *string, _ string) ([]*repository.AdmissionCredential, error) {
+	return nil, nil
+}
+
 func (r *credRepoDouble) FindByTicketAndOrder(_ context.Context, _, _ string) (*repository.AdmissionCredential, error) {
 	return nil, repository.ErrNotFound
 }

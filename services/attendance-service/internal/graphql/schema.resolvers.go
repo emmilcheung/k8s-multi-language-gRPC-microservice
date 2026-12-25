@@ -332,6 +332,37 @@ func (r *queryResolver) AdmissionPass(ctx context.Context, ticketID string, orde
 	return mapCredentialToGQL(cred, transfer), nil
 }
 
+// AdmissionPasses is the resolver for the admissionPasses field.
+func (r *queryResolver) AdmissionPasses(ctx context.Context, ticketID string, orderID *string) (*HeldAdmissionPasses, error) {
+	buyerID := userIDFromContext(ctx)
+	if buyerID == "" {
+		return nil, fmt.Errorf("unauthorized: buyer identity required")
+	}
+	held, err := r.Svc.ListAdmissionPasses(ctx, ticketID, orderID, buyerID)
+	if err != nil {
+		if errors.Is(err, repository.ErrNotFound) {
+			return nil, fmt.Errorf("not found: admission passes")
+		}
+		return nil, err
+	}
+	result := &HeldAdmissionPasses{
+		Passes:      make([]*HeldAdmissionPass, 0, len(held.Passes)),
+		IssuedCount: held.IssuedCount,
+		NotHeld:     held.NotHeld,
+	}
+	for _, p := range held.Passes {
+		// A failed transfer lookup must not show a pending pass as free to send.
+		transfer, err := r.Svc.FindLatestTransferByCredentialID(ctx, p.Credential.ID)
+		if err != nil && !errors.Is(err, repository.ErrNotFound) {
+			return nil, err
+		}
+		result.Passes = append(result.Passes, &HeldAdmissionPass{
+			Pass: mapCredentialToGQL(p.Credential, transfer), Number: p.Number, SeatID: p.SeatID,
+		})
+	}
+	return result, nil
+}
+
 // AttendancePolicy is the resolver for the attendancePolicy field.
 func (r *queryResolver) AttendancePolicy(ctx context.Context, eventID string) (*AttendancePolicy, error) {
 	organizerID := userIDFromContext(ctx)

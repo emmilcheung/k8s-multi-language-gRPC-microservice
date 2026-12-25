@@ -32,6 +32,10 @@ func (s *stubCredentialRepo) FindByTicketAndBuyer(_ context.Context, _, _ string
 	return s.credential, s.err
 }
 
+func (s *stubCredentialRepo) ListForHolder(_ context.Context, _ string, _ *string, _ string) ([]*repository.AdmissionCredential, error) {
+	return nil, nil
+}
+
 func (s *stubCredentialRepo) FindByTicketAndOrder(_ context.Context, _, _ string) (*repository.AdmissionCredential, error) {
 	return s.credential, s.err
 }

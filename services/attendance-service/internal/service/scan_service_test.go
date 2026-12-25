@@ -33,6 +33,10 @@ func (d *scanCredRepoDouble) FindByTicketAndBuyer(_ context.Context, _, _ string
 	}
 	return nil, repository.ErrNotFound
 }
+func (d *scanCredRepoDouble) ListForHolder(_ context.Context, _ string, _ *string, _ string) ([]*repository.AdmissionCredential, error) {
+	return nil, nil
+}
+
 func (d *scanCredRepoDouble) FindByTicketAndOrder(_ context.Context, _, _ string) (*repository.AdmissionCredential, error) {
 	return nil, repository.ErrNotFound
 }

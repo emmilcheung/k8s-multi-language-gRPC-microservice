@@ -313,6 +313,33 @@ type EventHistoryEntry
   reason: String
 }
 
+"""One pass the signed-in user holds."""
+type HeldAdmissionPass
+  @join__type(graph: ATTENDANCE)
+{
+  pass: AdmissionPass!
+
+  """
+  1-based position among all passes of the order; stable when others are transferred.
+  """
+  number: Int!
+
+  """Set for seated orders."""
+  seatId: ID
+}
+
+type HeldAdmissionPasses
+  @join__type(graph: ATTENDANCE)
+{
+  passes: [HeldAdmissionPass!]!
+
+  """Passes issued so far for the covered orders, whoever holds them now."""
+  issuedCount: Int!
+
+  """True when the order has passes and the signed-in user holds none of them."""
+  notHeld: Boolean!
+}
+
 type Invitation
   @join__type(graph: USERS)
 {
@@ -580,6 +607,11 @@ type Query
   @join__type(graph: VENUES)
 {
   admissionPass(ticketId: ID!, orderId: ID): AdmissionPass @join__field(graph: ATTENDANCE)
+  """
+  Every pass the signed-in user holds for the ticket, or for one order of it.
+  Empty while passes are still being issued.
+  """
+  admissionPasses(ticketId: ID!, orderId: ID): HeldAdmissionPasses! @join__field(graph: ATTENDANCE)
   attendancePolicy(eventId: ID!): AttendancePolicy @join__field(graph: ATTENDANCE)
   attendanceSummary(eventId: ID!): AttendanceSummary @join__field(graph: ATTENDANCE)
   eventCheckins(eventId: ID!, first: Int, after: String): [EventCheckin!]! @join__field(graph: ATTENDANCE)

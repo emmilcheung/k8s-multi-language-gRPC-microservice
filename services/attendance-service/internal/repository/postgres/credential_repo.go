@@ -114,6 +114,48 @@ func (r *CredentialRepo) FindByTicketAndOrder(ctx context.Context, ticketID, ord
 	return cred, nil
 }
 
+// ListForHolder returns the credentials of one order, or of every order in which
+// the buyer holds a pass for the ticket.
+func (r *CredentialRepo) ListForHolder(
+	ctx context.Context,
+	ticketID string,
+	orderID *string,
+	buyerUserID string,
+) ([]*repository.AdmissionCredential, error) {
+	const q = `
+		SELECT id, ticket_id, order_id, buyer_user_id, event_id, token_version, token_id, qr_token, issuance_key,
+		       status, issued_at, issuance_event_published_at,
+		       revoked_at, used_at, used_by_user_id, used_by_device_id,
+		       created_at, updated_at
+		FROM admission_credentials
+		WHERE ticket_id = $1
+		  AND CASE WHEN $2::uuid IS NULL
+		           THEN order_id IN (SELECT order_id FROM admission_credentials
+		                             WHERE ticket_id = $1 AND buyer_user_id = $3)
+		           ELSE order_id = $2::uuid
+		      END
+		ORDER BY issued_at, issuance_key`
+
+	rows, err := r.db.Query(ctx, q, ticketID, orderID, buyerUserID)
+	if err != nil {
+		return nil, fmt.Errorf("credential_repo: list for holder: %w", err)
+	}
+	defer rows.Close()
+
+	var creds []*repository.AdmissionCredential
+	for rows.Next() {
+		cred, err := scanCredential(rows)
+		if err != nil {
+			return nil, fmt.Errorf("credential_repo: list for holder scan: %w", err)
+		}
+		creds = append(creds, cred)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("credential_repo: list for holder rows: %w", err)
+	}
+	return creds, nil
+}
+
 // FindByIssuanceKey returns the credential with the given idempotency key.
 func (r *CredentialRepo) FindByIssuanceKey(ctx context.Context, issuanceKey string) (*repository.AdmissionCredential, error) {
 	const q = `

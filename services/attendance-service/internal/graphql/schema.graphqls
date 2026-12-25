@@ -15,6 +15,25 @@ type AdmissionPass @key(fields: "id") {
   transferredAt: String
 }
 
+"""
+One pass the signed-in user holds.
+"""
+type HeldAdmissionPass {
+  pass: AdmissionPass!
+  "1-based position among all passes of the order; stable when others are transferred."
+  number: Int!
+  "Set for seated orders."
+  seatId: ID
+}
+
+type HeldAdmissionPasses {
+  passes: [HeldAdmissionPass!]!
+  "Passes issued so far for the covered orders, whoever holds them now."
+  issuedCount: Int!
+  "True when the order has passes and the signed-in user holds none of them."
+  notHeld: Boolean!
+}
+
 type AttendancePolicy {
   eventId: ID!
   requireQrForEntry: Boolean!
@@ -117,6 +136,11 @@ type TransferResult {
 type Query {
   # Buyer: get admission pass by ticketId (optionally filtered by orderId)
   admissionPass(ticketId: ID!, orderId: ID): AdmissionPass
+  """
+  Every pass the signed-in user holds for the ticket, or for one order of it.
+  Empty while passes are still being issued.
+  """
+  admissionPasses(ticketId: ID!, orderId: ID): HeldAdmissionPasses!
   # Organizer: get attendance policy for an event
   attendancePolicy(eventId: ID!): AttendancePolicy
   # Organizer: get attendance summary for an event

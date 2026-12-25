@@ -79,6 +79,18 @@ type ComplexityRoot struct {
 		UserID      func(childComplexity int) int
 	}
 
+	HeldAdmissionPass struct {
+		Number func(childComplexity int) int
+		Pass   func(childComplexity int) int
+		SeatID func(childComplexity int) int
+	}
+
+	HeldAdmissionPasses struct {
+		IssuedCount func(childComplexity int) int
+		NotHeld     func(childComplexity int) int
+		Passes      func(childComplexity int) int
+	}
+
 	Mutation struct {
 		AcceptTransfer              func(childComplexity int, pendingTransferID string) int
 		CheckInScan                 func(childComplexity int, input CheckInScanInput) int
@@ -92,6 +104,7 @@ type ComplexityRoot struct {
 
 	Query struct {
 		AdmissionPass      func(childComplexity int, ticketID string, orderID *string) int
+		AdmissionPasses    func(childComplexity int, ticketID string, orderID *string) int
 		AttendancePolicy   func(childComplexity int, eventID string) int
 		AttendanceSummary  func(childComplexity int, eventID string) int
 		EventCheckins      func(childComplexity int, eventID string, first *int, after *string) int
@@ -137,6 +150,7 @@ type MutationResolver interface {
 }
 type QueryResolver interface {
 	AdmissionPass(ctx context.Context, ticketID string, orderID *string) (*AdmissionPass, error)
+	AdmissionPasses(ctx context.Context, ticketID string, orderID *string) (*HeldAdmissionPasses, error)
 	AttendancePolicy(ctx context.Context, eventID string) (*AttendancePolicy, error)
 	AttendanceSummary(ctx context.Context, eventID string) (*AttendanceSummary, error)
 	EventCheckins(ctx context.Context, eventID string, first *int, after *string) ([]*EventCheckin, error)
@@ -322,6 +336,44 @@ func (e *executableSchema) Complexity(ctx context.Context, typeName, field strin
 
 		return e.ComplexityRoot.EventCheckin.UserID(childComplexity), true
 
+	case "HeldAdmissionPass.number":
+		if e.ComplexityRoot.HeldAdmissionPass.Number == nil {
+			break
+		}
+
+		return e.ComplexityRoot.HeldAdmissionPass.Number(childComplexity), true
+	case "HeldAdmissionPass.pass":
+		if e.ComplexityRoot.HeldAdmissionPass.Pass == nil {
+			break
+		}
+
+		return e.ComplexityRoot.HeldAdmissionPass.Pass(childComplexity), true
+	case "HeldAdmissionPass.seatId":
+		if e.ComplexityRoot.HeldAdmissionPass.SeatID == nil {
+			break
+		}
+
+		return e.ComplexityRoot.HeldAdmissionPass.SeatID(childComplexity), true
+
+	case "HeldAdmissionPasses.issuedCount":
+		if e.ComplexityRoot.HeldAdmissionPasses.IssuedCount == nil {
+			break
+		}
+
+		return e.ComplexityRoot.HeldAdmissionPasses.IssuedCount(childComplexity), true
+	case "HeldAdmissionPasses.notHeld":
+		if e.ComplexityRoot.HeldAdmissionPasses.NotHeld == nil {
+			break
+		}
+
+		return e.ComplexityRoot.HeldAdmissionPasses.NotHeld(childComplexity), true
+	case "HeldAdmissionPasses.passes":
+		if e.ComplexityRoot.HeldAdmissionPasses.Passes == nil {
+			break
+		}
+
+		return e.ComplexityRoot.HeldAdmissionPasses.Passes(childComplexity), true
+
 	case "Mutation.acceptTransfer":
 		if e.ComplexityRoot.Mutation.AcceptTransfer == nil {
 			break
@@ -422,6 +474,17 @@ func (e *executableSchema) Complexity(ctx context.Context, typeName, field strin
 		}
 
 		return e.ComplexityRoot.Query.AdmissionPass(childComplexity, args["ticketId"].(string), args["orderId"].(*string)), true
+	case "Query.admissionPasses":
+		if e.ComplexityRoot.Query.AdmissionPasses == nil {
+			break
+		}
+
+		args, err := ec.field_Query_admissionPasses_args(ctx, rawArgs)
+		if err != nil {
+			return 0, false
+		}
+
+		return e.ComplexityRoot.Query.AdmissionPasses(childComplexity, args["ticketId"].(string), args["orderId"].(*string)), true
 	case "Query.attendancePolicy":
 		if e.ComplexityRoot.Query.AttendancePolicy == nil {
 			break
@@ -788,6 +851,30 @@ func (ec *executionContext) childFields_EventCheckin(ctx context.Context, field 
 	return nil, fmt.Errorf("no field named %q was found under type EventCheckin", field.Name)
 }
 
+func (ec *executionContext) childFields_HeldAdmissionPass(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
+	switch field.Name {
+	case "pass":
+		return ec.fieldContext_HeldAdmissionPass_pass(ctx, field)
+	case "number":
+		return ec.fieldContext_HeldAdmissionPass_number(ctx, field)
+	case "seatId":
+		return ec.fieldContext_HeldAdmissionPass_seatId(ctx, field)
+	}
+	return nil, fmt.Errorf("no field named %q was found under type HeldAdmissionPass", field.Name)
+}
+
+func (ec *executionContext) childFields_HeldAdmissionPasses(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
+	switch field.Name {
+	case "passes":
+		return ec.fieldContext_HeldAdmissionPasses_passes(ctx, field)
+	case "issuedCount":
+		return ec.fieldContext_HeldAdmissionPasses_issuedCount(ctx, field)
+	case "notHeld":
+		return ec.fieldContext_HeldAdmissionPasses_notHeld(ctx, field)
+	}
+	return nil, fmt.Errorf("no field named %q was found under type HeldAdmissionPasses", field.Name)
+}
+
 func (ec *executionContext) childFields_ScanCheckInResult(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
 	switch field.Name {
 	case "outcome":
@@ -1111,6 +1198,28 @@ func (ec *executionContext) field_Query__entities_args(ctx context.Context, rawA
 }
 
 func (ec *executionContext) field_Query_admissionPass_args(ctx context.Context, rawArgs map[string]any) (map[string]any, error) {
+	var err error
+	args := map[string]any{}
+	arg0, err := graphql.ProcessArgField(ctx, rawArgs, "ticketId",
+		func(ctx context.Context, v any) (string, error) {
+			return ec.unmarshalNID2string(ctx, v)
+		})
+	if err != nil {
+		return nil, err
+	}
+	args["ticketId"] = arg0
+	arg1, err := graphql.ProcessArgField(ctx, rawArgs, "orderId",
+		func(ctx context.Context, v any) (*string, error) {
+			return ec.unmarshalOID2ᚖstring(ctx, v)
+		})
+	if err != nil {
+		return nil, err
+	}
+	args["orderId"] = arg1
+	return args, nil
+}
+
+func (ec *executionContext) field_Query_admissionPasses_args(ctx context.Context, rawArgs map[string]any) (map[string]any, error) {
 	var err error
 	args := map[string]any{}
 	arg0, err := graphql.ProcessArgField(ctx, rawArgs, "ticketId",
@@ -1873,6 +1982,162 @@ func (ec *executionContext) fieldContext_EventCheckin_source(_ context.Context, 
 	return graphql.NewScalarFieldContext("EventCheckin", field, false, false, errors.New("field of type CheckinSource does not have child fields"))
 }
 
+func (ec *executionContext) _HeldAdmissionPass_pass(ctx context.Context, field graphql.CollectedField, obj *HeldAdmissionPass) (ret graphql.Marshaler) {
+	return graphql.ResolveField(
+		ctx,
+		ec.OperationContext,
+		field,
+		func(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
+			return ec.fieldContext_HeldAdmissionPass_pass(ctx, field)
+		},
+		func(ctx context.Context) (any, error) {
+			return obj.Pass, nil
+		},
+		nil,
+		func(ctx context.Context, selections ast.SelectionSet, v *AdmissionPass) graphql.Marshaler {
+			return ec.marshalNAdmissionPass2ᚖgithubᚗcomᚋacmeᚋattendanceᚑserviceᚋinternalᚋgraphqlᚐAdmissionPass(ctx, selections, v)
+		},
+		true,
+		true,
+	)
+}
+func (ec *executionContext) fieldContext_HeldAdmissionPass_pass(_ context.Context, field graphql.CollectedField) (fc *graphql.FieldContext, err error) {
+	fc = &graphql.FieldContext{
+		Object:     "HeldAdmissionPass",
+		Field:      field,
+		IsMethod:   false,
+		IsResolver: false,
+		Child: func(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
+			return ec.childFields_AdmissionPass(ctx, field)
+		},
+	}
+	return fc, nil
+}
+
+func (ec *executionContext) _HeldAdmissionPass_number(ctx context.Context, field graphql.CollectedField, obj *HeldAdmissionPass) (ret graphql.Marshaler) {
+	return graphql.ResolveField(
+		ctx,
+		ec.OperationContext,
+		field,
+		func(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
+			return ec.fieldContext_HeldAdmissionPass_number(ctx, field)
+		},
+		func(ctx context.Context) (any, error) {
+			return obj.Number, nil
+		},
+		nil,
+		func(ctx context.Context, selections ast.SelectionSet, v int) graphql.Marshaler {
+			return ec.marshalNInt2int(ctx, selections, v)
+		},
+		true,
+		true,
+	)
+}
+func (ec *executionContext) fieldContext_HeldAdmissionPass_number(_ context.Context, field graphql.CollectedField) (fc *graphql.FieldContext, err error) {
+	return graphql.NewScalarFieldContext("HeldAdmissionPass", field, false, false, errors.New("field of type Int does not have child fields"))
+}
+
+func (ec *executionContext) _HeldAdmissionPass_seatId(ctx context.Context, field graphql.CollectedField, obj *HeldAdmissionPass) (ret graphql.Marshaler) {
+	return graphql.ResolveField(
+		ctx,
+		ec.OperationContext,
+		field,
+		func(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
+			return ec.fieldContext_HeldAdmissionPass_seatId(ctx, field)
+		},
+		func(ctx context.Context) (any, error) {
+			return obj.SeatID, nil
+		},
+		nil,
+		func(ctx context.Context, selections ast.SelectionSet, v *string) graphql.Marshaler {
+			return ec.marshalOID2ᚖstring(ctx, selections, v)
+		},
+		true,
+		false,
+	)
+}
+func (ec *executionContext) fieldContext_HeldAdmissionPass_seatId(_ context.Context, field graphql.CollectedField) (fc *graphql.FieldContext, err error) {
+	return graphql.NewScalarFieldContext("HeldAdmissionPass", field, false, false, errors.New("field of type ID does not have child fields"))
+}
+
+func (ec *executionContext) _HeldAdmissionPasses_passes(ctx context.Context, field graphql.CollectedField, obj *HeldAdmissionPasses) (ret graphql.Marshaler) {
+	return graphql.ResolveField(
+		ctx,
+		ec.OperationContext,
+		field,
+		func(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
+			return ec.fieldContext_HeldAdmissionPasses_passes(ctx, field)
+		},
+		func(ctx context.Context) (any, error) {
+			return obj.Passes, nil
+		},
+		nil,
+		func(ctx context.Context, selections ast.SelectionSet, v []*HeldAdmissionPass) graphql.Marshaler {
+			return ec.marshalNHeldAdmissionPass2ᚕᚖgithubᚗcomᚋacmeᚋattendanceᚑserviceᚋinternalᚋgraphqlᚐHeldAdmissionPassᚄ(ctx, selections, v)
+		},
+		true,
+		true,
+	)
+}
+func (ec *executionContext) fieldContext_HeldAdmissionPasses_passes(_ context.Context, field graphql.CollectedField) (fc *graphql.FieldContext, err error) {
+	fc = &graphql.FieldContext{
+		Object:     "HeldAdmissionPasses",
+		Field:      field,
+		IsMethod:   false,
+		IsResolver: false,
+		Child: func(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
+			return ec.childFields_HeldAdmissionPass(ctx, field)
+		},
+	}
+	return fc, nil
+}
+
+func (ec *executionContext) _HeldAdmissionPasses_issuedCount(ctx context.Context, field graphql.CollectedField, obj *HeldAdmissionPasses) (ret graphql.Marshaler) {
+	return graphql.ResolveField(
+		ctx,
+		ec.OperationContext,
+		field,
+		func(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
+			return ec.fieldContext_HeldAdmissionPasses_issuedCount(ctx, field)
+		},
+		func(ctx context.Context) (any, error) {
+			return obj.IssuedCount, nil
+		},
+		nil,
+		func(ctx context.Context, selections ast.SelectionSet, v int) graphql.Marshaler {
+			return ec.marshalNInt2int(ctx, selections, v)
+		},
+		true,
+		true,
+	)
+}
+func (ec *executionContext) fieldContext_HeldAdmissionPasses_issuedCount(_ context.Context, field graphql.CollectedField) (fc *graphql.FieldContext, err error) {
+	return graphql.NewScalarFieldContext("HeldAdmissionPasses", field, false, false, errors.New("field of type Int does not have child fields"))
+}
+
+func (ec *executionContext) _HeldAdmissionPasses_notHeld(ctx context.Context, field graphql.CollectedField, obj *HeldAdmissionPasses) (ret graphql.Marshaler) {
+	return graphql.ResolveField(
+		ctx,
+		ec.OperationContext,
+		field,
+		func(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
+			return ec.fieldContext_HeldAdmissionPasses_notHeld(ctx, field)
+		},
+		func(ctx context.Context) (any, error) {
+			return obj.NotHeld, nil
+		},
+		nil,
+		func(ctx context.Context, selections ast.SelectionSet, v bool) graphql.Marshaler {
+			return ec.marshalNBoolean2bool(ctx, selections, v)
+		},
+		true,
+		true,
+	)
+}
+func (ec *executionContext) fieldContext_HeldAdmissionPasses_notHeld(_ context.Context, field graphql.CollectedField) (fc *graphql.FieldContext, err error) {
+	return graphql.NewScalarFieldContext("HeldAdmissionPasses", field, false, false, errors.New("field of type Boolean does not have child fields"))
+}
+
 func (ec *executionContext) _Mutation_updateAttendancePolicy(ctx context.Context, field graphql.CollectedField) (ret graphql.Marshaler) {
 	return graphql.ResolveField(
 		ctx,
@@ -2263,6 +2528,50 @@ func (ec *executionContext) fieldContext_Query_admissionPass(ctx context.Context
 	}()
 	ctx = graphql.WithFieldContext(ctx, fc)
 	if fc.Args, err = ec.field_Query_admissionPass_args(ctx, field.ArgumentMap(ec.Variables)); err != nil {
+		ec.Error(ctx, err)
+		return fc, err
+	}
+	return fc, nil
+}
+
+func (ec *executionContext) _Query_admissionPasses(ctx context.Context, field graphql.CollectedField) (ret graphql.Marshaler) {
+	return graphql.ResolveField(
+		ctx,
+		ec.OperationContext,
+		field,
+		func(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
+			return ec.fieldContext_Query_admissionPasses(ctx, field)
+		},
+		func(ctx context.Context) (any, error) {
+			fc := graphql.GetFieldContext(ctx)
+			return ec.Resolvers.Query().AdmissionPasses(ctx, fc.Args["ticketId"].(string), fc.Args["orderId"].(*string))
+		},
+		nil,
+		func(ctx context.Context, selections ast.SelectionSet, v *HeldAdmissionPasses) graphql.Marshaler {
+			return ec.marshalNHeldAdmissionPasses2ᚖgithubᚗcomᚋacmeᚋattendanceᚑserviceᚋinternalᚋgraphqlᚐHeldAdmissionPasses(ctx, selections, v)
+		},
+		true,
+		true,
+	)
+}
+func (ec *executionContext) fieldContext_Query_admissionPasses(ctx context.Context, field graphql.CollectedField) (fc *graphql.FieldContext, err error) {
+	fc = &graphql.FieldContext{
+		Object:     "Query",
+		Field:      field,
+		IsMethod:   true,
+		IsResolver: true,
+		Child: func(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
+			return ec.childFields_HeldAdmissionPasses(ctx, field)
+		},
+	}
+	defer func() {
+		if r := recover(); r != nil {
+			err = ec.Recover(ctx, r)
+			ec.Error(ctx, err)
+		}
+	}()
+	ctx = graphql.WithFieldContext(ctx, fc)
+	if fc.Args, err = ec.field_Query_admissionPasses_args(ctx, field.ArgumentMap(ec.Variables)); err != nil {
 		ec.Error(ctx, err)
 		return fc, err
 	}
@@ -4381,6 +4690,101 @@ func (ec *executionContext) _EventCheckin(ctx context.Context, sel ast.Selection
 	return out
 }
 
+var heldAdmissionPassImplementors = []string{"HeldAdmissionPass"}
+
+func (ec *executionContext) _HeldAdmissionPass(ctx context.Context, sel ast.SelectionSet, obj *HeldAdmissionPass) graphql.Marshaler {
+	fields := graphql.CollectFields(ec.OperationContext, sel, heldAdmissionPassImplementors)
+
+	out := graphql.NewFieldSet(fields)
+	deferred := make(map[string]*graphql.FieldSet)
+	for i, field := range fields {
+		switch field.Name {
+		case "__typename":
+			out.Values[i] = graphql.MarshalString("HeldAdmissionPass")
+		case "pass":
+			out.Values[i] = ec._HeldAdmissionPass_pass(ctx, field, obj)
+			if out.Values[i] == graphql.Null {
+				out.Invalids++
+			}
+		case "number":
+			out.Values[i] = ec._HeldAdmissionPass_number(ctx, field, obj)
+			if out.Values[i] == graphql.Null {
+				out.Invalids++
+			}
+		case "seatId":
+			out.Values[i] = ec._HeldAdmissionPass_seatId(ctx, field, obj)
+		default:
+			panic("unknown field " + strconv.Quote(field.Name))
+		}
+	}
+	out.Dispatch(ctx)
+	if out.Invalids > 0 {
+		return graphql.Null
+	}
+
+	atomic.AddInt32(&ec.Deferred, int32(min(len(deferred), math.MaxInt32)))
+
+	for label, dfs := range deferred {
+		ec.ProcessDeferredGroup(graphql.DeferredGroup{
+			Label:    label,
+			Path:     graphql.GetPath(ctx),
+			FieldSet: dfs,
+			Context:  ctx,
+		})
+	}
+
+	return out
+}
+
+var heldAdmissionPassesImplementors = []string{"HeldAdmissionPasses"}
+
+func (ec *executionContext) _HeldAdmissionPasses(ctx context.Context, sel ast.SelectionSet, obj *HeldAdmissionPasses) graphql.Marshaler {
+	fields := graphql.CollectFields(ec.OperationContext, sel, heldAdmissionPassesImplementors)
+
+	out := graphql.NewFieldSet(fields)
+	deferred := make(map[string]*graphql.FieldSet)
+	for i, field := range fields {
+		switch field.Name {
+		case "__typename":
+			out.Values[i] = graphql.MarshalString("HeldAdmissionPasses")
+		case "passes":
+			out.Values[i] = ec._HeldAdmissionPasses_passes(ctx, field, obj)
+			if out.Values[i] == graphql.Null {
+				out.Invalids++
+			}
+		case "issuedCount":
+			out.Values[i] = ec._HeldAdmissionPasses_issuedCount(ctx, field, obj)
+			if out.Values[i] == graphql.Null {
+				out.Invalids++
+			}
+		case "notHeld":
+			out.Values[i] = ec._HeldAdmissionPasses_notHeld(ctx, field, obj)
+			if out.Values[i] == graphql.Null {
+				out.Invalids++
+			}
+		default:
+			panic("unknown field " + strconv.Quote(field.Name))
+		}
+	}
+	out.Dispatch(ctx)
+	if out.Invalids > 0 {
+		return graphql.Null
+	}
+
+	atomic.AddInt32(&ec.Deferred, int32(min(len(deferred), math.MaxInt32)))
+
+	for label, dfs := range deferred {
+		ec.ProcessDeferredGroup(graphql.DeferredGroup{
+			Label:    label,
+			Path:     graphql.GetPath(ctx),
+			FieldSet: dfs,
+			Context:  ctx,
+		})
+	}
+
+	return out
+}
+
 var mutationImplementors = []string{"Mutation"}
 
 func (ec *executionContext) _Mutation(ctx context.Context, sel ast.SelectionSet) graphql.Marshaler {
@@ -4508,6 +4912,28 @@ func (ec *executionContext) _Query(ctx context.Context, sel ast.SelectionSet) gr
 					}
 				}()
 				res = ec._Query_admissionPass(ctx, field)
+				return res
+			}
+
+			rrm := func(ctx context.Context) graphql.Marshaler {
+				return ec.OperationContext.RootResolverMiddleware(ctx,
+					func(ctx context.Context) graphql.Marshaler { return innerFunc(ctx, out) })
+			}
+
+			out.Concurrently(i, func(ctx context.Context) graphql.Marshaler { return rrm(innerCtx) })
+		case "admissionPasses":
+			field := field
+
+			innerFunc := func(ctx context.Context, fs *graphql.FieldSet) (res graphql.Marshaler) {
+				defer func() {
+					if r := recover(); r != nil {
+						ec.Error(ctx, ec.Recover(ctx, r))
+					}
+				}()
+				res = ec._Query_admissionPasses(ctx, field)
+				if res == graphql.Null {
+					atomic.AddUint32(&fs.Invalids, 1)
+				}
 				return res
 			}
 
@@ -5268,6 +5694,46 @@ func (ec *executionContext) marshalNFieldSet2string(ctx context.Context, sel ast
 		}
 	}
 	return res
+}
+
+func (ec *executionContext) marshalNHeldAdmissionPass2ᚕᚖgithubᚗcomᚋacmeᚋattendanceᚑserviceᚋinternalᚋgraphqlᚐHeldAdmissionPassᚄ(ctx context.Context, sel ast.SelectionSet, v []*HeldAdmissionPass) graphql.Marshaler {
+	ret := graphql.MarshalSliceConcurrently(ctx, len(v), 0, false, func(ctx context.Context, i int) graphql.Marshaler {
+		fc := graphql.GetFieldContext(ctx)
+		fc.Result = &v[i]
+		return ec.marshalNHeldAdmissionPass2ᚖgithubᚗcomᚋacmeᚋattendanceᚑserviceᚋinternalᚋgraphqlᚐHeldAdmissionPass(ctx, sel, v[i])
+	})
+
+	for _, e := range ret {
+		if e == graphql.Null {
+			return graphql.Null
+		}
+	}
+
+	return ret
+}
+
+func (ec *executionContext) marshalNHeldAdmissionPass2ᚖgithubᚗcomᚋacmeᚋattendanceᚑserviceᚋinternalᚋgraphqlᚐHeldAdmissionPass(ctx context.Context, sel ast.SelectionSet, v *HeldAdmissionPass) graphql.Marshaler {
+	if v == nil {
+		if !graphql.HasFieldError(ctx, graphql.GetFieldContext(ctx)) {
+			graphql.AddErrorf(ctx, "the requested element is null which the schema does not allow")
+		}
+		return graphql.Null
+	}
+	return ec._HeldAdmissionPass(ctx, sel, v)
+}
+
+func (ec *executionContext) marshalNHeldAdmissionPasses2githubᚗcomᚋacmeᚋattendanceᚑserviceᚋinternalᚋgraphqlᚐHeldAdmissionPasses(ctx context.Context, sel ast.SelectionSet, v HeldAdmissionPasses) graphql.Marshaler {
+	return ec._HeldAdmissionPasses(ctx, sel, &v)
+}
+
+func (ec *executionContext) marshalNHeldAdmissionPasses2ᚖgithubᚗcomᚋacmeᚋattendanceᚑserviceᚋinternalᚋgraphqlᚐHeldAdmissionPasses(ctx context.Context, sel ast.SelectionSet, v *HeldAdmissionPasses) graphql.Marshaler {
+	if v == nil {
+		if !graphql.HasFieldError(ctx, graphql.GetFieldContext(ctx)) {
+			graphql.AddErrorf(ctx, "the requested element is null which the schema does not allow")
+		}
+		return graphql.Null
+	}
+	return ec._HeldAdmissionPasses(ctx, sel, v)
 }
 
 func (ec *executionContext) unmarshalNID2string(ctx context.Context, v any) (string, error) {
