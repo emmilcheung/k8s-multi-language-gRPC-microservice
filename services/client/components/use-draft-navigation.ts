@@ -1,5 +1,14 @@
 "use client";
 import { useEffect } from "react";
+import { guardHistory } from "@/lib/history-guard";
+
+type Settled = { committed: Promise<unknown>; finished: Promise<unknown> };
+type NavigationWindow = Window & {
+  navigation?: {
+    currentEntry?: { key: string } | null;
+    traverseTo: (key: string) => Settled;
+  };
+};
 
 // App Router links and same-document history traversal skip beforeunload.
 // Intercept before Next's delegated click and popstate handlers unmount us.
@@ -8,10 +17,10 @@ export function useDraftNavigation(dirty: boolean) {
     if (!dirty) return;
     const url = location.href;
     const state = history.state;
-    const navigation = (
-      window as Window & { navigation?: { currentEntry?: { index: number } } }
-    ).navigation;
-    const index = navigation?.currentEntry?.index;
+    const { navigation } = window as NavigationWindow;
+    const home = navigation?.currentEntry?.key;
+    let away = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
     const discard = () => window.confirm("Discard unsaved changes?");
     function unload(e: BeforeUnloadEvent) {
       e.preventDefault();
@@ -43,21 +52,41 @@ export function useDraftNavigation(dirty: boolean) {
         e.stopImmediatePropagation();
       }
     }
+    // Another press of Back can cancel the way back, so repeat it until we are
+    // there. Asking again for an entry already on its way changes nothing.
+    function comeBack() {
+      if (!away || !home || !navigation) return;
+      const { committed, finished } = navigation.traverseTo(home);
+      committed.catch(() => {});
+      finished.catch(() => {});
+      timer = setTimeout(comeBack, 250);
+    }
+    // The browser has already moved when popstate fires. Keeping the edits
+    // means the router must hear of neither that move nor the one that undoes it.
     function back(e: PopStateEvent) {
-      if (location.href === url || discard()) return;
+      if (location.href === url) {
+        if (away) e.stopImmediatePropagation();
+        away = false;
+        clearTimeout(timer);
+        return;
+      }
+      // Moving on while we are on the way back needs no second question.
+      if (away) return e.stopImmediatePropagation();
+      if (discard()) return;
       e.stopImmediatePropagation();
-      const current = navigation?.currentEntry?.index;
-      if (index != null && current != null && index !== current)
-        history.go(index - current);
-      else history.pushState(state, "", url);
+      if (home) {
+        away = true;
+        comeBack();
+      } else history.pushState(state, "", url);
     }
     window.addEventListener("beforeunload", unload);
     window.addEventListener("click", click, true);
-    window.addEventListener("popstate", back, true);
+    const release = guardHistory(back);
     return () => {
+      clearTimeout(timer);
       window.removeEventListener("beforeunload", unload);
       window.removeEventListener("click", click, true);
-      window.removeEventListener("popstate", back, true);
+      release();
     };
   }, [dirty]);
 }

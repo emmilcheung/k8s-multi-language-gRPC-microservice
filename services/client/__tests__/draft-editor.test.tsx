@@ -3,6 +3,7 @@ import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { it, expect, vi } from "vitest";
 import { DraftEditor } from "@/components/draft-editor";
 import { saveDraft, isPlanActive } from "@/app/actions/draft-plan";
+import { installHistoryGuard } from "@/lib/history-guard";
 import type { SeatingPlan, Section } from "@/lib/types";
 vi.mock("@/app/actions/draft-plan", () => ({
   saveDraft: vi.fn(),
@@ -178,7 +179,7 @@ it("remembers every save whose reply was lost, each once", async () => {
   ]);
   expect(zones[0].name).toBe("Four");
 });
-it("guards in-app links and history traversal when dirty", () => {
+it("guards in-app links when dirty", () => {
   const confirm = vi.spyOn(window, "confirm").mockReturnValue(false);
   render(
     <>
@@ -188,11 +189,41 @@ it("guards in-app links and history traversal when dirty", () => {
   );
   change("Zone name", "Unsaved");
   expect(fireEvent.click(screen.getByText("Orders"))).toBe(false);
+  expect(confirm).toHaveBeenCalledTimes(1);
+  confirm.mockRestore();
+});
+// jsdom runs capturing listeners on window first, which Chrome does not. The
+// stand-in router captures too, so that here as there the first one added wins.
+// The real router is covered by tests/e2e/draft-seating.spec.ts.
+it("asks before a router that was listening first can leave the page", () => {
+  installHistoryGuard();
+  const router = vi.fn();
+  window.addEventListener("popstate", router, true);
+  const confirm = vi.spyOn(window, "confirm").mockReturnValue(false);
   const url = location.href;
-  history.pushState(null, "", "/outside");
-  window.dispatchEvent(new PopStateEvent("popstate"));
+  const pop = () => {
+    history.pushState(null, "", "/outside");
+    window.dispatchEvent(new PopStateEvent("popstate"));
+  };
+  const { unmount } = render(<DraftEditor plan={plan} sections={sections} />);
+  pop();
+  expect(confirm).not.toHaveBeenCalled();
+  expect(router).toHaveBeenCalledTimes(1);
+  history.pushState(null, "", url);
+  change("Zone name", "Unsaved");
+  pop();
+  expect(confirm).toHaveBeenCalledTimes(1);
+  expect(router).toHaveBeenCalledTimes(1);
   expect(location.href).toBe(url);
+  confirm.mockReturnValue(true);
+  pop();
+  expect(router).toHaveBeenCalledTimes(2);
+  expect(location.pathname).toBe("/outside");
+  unmount();
+  pop();
   expect(confirm).toHaveBeenCalledTimes(2);
+  window.removeEventListener("popstate", router, true);
+  history.pushState(null, "", url);
   confirm.mockRestore();
 });
 it("checks activation status when the entire action response goes missing", async () => {

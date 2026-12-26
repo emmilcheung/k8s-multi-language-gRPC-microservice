@@ -134,6 +134,99 @@ test("draft layout survives reload and missing prices lead to the right zone", a
 });
 
 // Everything below needs the real router: a production build and a browser.
+test("Back and Forward ask before discarding, then stay or leave", async ({
+  page,
+}) => {
+  const ticketId = await openDraftPlan(page);
+  const plan = page.url();
+  const before = new RegExp(`/organizer/events/${ticketId}/edit$`);
+  const after = new RegExp(`/tickets/${ticketId}$`);
+  const name = page.getByLabel("Zone name");
+  let leave = false;
+  const asked: string[] = [];
+  page.on("dialog", async (d) => {
+    asked.push(d.message());
+    await (leave ? d.accept() : d.dismiss());
+  });
+  const travel = (by: number) => page.evaluate((n) => history.go(n), by);
+  // Leave a page on both sides of the editor.
+  await page.getByRole("link", { name: /back to ticket/i }).click();
+  await expect(page).toHaveURL(after);
+  await travel(-1);
+  await expect(name).toBeVisible();
+  expect(asked).toEqual([]);
+
+  await name.fill("Unsaved name");
+  for (const [i, by] of [-1, 1, -1, 1].entries()) {
+    await travel(by);
+    await expect.poll(() => asked.length).toBe(i + 1);
+    await expect(page).toHaveURL(plan);
+    await expect(name).toHaveValue("Unsaved name");
+  }
+  expect(new Set(asked)).toEqual(new Set(["Discard unsaved changes?"]));
+  // The editor still works, and staying did not disturb either neighbour.
+  await name.fill("Another name");
+  leave = true;
+  await travel(1);
+  await expect(page).toHaveURL(after);
+  await expect(name).toHaveCount(0);
+  await travel(-1);
+  await expect(name).toHaveValue("Floor A");
+  await name.fill("Third name");
+  await travel(-1);
+  await expect(page).toHaveURL(before);
+  await expect(page.getByRole("link", { name: /manage plan/i })).toBeVisible({
+    timeout: 20000,
+  });
+  expect(asked).toHaveLength(6);
+});
+
+// The second press reaches a page outside this document, which the browser asks
+// about itself, and cancels the way back from the first.
+test("pressing Back twice and staying restores the address too", async ({
+  page,
+}) => {
+  await openDraftPlan(page);
+  const plan = page.url();
+  const name = page.getByLabel("Zone name");
+  let asked = 0;
+  page.on("dialog", async (d) => {
+    asked++;
+    await d.dismiss();
+  });
+  await name.fill("Unsaved name");
+  await page.evaluate(() => {
+    history.back();
+    history.back();
+  });
+  await expect.poll(() => asked).toBeGreaterThan(0);
+  await expect(page).toHaveURL(plan);
+  await expect(name).toHaveValue("Unsaved name");
+  // The address and the editor agree again, so saving and reloading works.
+  await save(page);
+  await page.reload();
+  await expect(name).toHaveValue("Unsaved name");
+});
+
+test("returning with Back after a save shows the saved plan and can save again", async ({
+  page,
+}) => {
+  await openDraftPlan(page);
+  const plan = page.url();
+  const name = page.getByLabel("Zone name");
+  await name.fill("First save");
+  await save(page);
+  await page.getByRole("link", { name: /back to ticket/i }).click();
+  await expect(page).not.toHaveURL(plan);
+  await expect(name).toHaveCount(0);
+  await page.goBack();
+  await expect(name).toHaveValue("First save");
+  await name.fill("Second save");
+  await save(page);
+  await page.reload();
+  await expect(name).toHaveValue("Second save");
+});
+
 test("a save can be retried after its reply is lost and more edits were made", async ({
   page,
 }) => {

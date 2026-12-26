@@ -1,6 +1,7 @@
 "use client";
 import { useDraftNavigation } from "./use-draft-navigation";
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
+import { useRouter } from "next/navigation";
 import Link from "next/link";
 import {
   ArrowLeft,
@@ -42,6 +43,19 @@ export function DraftEditor(initial: Snapshot) {
   const pricedStanding = zones.find((s) => s.type === "ga" && s.price);
   const unpriced = zones.filter((s) => !s.price);
   useDraftNavigation(dirty);
+  // Back and Forward show pages from the router's memory, however old. Once a
+  // save may have reached the server, forget them all on the way out, so neither
+  // this editor nor a page that summarises the plan comes back from before it.
+  // Doing it here rather than after each save also covers a lost reply, and
+  // cannot replace this screen while it holds edits.
+  const router = useRouter();
+  const attempted = useRef(false);
+  useEffect(
+    () => () => {
+      if (attempted.current) router.refresh();
+    },
+    [router],
+  );
   const earlier = useRef<HTMLButtonElement>(null);
   const later = useRef<HTMLButtonElement>(null);
   function edit(next: Zone[]) {
@@ -115,6 +129,7 @@ export function DraftEditor(initial: Snapshot) {
       );
       return;
     }
+    attempted.current = true;
     setBusy(true);
     setError("");
     setMissing([]);
