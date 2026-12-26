@@ -1,0 +1,561 @@
+package test
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+	"time"
+
+	gqlhandler "github.com/99designs/gqlgen/graphql/handler"
+	"github.com/99designs/gqlgen/graphql/handler/transport"
+	"github.com/acme/venue-service/internal/authz"
+	gqlgraph "github.com/acme/venue-service/internal/graphql"
+	"github.com/acme/venue-service/internal/handler"
+	"github.com/acme/venue-service/internal/migrations"
+	"github.com/acme/venue-service/internal/repository"
+	pgrepo "github.com/acme/venue-service/internal/repository/postgres"
+	"github.com/acme/venue-service/internal/security"
+	"github.com/acme/venue-service/internal/service"
+	"github.com/golang-migrate/migrate/v4"
+	_ "github.com/golang-migrate/migrate/v4/source/file"
+	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/labstack/echo/v4"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	tcpostgres "github.com/testcontainers/testcontainers-go/modules/postgres"
+	"go.uber.org/zap"
+)
+
+// zoneFixture serves the real plan, section and GraphQL handlers on a real
+// database, with auditing on so changes run inside the audit transaction.
+type zoneFixture struct {
+	t        *testing.T
+	pool     *pgxpool.Pool
+	echo     *echo.Echo
+	gql      http.Handler
+	plans    *pgrepo.PlanRepo
+	sections *pgrepo.SectionRepo
+	tiers    *pgrepo.PriceTierRepo
+	owner    string
+}
+
+func newZoneFixture(t *testing.T, pool *pgxpool.Pool) *zoneFixture {
+	log := zap.NewNop()
+	f := &zoneFixture{
+		t: t, pool: pool, owner: uuid.NewString(),
+		plans: pgrepo.NewPlanRepo(pool), sections: pgrepo.NewSectionRepo(pool), tiers: pgrepo.NewPriceTierRepo(pool),
+	}
+	org := service.NewOrganizerAccess(allowEverything{}, authz.ModeLog, nil, pgrepo.NewTxRunner(pool), log)
+	verifier := security.NewCallerVerifier("")
+	access := handler.NewAccess(verifier, org)
+	sig := security.NewUserIDSignatureValidator("")
+
+	f.echo = echo.New()
+	handler.NewPlanHandler(f.plans, f.sections, sig, log).WithAccess(access, pgrepo.NewVenueRepo(pool)).
+		RegisterRoutes(f.echo.Group("/api/seating-plans"))
+	handler.NewSectionHandler(f.plans, f.sections, f.tiers, sig, log).WithAccess(access).WithZones(f.sections).
+		RegisterRoutes(f.echo.Group("/api/seating-plans/:planId"))
+
+	srv := gqlhandler.New(gqlgraph.NewExecutableSchema(gqlgraph.Config{Resolvers: &gqlgraph.Resolver{
+		PlanRepo: f.plans, SectionRepo: f.sections, Access: org, Verifier: verifier,
+	}}))
+	srv.AddTransport(transport.POST{})
+	f.gql = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		srv.ServeHTTP(w, r.WithContext(gqlgraph.WithHTTPRequest(r.Context(), r)))
+	})
+	return f
+}
+
+func (f *zoneFixture) serve(h http.Handler, user, method, path, body string) (int, map[string]any) {
+	req := httptest.NewRequest(method, path, strings.NewReader(body))
+	if body != "" {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	req.Header.Set("X-User-Id", user)
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	out := map[string]any{}
+	if rec.Body.Len() > 0 {
+		require.NoError(f.t, json.Unmarshal(rec.Body.Bytes(), &out), rec.Body.String())
+	}
+	return rec.Code, out
+}
+
+func (f *zoneFixture) do(method, path, body string) (int, map[string]any) {
+	return f.serve(f.echo, f.owner, method, "/api/seating-plans/"+path, body)
+}
+
+func (f *zoneFixture) activateGraphQL(planID string) map[string]any {
+	body := fmt.Sprintf(`{"query":"mutation { activateSeatingPlan(id: \"%s\") { id status } }"}`, planID)
+	_, out := f.serve(f.gql, f.owner, http.MethodPost, "/graphql", body)
+	return out
+}
+
+func (f *zoneFixture) plan(pricingMode string) string {
+	v := &repository.Venue{OrganizerID: f.owner, Name: "Hall", Capacity: 100, Timezone: "UTC"}
+	require.NoError(f.t, pgrepo.NewVenueRepo(f.pool).Create(context.Background(), v))
+	p := &repository.SeatingPlan{VenueID: v.ID, TicketID: uuid.NewString(), OrganizerID: f.owner, Name: "Plan",
+		MaxSeatsPerOrder: 4, PricingMode: pricingMode}
+	require.NoError(f.t, f.plans.Create(context.Background(), p))
+	return p.ID
+}
+
+// zone adds a zone through the API and returns its id.
+func (f *zoneFixture) zone(planID, body string) string {
+	code, out := f.do(http.MethodPost, planID+"/sections", body)
+	require.Equal(f.t, http.StatusCreated, code, out)
+	return out["id"].(string)
+}
+
+func (f *zoneFixture) count(q string, args ...any) int {
+	var n int
+	require.NoError(f.t, f.pool.QueryRow(context.Background(), q, args...).Scan(&n))
+	return n
+}
+
+func (f *zoneFixture) seats(zoneID string) int {
+	return f.count(`SELECT count(*) FROM seats WHERE section_id = $1`, zoneID)
+}
+
+// price is what a reservation would charge for the zone's seats ("" = the
+// ticket's own price).
+func (f *zoneFixture) price(zoneID string) string {
+	var p string
+	require.NoError(f.t, f.pool.QueryRow(context.Background(), `
+		SELECT string_agg(DISTINCT COALESCE(a.price, b.price)::text, ',')
+		FROM seats s JOIN sections sec ON sec.id = s.section_id
+		LEFT JOIN price_tiers a ON a.id = s.price_tier_id
+		LEFT JOIN price_tiers b ON b.id = sec.price_tier_id
+		WHERE s.section_id = $1 HAVING count(a.price) + count(b.price) > 0
+		UNION ALL SELECT '' LIMIT 1`, zoneID).Scan(&p))
+	return p
+}
+
+func (f *zoneFixture) status(planID string) repository.PlanStatus {
+	p, err := f.plans.FindByID(context.Background(), planID)
+	require.NoError(f.t, err)
+	return p.Status
+}
+
+const seated = `{"name":"%s","type":"seated","rowCount":%d,"columnCount":%d}`
+
+func TestZoneEditing(t *testing.T) {
+	pool := startBackfillPool(t)
+	ctx := context.Background()
+
+	t.Run("seats follow every change of size and type", func(t *testing.T) {
+		f := newZoneFixture(t, pool)
+		plan := f.plan("single")
+		z := f.zone(plan, fmt.Sprintf(seated, "A", 3, 4))
+
+		for _, step := range []struct {
+			body  string
+			seats int
+		}{
+			{`{"rowCount":1,"columnCount":2}`, 2},
+			{`{"rowCount":5,"columnCount":6}`, 30},
+			{`{"name":"Renamed"}`, 30},
+			{`{"type":"ga","columnCount":7}`, 7},
+			{`{"columnCount":9}`, 9},
+			{`{"type":"seated","rowCount":2,"columnCount":2}`, 4},
+		} {
+			code, out := f.do(http.MethodPatch, plan+"/sections/"+z, step.body)
+			require.Equal(t, http.StatusOK, code, "%s: %v", step.body, out)
+			assert.Equal(t, step.seats, f.seats(z), step.body)
+		}
+
+		for _, body := range []string{`{"rowCount":0}`, `{"columnCount":-1}`, `{"type":"ga","columnCount":0}`,
+			`{"name":""}`, `{"type":"sofa"}`, `{"price":"-1"}`, `{"price":"1.005"}`, `{"price":5}`, `{"rowCount":99999999999}`} {
+			code, out := f.do(http.MethodPatch, plan+"/sections/"+z, body)
+			assert.Contains(t, []int{http.StatusBadRequest, http.StatusUnprocessableEntity}, code, "%s: %v", body, out)
+		}
+		assert.Equal(t, 4, f.seats(z), "a refused change leaves the zone alone")
+		assert.Equal(t, 6, f.count(`SELECT count(*) FROM audit_log WHERE resource = $1 AND action = 'seating_plan.section_update'`,
+			"seating_plan:"+plan))
+	})
+
+	t.Run("unpriced, free and priced are different, and one zone's price is its own", func(t *testing.T) {
+		f := newZoneFixture(t, pool)
+		plan := f.plan("section")
+		tier := &repository.PriceTier{PlanID: plan, Name: "Shared", Price: "20.00"}
+		require.NoError(t, f.tiers.Create(ctx, tier))
+		shared := fmt.Sprintf(`{"name":"%%s","type":"seated","rowCount":1,"columnCount":2,"priceTierId":"%s"}`, tier.ID)
+		a := f.zone(plan, fmt.Sprintf(shared, "A"))
+		b := f.zone(plan, fmt.Sprintf(shared, "B"))
+		patch := func(zone, body string) map[string]any {
+			code, out := f.do(http.MethodPatch, plan+"/sections/"+zone, body)
+			require.Equal(t, http.StatusOK, code, out)
+			return out
+		}
+
+		assert.Equal(t, "20.00", patch(a, `{"price":"20"}`)["price"])
+		assert.Equal(t, tier.ID, patch(a, `{"name":"A"}`)["priceTierId"], "the same price keeps the tier")
+
+		assert.Equal(t, "35.50", patch(a, `{"price":"35.50"}`)["price"])
+		assert.Equal(t, "35.50", f.price(a))
+		assert.Equal(t, "20.00", f.price(b))
+
+		assert.Equal(t, "0.00", patch(a, `{"price":"0"}`)["price"])
+		assert.Equal(t, "0.00", f.price(a))
+
+		out := patch(a, `{"price":null}`)
+		assert.Contains(t, out, "price")
+		assert.Nil(t, out["price"])
+		assert.NotContains(t, out, "priceTierId")
+		assert.Equal(t, "", f.price(a))
+		assert.Equal(t, "20.00", f.price(b))
+
+		tiers, err := f.tiers.ListByPlan(ctx, plan)
+		require.NoError(t, err)
+		require.Len(t, tiers, 1, "the zone's own tiers are gone, the organizer's one stays")
+		assert.Equal(t, "20.00", tiers[0].Price)
+
+		// A tier made for a zone and then picked for another is not rewritten.
+		own := patch(a, `{"price":"5"}`)["priceTierId"].(string)
+		c := f.zone(plan, fmt.Sprintf(`{"name":"C","type":"seated","rowCount":1,"columnCount":1,"priceTierId":"%s"}`, own))
+		patch(a, `{"price":"6"}`)
+		assert.Equal(t, "5.00", f.price(c))
+		assert.Equal(t, "6.00", f.price(a))
+
+		code, _ := f.do(http.MethodPost, plan+"/sections", `{"name":"D","type":"ga","columnCount":3,"price":"1","priceTierId":"`+tier.ID+`"}`)
+		assert.Equal(t, http.StatusUnprocessableEntity, code)
+	})
+
+	t.Run("duplicate and delete", func(t *testing.T) {
+		f := newZoneFixture(t, pool)
+		plan := f.plan("section")
+		a := f.zone(plan, `{"name":"A","type":"seated","rowCount":2,"columnCount":3,"price":"10"}`)
+		b := f.zone(plan, `{"name":"B","type":"seated","rowCount":1,"columnCount":1}`)
+
+		code, out := f.do(http.MethodPost, plan+"/sections/"+a+"/duplicate", "")
+		require.Equal(t, http.StatusCreated, code, out)
+		copyID := out["id"].(string)
+		assert.Equal(t, "A (copy)", out["name"])
+		assert.Equal(t, "10.00", out["price"])
+		assert.Equal(t, 6, f.seats(copyID))
+		assert.Equal(t, 6, f.seats(a))
+
+		code, _ = f.do(http.MethodPatch, plan+"/sections/"+copyID, `{"price":"99"}`)
+		require.Equal(t, http.StatusOK, code)
+		assert.Equal(t, "10.00", f.price(a))
+
+		code, out = f.do(http.MethodPatch, plan+"/layout", fmt.Sprintf(
+			`{"layoutJson":{"nodes":[{"id":"%s","position":{"x":1,"y":2},"size":{"width":30,"height":40},"data":{}},{"id":"%s","position":{"x":5,"y":6},"data":{}}],"viewport":{"zoom":2}}}`, a, b))
+		require.Equal(t, http.StatusOK, code, out)
+		assert.Equal(t, 6, f.seats(a), "layout size is not headcount")
+		code, out = f.do(http.MethodGet, plan, "")
+		require.Equal(t, http.StatusOK, code)
+		nodes := out["layoutJson"].(map[string]any)["nodes"].([]any)
+		assert.Equal(t, map[string]any{"width": 30.0, "height": 40.0}, nodes[0].(map[string]any)["size"])
+		assert.NotContains(t, nodes[1].(map[string]any), "size")
+
+		code, _ = f.do(http.MethodDelete, plan+"/sections/"+a, "")
+		require.Equal(t, http.StatusNoContent, code)
+		assert.Zero(t, f.seats(a))
+		assert.Zero(t, f.count(`SELECT count(*) FROM price_tiers WHERE plan_id = $1 AND price = 10`, plan))
+		code, out = f.do(http.MethodGet, plan, "")
+		require.Equal(t, http.StatusOK, code)
+		layout := out["layoutJson"].(map[string]any)
+		require.Len(t, layout["nodes"].([]any), 1)
+		assert.Equal(t, b, layout["nodes"].([]any)[0].(map[string]any)["id"])
+		assert.Equal(t, map[string]any{"zoom": 2.0}, layout["viewport"])
+
+		code, _ = f.do(http.MethodDelete, plan+"/sections/"+b, "")
+		require.Equal(t, http.StatusNoContent, code)
+		code, out = f.do(http.MethodGet, plan, "")
+		require.Equal(t, http.StatusOK, code)
+		assert.Empty(t, out["layoutJson"].(map[string]any)["nodes"])
+		code, _ = f.do(http.MethodDelete, plan+"/sections/"+b, "")
+		assert.Equal(t, http.StatusNotFound, code)
+		assert.Equal(t, 2, f.count(`SELECT count(*) FROM audit_log WHERE resource = $1 AND action = 'seating_plan.section_delete'`,
+			"seating_plan:"+plan))
+	})
+
+	t.Run("order is stable, editable and copied from the venue", func(t *testing.T) {
+		f := newZoneFixture(t, pool)
+		plan := f.plan("single")
+		p, err := f.plans.FindByID(ctx, plan)
+		require.NoError(t, err)
+		for _, v := range []struct {
+			name  string
+			order int
+		}{{"third", 2}, {"first", 1}, {"second", 1}} {
+			_, err := pool.Exec(ctx, `INSERT INTO venue_sections (venue_id, name, type, row_count, column_count, display_order)
+				VALUES ($1, $2, 'seated', 1, 1, $3)`, p.VenueID, v.name, v.order)
+			require.NoError(t, err)
+		}
+		_, err = f.sections.ProvisionFromVenue(ctx, plan, p.VenueID)
+		require.NoError(t, err)
+		names := func() (out []string) {
+			zones, err := f.sections.ListSectionsByPlan(ctx, plan)
+			require.NoError(t, err)
+			for _, z := range zones {
+				out = append(out, z.Name)
+			}
+			return out
+		}
+		assert.Equal(t, []string{"first", "second", "third"}, names())
+
+		added := f.zone(plan, fmt.Sprintf(seated, "added", 1, 1))
+		assert.Equal(t, []string{"first", "second", "third", "added"}, names())
+		code, _ := f.do(http.MethodPatch, plan+"/sections/"+added, `{"displayOrder":0}`)
+		require.Equal(t, http.StatusOK, code)
+		assert.Equal(t, []string{"added", "first", "second", "third"}, names())
+	})
+
+	t.Run("only the owner, only through the zone's own plan, only while draft", func(t *testing.T) {
+		f := newZoneFixture(t, pool)
+		plan, other := f.plan("single"), f.plan("single")
+		z := f.zone(plan, fmt.Sprintf(seated, "A", 1, 2))
+		calls := []struct{ method, suffix, body string }{
+			{http.MethodPatch, "", `{"rowCount":3}`},
+			{http.MethodDelete, "", ""},
+			{http.MethodPost, "/duplicate", ""},
+		}
+		for _, c := range calls {
+			code, _ := f.serve(f.echo, uuid.NewString(), c.method, "/api/seating-plans/"+plan+"/sections/"+z+c.suffix, c.body)
+			assert.Equal(t, http.StatusForbidden, code, "another account: %s%s", c.method, c.suffix)
+			code, _ = f.serve(f.echo, "", c.method, "/api/seating-plans/"+plan+"/sections/"+z+c.suffix, c.body)
+			assert.Equal(t, http.StatusUnauthorized, code, "signed out: %s%s", c.method, c.suffix)
+			code, _ = f.do(c.method, other+"/sections/"+z+c.suffix, c.body)
+			assert.Equal(t, http.StatusNotFound, code, "another plan: %s%s", c.method, c.suffix)
+			code, _ = f.do(c.method, plan+"/sections/not-an-id"+c.suffix, c.body)
+			assert.Equal(t, http.StatusNotFound, code, "bad id: %s%s", c.method, c.suffix)
+		}
+
+		code, out := f.do(http.MethodPost, plan+"/activate", "")
+		require.Equal(t, http.StatusOK, code, out)
+		for _, status := range []repository.PlanStatus{repository.PlanStatusActive, repository.PlanStatusInactive} {
+			require.Equal(t, status, f.status(plan))
+			for _, c := range calls {
+				code, out := f.do(c.method, plan+"/sections/"+z+c.suffix, c.body)
+				assert.Equal(t, http.StatusConflict, code, "%s %s%s: %v", status, c.method, c.suffix, out)
+			}
+			code, _ := f.do(http.MethodPost, plan+"/sections", fmt.Sprintf(seated, "B", 1, 1))
+			assert.Equal(t, http.StatusConflict, code)
+			if status == repository.PlanStatusActive {
+				code, _ := f.do(http.MethodPost, plan+"/deactivate", "")
+				require.Equal(t, http.StatusOK, code)
+			}
+		}
+		assert.Equal(t, 2, f.seats(z))
+	})
+
+	t.Run("a zone with holds or reservations stays untouched", func(t *testing.T) {
+		f := newZoneFixture(t, pool)
+		reservations := pgrepo.NewReservationRepo(pool)
+		cases := map[string]func(plan, zone string, seats []string){
+			"held": func(plan, _ string, seats []string) {
+				require.NoError(t, f.sections.HoldSeats(ctx, plan, seats, uuid.NewString(), time.Now().Add(time.Hour), 0))
+			},
+			"reserved": func(plan, zone string, seats []string) {
+				res := &repository.SeatReservation{ID: uuid.NewString(), Status: repository.ReservationStatusReserved, PlanID: plan, TicketID: uuid.NewString(), UserID: uuid.NewString(), SectionID: zone}
+				require.NoError(t, reservations.AtomicReserveAndCreate(ctx, seats, res, "10.00", 0))
+			},
+			"released reservation": func(plan, zone string, seats []string) {
+				res := &repository.SeatReservation{ID: uuid.NewString(), Status: repository.ReservationStatusReserved, PlanID: plan, TicketID: uuid.NewString(), UserID: uuid.NewString(), SectionID: zone}
+				require.NoError(t, reservations.AtomicReserveAndCreate(ctx, seats, res, "10.00", 0))
+				_, err := pool.Exec(ctx, `UPDATE seat_reservations SET status = 'RELEASED' WHERE plan_id = $1`, plan)
+				require.NoError(t, err)
+				_, err = pool.Exec(ctx, `UPDATE seats SET status = 'AVAILABLE', held_by = NULL WHERE section_id = $1`, zone)
+				require.NoError(t, err)
+			},
+		}
+		for name, use := range cases {
+			plan := f.plan("section")
+			z := f.zone(plan, `{"name":"A","type":"seated","rowCount":1,"columnCount":2,"price":"10"}`)
+			var seat string
+			require.NoError(t, pool.QueryRow(ctx, `SELECT id FROM seats WHERE section_id = $1 LIMIT 1`, z).Scan(&seat))
+			use(plan, z, []string{seat})
+
+			for _, body := range []string{`{"rowCount":3}`, `{"price":"1"}`, `{"name":"B"}`} {
+				code, out := f.do(http.MethodPatch, plan+"/sections/"+z, body)
+				assert.Equal(t, http.StatusConflict, code, "%s %s: %v", name, body, out)
+			}
+			code, out := f.do(http.MethodDelete, plan+"/sections/"+z, "")
+			assert.Equal(t, http.StatusConflict, code, "%s delete: %v", name, out)
+			assert.Equal(t, 2, f.seats(z), name)
+			assert.Equal(t, "10.00", f.price(z), name)
+			code, _ = f.do(http.MethodPost, plan+"/sections/"+z+"/duplicate", "")
+			assert.Equal(t, http.StatusCreated, code, "copying reads the zone only")
+		}
+
+		// A hold whose time has run out does not keep the zone locked.
+		plan := f.plan("single")
+		z := f.zone(plan, fmt.Sprintf(seated, "A", 1, 2))
+		_, err := pool.Exec(ctx, `UPDATE seats SET status = 'HELD', held_by = $2, held_until = now() - interval '1 minute' WHERE section_id = $1`, z, uuid.NewString())
+		require.NoError(t, err)
+		code, out := f.do(http.MethodDelete, plan+"/sections/"+z, "")
+		assert.Equal(t, http.StatusNoContent, code, out)
+	})
+
+	t.Run("REST and GraphQL activation give the same answer", func(t *testing.T) {
+		f := newZoneFixture(t, pool)
+		// Each case builds its own plan; want is the refusal, "" means on sale.
+		cases := []struct {
+			name, mode string
+			zones      []string
+			status     int
+			want       string
+			unpriced   []string
+		}{
+			{"no zones", "single", nil, 422, "plan must have at least one section before activation", nil},
+			{"no seats", "single", []string{`{"name":"A","type":"seated"}`}, 422, repository.ErrPlanHasNoSeats.Error(), nil},
+			{"ga priced per zone", "section", []string{`{"name":"G","type":"ga","columnCount":5,"price":"1"}`}, 400, repository.ErrGAInZonePricing.Error(), nil},
+			{"ga priced per seat", "seat", []string{`{"name":"G","type":"ga","columnCount":5}`}, 400, repository.ErrGAInZonePricing.Error(), nil},
+			{"two unpriced zones", "section", []string{
+				`{"name":"A","type":"seated","rowCount":1,"columnCount":1}`,
+				`{"name":"Free","type":"seated","rowCount":1,"columnCount":1,"price":"0"}`,
+				`{"name":"C","type":"seated","rowCount":1,"columnCount":1}`,
+			}, 422, "every zone needs a price before activation: A, C", []string{"A", "C"}},
+			{"every zone priced, one free", "section", []string{
+				`{"name":"Free","type":"seated","rowCount":1,"columnCount":1,"price":"0"}`,
+				`{"name":"A","type":"seated","rowCount":1,"columnCount":1,"price":"3"}`,
+			}, 200, "", nil},
+			{"single price needs no zone price", "single", []string{`{"name":"A","type":"seated","rowCount":1,"columnCount":1}`}, 200, "", nil},
+			{"per seat needs no zone price", "seat", []string{`{"name":"A","type":"seated","rowCount":1,"columnCount":1}`}, 200, "", nil},
+			{"ga without a row count", "single", []string{`{"name":"G","type":"ga","columnCount":5}`}, 200, "", nil},
+		}
+		for _, tc := range cases {
+			build := func() string {
+				plan := f.plan(tc.mode)
+				for _, z := range tc.zones {
+					f.zone(plan, z)
+				}
+				return plan
+			}
+			viaREST, viaGraphQL := build(), build()
+
+			code, rest := f.do(http.MethodPost, viaREST+"/activate", "")
+			gql := f.activateGraphQL(viaGraphQL)
+			assert.Equal(t, tc.status, code, "%s: %v", tc.name, rest)
+			assert.Equal(t, f.status(viaREST), f.status(viaGraphQL), tc.name)
+			errs, _ := gql["errors"].([]any)
+			if tc.want == "" {
+				assert.Empty(t, errs, tc.name)
+				assert.Equal(t, repository.PlanStatusActive, f.status(viaGraphQL), tc.name)
+				continue
+			}
+			assert.Equal(t, tc.want, rest["error"], tc.name)
+			require.Len(t, errs, 1, "%s: %v", tc.name, gql)
+			first := errs[0].(map[string]any)
+			assert.Equal(t, "unprocessable: "+tc.want, first["message"], tc.name)
+			assert.Equal(t, repository.PlanStatusDraft, f.status(viaGraphQL), tc.name)
+			if tc.unpriced != nil {
+				names := func(list any) (out []string) {
+					for _, z := range list.([]any) {
+						assert.NotEmpty(t, z.(map[string]any)["id"])
+						out = append(out, z.(map[string]any)["name"].(string))
+					}
+					return out
+				}
+				assert.Equal(t, tc.unpriced, names(rest["unpricedSections"]))
+				assert.Equal(t, tc.unpriced, names(first["extensions"].(map[string]any)["unpricedSections"]))
+			}
+		}
+	})
+
+	t.Run("a change and an activation take turns", func(t *testing.T) {
+		f := newZoneFixture(t, pool)
+		newPlan := func() (string, string) {
+			plan := f.plan("section")
+			return plan, f.zone(plan, `{"name":"A","type":"seated","rowCount":1,"columnCount":2,"price":"10"}`)
+		}
+		unprice := repository.ZoneChanges{Price: repository.PriceChange{Set: true}}
+		// hold runs first in a transaction that stays open while second starts.
+		hold := func(first, second func(ctx context.Context) error) error {
+			done := make(chan error, 1)
+			require.NoError(t, pgrepo.NewTxRunner(pool).InTx(ctx, func(txCtx context.Context, _ pgx.Tx) error {
+				require.NoError(t, first(txCtx))
+				go func() { done <- second(ctx) }()
+				select {
+				case err := <-done:
+					t.Errorf("did not wait for the open change, returned %v", err)
+					done <- err
+				case <-time.After(500 * time.Millisecond):
+				}
+				return nil
+			}))
+			return <-done
+		}
+
+		plan, z := newPlan()
+		err := hold(
+			func(ctx context.Context) error { _, _, err := f.sections.UpdateZone(ctx, plan, z, unprice); return err },
+			func(ctx context.Context) error { return f.plans.Activate(ctx, plan, 1) })
+		var unpriced *repository.UnpricedZonesError
+		assert.ErrorAs(t, err, &unpriced)
+		assert.Equal(t, repository.PlanStatusDraft, f.status(plan))
+
+		plan, z = newPlan()
+		err = hold(
+			func(ctx context.Context) error { return f.plans.Activate(ctx, plan, 1) },
+			func(ctx context.Context) error { _, _, err := f.sections.UpdateZone(ctx, plan, z, unprice); return err })
+		assert.ErrorIs(t, err, repository.ErrPlanNotDraft)
+		assert.Equal(t, "10.00", f.price(z))
+	})
+}
+
+func TestZoneMigration_KeepsExistingDataAndOldWrites(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping integration test in short mode")
+	}
+	ctx := context.Background()
+	pg, err := tcpostgres.Run(ctx, "postgres:16-alpine", tcpostgres.WithDatabase("venue_test"),
+		tcpostgres.WithUsername("venue_user"), tcpostgres.WithPassword("venue_pass"), tcpostgres.BasicWaitStrategies())
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = pg.Terminate(ctx) })
+	url, err := pg.ConnectionString(ctx, "sslmode=disable")
+	require.NoError(t, err)
+
+	m, err := migrate.New("file://../internal/migrations", url)
+	require.NoError(t, err)
+	require.NoError(t, m.Migrate(10))
+	pool, err := pgxpool.New(ctx, url)
+	require.NoError(t, err)
+	t.Cleanup(pool.Close)
+
+	var plan, tier string
+	require.NoError(t, pool.QueryRow(ctx, `
+		WITH v AS (INSERT INTO venues (organizer_id, name) VALUES (gen_random_uuid(), 'Old') RETURNING id, organizer_id)
+		INSERT INTO seating_plans (venue_id, ticket_id, organizer_id, name)
+		SELECT id, gen_random_uuid(), organizer_id, 'Old plan' FROM v RETURNING id`).Scan(&plan))
+	require.NoError(t, pool.QueryRow(ctx,
+		`INSERT INTO price_tiers (plan_id, name, price) VALUES ($1, 'VIP', 50) RETURNING id`, plan).Scan(&tier))
+	// The statement the previous release uses to add a section.
+	const oldInsert = `INSERT INTO sections (plan_id, name, type, row_count, column_count, price_tier_id, created_at)
+		VALUES ($1, $2, 'seated', 1, 1, $3, $4)`
+	_, err = pool.Exec(ctx, oldInsert, plan, "later", tier, time.Now())
+	require.NoError(t, err)
+	_, err = pool.Exec(ctx, oldInsert, plan, "earlier", nil, time.Now().Add(-time.Hour))
+	require.NoError(t, err)
+
+	require.NoError(t, migrations.Run(url, zap.NewNop()))
+
+	sections := pgrepo.NewSectionRepo(pool)
+	check := func() {
+		zones, err := sections.ListSectionsByPlan(ctx, plan)
+		require.NoError(t, err)
+		require.Len(t, zones, 2)
+		assert.Equal(t, "earlier", zones[0].Name, "existing rows keep their creation order")
+		assert.Nil(t, zones[0].Price)
+		assert.Zero(t, zones[0].DisplayOrder)
+		require.NotNil(t, zones[1].Price)
+		assert.Equal(t, "50.00", *zones[1].Price)
+	}
+	check()
+	_, err = pool.Exec(ctx, oldInsert, plan, "old release after migrating", nil, time.Now())
+	require.NoError(t, err)
+	_, err = pool.Exec(ctx, `DELETE FROM sections WHERE name = 'old release after migrating'`)
+	require.NoError(t, err)
+
+	require.NoError(t, m.Migrate(10), "011 rolls back")
+	require.NoError(t, m.Migrate(11))
+	check()
+}
