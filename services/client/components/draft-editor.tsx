@@ -1,6 +1,6 @@
 "use client";
 import { useDraftNavigation } from "./use-draft-navigation";
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
 import Link from "next/link";
 import {
@@ -38,6 +38,7 @@ export function DraftEditor(initial: Snapshot) {
   const [error, setError] = useState("");
   const [missing, setMissing] = useState<{ id: string; name: string }[]>([]);
   const price = useRef<HTMLInputElement>(null);
+  const settled = useMemo(() => restore(saved), [saved]);
   const z = zones[index];
   const ga = zones.some((s) => s.type === "ga");
   const pricedStanding = zones.find((s) => s.type === "ga" && s.price);
@@ -305,6 +306,7 @@ export function DraftEditor(initial: Snapshot) {
         <div className="grid gap-4 lg:grid-cols-[minmax(0,1fr)_320px] items-start">
           <DraftHall
             busy={busy}
+            saved={settled}
             zones={zones}
             mode={mode}
             selected={index}

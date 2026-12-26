@@ -292,3 +292,134 @@ it.each(["keyboard", "pointer"])(
     expect(pixels(front.style.width)).toBe(184);
   },
 );
+
+// Drags with the hall drawn at one pixel per plan unit.
+function pointer(target: HTMLElement) {
+  const hall = target.parentElement!;
+  Object.defineProperty(hall, "clientWidth", { value: 772 });
+  target.setPointerCapture = vi.fn();
+  const init = { pointerId: 1, isPrimary: true };
+  return {
+    down: (x: number, y: number, from: Element = target) =>
+      fireEvent.pointerDown(from, { ...init, clientX: x, clientY: y }),
+    move: (x: number, y: number) =>
+      fireEvent.pointerMove(target, { ...init, clientX: x, clientY: y }),
+    up: () => fireEvent.lostPointerCapture(target, init),
+  };
+}
+const at = (x: number, y: number, width = 200, height = 120) => ({
+  position: { x, y },
+  size: { width, height },
+  data: {},
+});
+async function savedBox() {
+  vi.mocked(saveDraft)
+    .mockReset()
+    .mockImplementationOnce(async (saved, zones) => ({
+      saved,
+      zones,
+      error: "stop",
+      missing: [],
+    }));
+  fireEvent.click(button("Save changes"));
+  await screen.findByText("stop");
+  return vi.mocked(saveDraft).mock.calls[0][1][0].box;
+}
+it.each([
+  ["top left", -8, { x: 0, y: 0 }],
+  ["bottom right", 8, { x: 572, y: 340 }],
+])(
+  "stops a zone at the %s edge without rescaling the hall",
+  async (_, step, corner) => {
+    const nodes = [
+      { id: "a", ...at(300, 170) },
+      { id: "b", ...at(300, 10, 150, 74) },
+    ];
+    render(
+      <DraftEditor
+        plan={{ ...plan, layoutJson: { nodes } }}
+        sections={sections}
+      />,
+    );
+    const front = button("Arrange Front");
+    const rear = button("Arrange Rear");
+    const hall = front.parentElement!;
+    const before = [hall.style.cssText, rear.style.cssText];
+    const drag = pointer(front);
+    // Around the other zone, then well past the edge in small steps.
+    const side = step < 0 ? -210 : 210;
+    drag.down(400, 230);
+    drag.move(400 + side, 230);
+    for (let i = 1; i <= 100; i++)
+      drag.move(400 + side + i * step, 230 + i * step);
+    expect([hall.style.cssText, rear.style.cssText]).toEqual(before);
+    expect(screen.getByText("Keep the zone inside the hall.")).toBeVisible();
+    drag.up();
+    expect([hall.style.cssText, rear.style.cssText]).toEqual(before);
+    expect(await savedBox()).toEqual({ ...corner, width: 200, height: 120 });
+  },
+);
+it("opens a zone saved outside the hall where it is, and lets it come in", async () => {
+  const nodes = [
+    { id: "a", ...at(-60, -30) },
+    { id: "b", ...at(300, 300) },
+  ];
+  render(
+    <DraftEditor
+      plan={{ ...plan, layoutJson: { nodes } }}
+      sections={sections}
+    />,
+  );
+  const front = button("Arrange Front");
+  const size = front.parentElement!.style.cssText;
+  expect(front.style.left).toBe("0%");
+  fireEvent.keyDown(front, { key: "ArrowLeft" });
+  expect(screen.getByText("Keep the zone inside the hall.")).toBeVisible();
+  expect(button("Save changes")).toBeDisabled();
+  for (let i = 0; i < 3; i++) fireEvent.keyDown(front, { key: "ArrowRight" });
+  // The hall keeps its size until this is saved.
+  expect(front.parentElement!.style.cssText).toBe(size);
+  expect(await savedBox()).toMatchObject({ x: -36, y: -30 });
+});
+it("keeps the zone under the pointer when the hall scrolls or shifts", () => {
+  render(<DraftEditor plan={plan} sections={sections} />);
+  const front = button("Arrange Front");
+  const hall = front.parentElement!;
+  const drag = pointer(front);
+  const left = () => Math.round((parseFloat(front.style.left) * 772) / 100);
+  const start = left();
+  drag.down(100, 60);
+  // Scrolled down by 240 while the pointer stays where it is.
+  hall.getBoundingClientRect = () => ({ left: 0, top: -240 }) as DOMRect;
+  drag.move(100, 60);
+  const top = Math.round((parseFloat(front.style.top) * 460) / 100);
+  expect([left(), top]).toEqual([start, 256]);
+});
+it("stops resizing at the edge and at the smallest size", async () => {
+  const nodes = [
+    { id: "a", ...at(300, 200) },
+    { id: "b", ...at(0, 0, 150, 74) },
+  ];
+  render(
+    <DraftEditor
+      plan={{ ...plan, layoutJson: { nodes } }}
+      sections={sections}
+    />,
+  );
+  const front = button("Arrange Front");
+  const drag = pointer(front);
+  const size = front.parentElement!.style.cssText;
+  drag.down(500, 320, front.querySelector("[data-resize]")!);
+  drag.move(200, 100);
+  expect(screen.getByText("This zone is at its minimum size.")).toBeVisible();
+  for (let x = 500; x < 1500; x += 50) drag.move(x, 900);
+  expect(front.parentElement!.style.cssText).toBe(size);
+  expect(await savedBox()).toEqual({ x: 300, y: 200, width: 472, height: 260 });
+});
+it("scrolls a zone moved with the keyboard into view", async () => {
+  render(<DraftEditor plan={plan} sections={sections} />);
+  const front = button("Arrange Front");
+  const scroll = vi.spyOn(front, "scrollIntoView");
+  fireEvent.keyDown(front, { key: "ArrowDown" });
+  await waitFor(() => expect(scroll).toHaveBeenCalled());
+});

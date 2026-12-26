@@ -33,8 +33,34 @@ function priceLabel(z: Zone, mode: Mode) {
       ? "Free"
       : "$" + Number(z.price).toFixed(2);
 }
+// The hall as drawn: its edges in plan units, and the least it may be shrunk.
+type Frame = {
+  left: number;
+  top: number;
+  right: number;
+  bottom: number;
+  scale: number;
+};
+// A plan saved earlier may already reach past the usual hall, so it is drawn
+// around whatever is there.
+function frameAround(boxes: Box[]): Frame {
+  return {
+    left: Math.min(0, ...boxes.map((b) => b.x)),
+    top: Math.min(0, ...boxes.map((b) => b.y)),
+    right: Math.max(772, ...boxes.map((b) => b.x + b.width)),
+    bottom: Math.max(460, ...boxes.map((b) => b.y + b.height)),
+    // Scroll inside the hall instead of shrinking cards below three lines.
+    scale: Math.max(
+      0.42,
+      ...boxes.map((b) => Math.max(136 / b.width, 68 / b.height)),
+    ),
+  };
+}
+const clamp = (n: number, min: number, max: number) =>
+  Math.max(min, Math.min(n, max));
 export function DraftHall({
   busy,
+  saved,
   zones,
   selected,
   mode,
@@ -43,6 +69,7 @@ export function DraftHall({
   move,
 }: {
   busy: boolean;
+  saved: Zone[];
   zones: Zone[];
   selected: number;
   mode: Mode;
@@ -56,30 +83,40 @@ export function DraftHall({
     y: number;
     box: Box;
     resize: boolean;
-    scale: number;
     pointer: number;
     started: boolean;
   } | null>(null);
-  const left = Math.min(0, ...zones.map((z) => z.box.x - 16)),
-    top = Math.min(0, ...zones.map((z) => z.box.y - 16));
-  const width =
-    Math.max(772, ...zones.map((z) => z.box.x + z.box.width + 16)) - left;
-  const height =
-    Math.max(460, ...zones.map((z) => z.box.y + z.box.height + 16)) - top;
+  // Moving a zone must not change the hall it moves in: that would rescale every
+  // zone and pull this one away from the pointer. The edges therefore include
+  // the saved plan, and nothing about the hall changes while the pointer is down.
+  const [held, hold] = useState<{ id: string; frame: Frame } | null>(null);
+  const frame =
+    held && zones.some((zone) => zone.id === held.id)
+      ? held.frame
+      : frameAround([...saved, ...zones].map((zone) => zone.box));
+  const { left, top, right, bottom, scale } = frame;
+  const width = right - left;
+  const height = bottom - top;
   function change(i: number, b: Box, dx: number, dy: number, resize: boolean) {
-    const next = resize
-      ? { ...b, width: b.width + dx, height: b.height + dy }
-      : { ...b, x: b.x + dx, y: b.y + dy };
     if (busy) return;
-    if (next.width < 150 || next.height < 74)
-      return setNotice("This zone is at its minimum size.");
-    if (
-      next.x < left ||
-      next.y < top ||
-      next.x + next.width > width + left ||
-      next.y + next.height > height + top
-    )
-      return setNotice("Keep the zone inside the hall.");
+    // Stop at the edge, even when a fast drag jumps past it. A zone saved
+    // outside the hall may come in from there but not go further out.
+    const next = resize
+      ? {
+          ...b,
+          width: clamp(b.width + dx, 150, right - b.x),
+          height: clamp(b.height + dy, 74, bottom - b.y),
+        }
+      : {
+          ...b,
+          x: clamp(b.x + dx, Math.min(0, b.x), right - b.width),
+          y: clamp(b.y + dy, Math.min(0, b.y), bottom - b.height),
+        };
+    const small =
+      resize && (b.width + dx < next.width || b.height + dy < next.height);
+    const outside = resize
+      ? b.width + dx > next.width || b.height + dy > next.height
+      : next.x !== b.x + dx || next.y !== b.y + dy;
     // Legacy overlaps may take several steps to escape in either direction.
     // Compare with the last accepted box, not the pointer's drag origin, so
     // each cleared neighbour immediately becomes a boundary again.
@@ -90,14 +127,26 @@ export function DraftHall({
       .map((z) => z.box);
     if (!fits(next, obstacles))
       return setNotice("Zones cannot overlap. Move into an open space.");
-    setNotice("");
-    move(i, next);
+    setNotice(
+      small
+        ? "This zone is at its minimum size."
+        : outside
+          ? "Keep the zone inside the hall."
+          : "",
+    );
+    const same = (["x", "y", "width", "height"] as const).every(
+      (side) => next[side] === current[side],
+    );
+    if (!same) move(i, next);
   }
-  // Allow internal scrolling instead of shrinking legacy cards below three lines.
-  const scale = Math.max(
-    0.42,
-    ...zones.map(({ box }) => Math.max(136 / box.width, 68 / box.height)),
-  );
+  // Where the pointer is in the hall, so that scrolling it, or text wrapping
+  // above it, does not separate the zone from the pointer.
+  function position(e: React.PointerEvent<HTMLElement>) {
+    const hall = e.currentTarget.parentElement!;
+    const { left: x, top: y } = hall.getBoundingClientRect();
+    const units = width / hall.clientWidth;
+    return { x: (e.clientX - x) * units, y: (e.clientY - y) * units, units };
+  }
   return (
     <section className="min-w-0 rounded-2xl border border-line bg-card p-3 sm:p-5">
       <div className="flex items-center justify-between mb-4">
@@ -149,20 +198,22 @@ export function DraftHall({
                   setNotice("");
                   select(i);
                   e.currentTarget.setPointerCapture(e.pointerId);
+                  hold({ id: z.id, frame });
+                  const { x, y } = position(e);
                   drag.current = {
                     pointer: e.pointerId,
                     started: false,
-                    x: e.clientX,
-                    y: e.clientY,
+                    x,
+                    y,
                     box: b,
                     resize:
                       e.target instanceof HTMLElement &&
                       e.target.hasAttribute("data-resize"),
-                    scale: width / e.currentTarget.parentElement!.clientWidth,
                   };
                 }}
                 onLostPointerCapture={() => {
                   drag.current = null;
+                  hold(null);
                 }}
                 onPointerMove={(e) => {
                   const d = drag.current;
@@ -171,19 +222,12 @@ export function DraftHall({
                     return;
                   }
                   if (!d || e.pointerId !== d.pointer) return;
-                  if (
-                    !d.started &&
-                    Math.hypot(e.clientX - d.x, e.clientY - d.y) < 5
-                  )
-                    return;
+                  const { x, y, units } = position(e);
+                  const dx = x - d.x;
+                  const dy = y - d.y;
+                  if (!d.started && Math.hypot(dx, dy) < 5 * units) return;
                   d.started = true;
-                  change(
-                    i,
-                    d.box,
-                    Math.round((e.clientX - d.x) * d.scale),
-                    Math.round((e.clientY - d.y) * d.scale),
-                    d.resize,
-                  );
+                  change(i, d.box, Math.round(dx), Math.round(dy), d.resize);
                 }}
                 onKeyDown={(e) => {
                   if (busy) return;
@@ -195,6 +239,13 @@ export function DraftHall({
                     e.preventDefault();
                     select(i);
                     change(i, b, dx, dy, e.shiftKey);
+                    const zone = e.currentTarget;
+                    requestAnimationFrame(() =>
+                      zone.scrollIntoView({
+                        block: "nearest",
+                        inline: "nearest",
+                      }),
+                    );
                   }
                 }}
               >

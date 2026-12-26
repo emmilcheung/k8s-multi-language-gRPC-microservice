@@ -261,3 +261,40 @@ test("a save can be retried after its reply is lost and more edits were made", a
   await expect(button(page, "Arrange Gallery")).toBeVisible();
   await expect(page.getByRole("button", { name: /^Arrange / })).toHaveCount(2);
 });
+
+test("a zone dragged past the edge stops there and nothing else moves", async ({
+  page,
+}) => {
+  await openDraftPlan(page);
+  const floor = button(page, "Arrange Floor A");
+  await button(page, "Add zone").click();
+  const other = button(page, "Arrange Zone 2");
+  const still = await other.boundingBox();
+  const start = (await floor.boundingBox())!;
+  const hall = (await floor.locator("..").boundingBox())!;
+  const middle = {
+    x: start.x + start.width / 2,
+    y: start.y + start.height / 2,
+  };
+  await page.mouse.move(middle.x, middle.y);
+  await page.mouse.down();
+  await page.mouse.move(middle.x - 300, middle.y - 200, { steps: 40 });
+  const stopped = (await floor.boundingBox())!;
+  expect(stopped.x).toBeCloseTo(hall.x, 0);
+  expect(stopped.y).toBeCloseTo(hall.y, 0);
+  expect(await other.boundingBox()).toEqual(still);
+  // Coming back, the zone meets the pointer where it was picked up.
+  await page.mouse.move(middle.x, middle.y + 10, { steps: 10 });
+  const back = (await floor.boundingBox())!;
+  expect(Math.abs(back.x - start.x)).toBeLessThan(2);
+  expect(Math.abs(back.y - start.y - 10)).toBeLessThan(2);
+  await page.mouse.move(middle.x - 300, middle.y - 200, { steps: 10 });
+  await page.mouse.up();
+  await save(page);
+  await page.reload();
+  await expect(floor).toBeVisible();
+  expect(await floor.evaluate((el) => [el.style.left, el.style.top])).toEqual([
+    "0%",
+    "0%",
+  ]);
+});
