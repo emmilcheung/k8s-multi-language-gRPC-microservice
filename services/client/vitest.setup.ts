@@ -2,6 +2,9 @@
 import "@testing-library/jest-dom";
 import { vi } from "vitest";
 
+// jsdom does no layout, so it has no scrollIntoView.
+Element.prototype.scrollIntoView ??= vi.fn();
+
 // next/navigation has no Router context in jsdom.
 // Provide no-op stubs so components that call useRouter / usePathname etc.
 // can be unit-tested without a full Next.js render environment.

@@ -1,0 +1,470 @@
+"use client";
+import { useDraftNavigation } from "./use-draft-navigation";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { useRouter } from "next/navigation";
+import Link from "next/link";
+import {
+  ArrowLeft,
+  ArrowUp,
+  ArrowDown,
+  Copy,
+  Trash2,
+  Users,
+  Check,
+} from "lucide-react";
+import { Button } from "@/components/ui/button";
+import { Input } from "@/components/ui/input";
+import { saveDraft, isPlanActive } from "@/app/actions/draft-plan";
+import {
+  capacity,
+  place,
+  restore,
+  validPrice,
+  type Snapshot,
+  type Zone,
+  type Mode,
+} from "@/lib/draft-plan";
+import { DraftHall } from "./draft-hall";
+
+const selectStyle =
+  "block w-full rounded-lg bg-subtle border border-line h-10 px-2 font-normal text-sm";
+export function DraftEditor(initial: Snapshot) {
+  const [saved, setSaved] = useState(initial);
+  const [zones, setZones] = useState(() => restore(initial));
+  const [mode, setMode] = useState<Mode>(initial.plan.pricingMode ?? "single");
+  const [index, select] = useState(0);
+  const [dirty, setDirty] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  const [missing, setMissing] = useState<{ id: string; name: string }[]>([]);
+  const price = useRef<HTMLInputElement>(null);
+  const settled = useMemo(() => restore(saved), [saved]);
+  const z = zones[index];
+  const ga = zones.some((s) => s.type === "ga");
+  const pricedStanding = zones.find((s) => s.type === "ga" && s.price);
+  const unpriced = zones.filter((s) => !s.price);
+  useDraftNavigation(dirty);
+  // Back and Forward show pages from the router's memory, however old. Once a
+  // save may have reached the server, forget them all on the way out, so neither
+  // this editor nor a page that summarises the plan comes back from before it.
+  // Doing it here rather than after each save also covers a lost reply, and
+  // cannot replace this screen while it holds edits.
+  const router = useRouter();
+  const attempted = useRef(false);
+  useEffect(
+    () => () => {
+      if (attempted.current) router.refresh();
+    },
+    [router],
+  );
+  const earlier = useRef<HTMLButtonElement>(null);
+  const later = useRef<HTMLButtonElement>(null);
+  function edit(next: Zone[]) {
+    setZones(next);
+    setDirty(true);
+    setError("");
+    setMissing((m) =>
+      m.filter((item) => next.some((s) => s.id === item.id && !s.price)),
+    );
+  }
+  function update(values: Partial<Zone>, i = index) {
+    edit(zones.map((s, j) => (j === i ? { ...s, ...values } : s)));
+  }
+  function add(source?: Zone) {
+    const box = place(
+      zones.map((s) => s.box),
+      source && { width: source.box.width, height: source.box.height },
+    );
+    const fresh: Zone = {
+      id: "new-" + crypto.randomUUID(),
+      name: source ? source.name + " (copy)" : "Zone " + (zones.length + 1),
+      type: source?.type ?? "seated",
+      rowCount: source?.rowCount ?? 5,
+      columnCount: source?.columnCount ?? 8,
+      price: source?.price ?? "",
+      box,
+    };
+    edit([...zones, fresh]);
+    select(zones.length);
+  }
+  function reorder(delta: number) {
+    const next = [...zones];
+    next.splice(index, 1);
+    next.splice(index + delta, 0, z);
+    edit(next);
+    select(index + delta);
+    if (index + delta === 0 || index + delta === zones.length - 1) {
+      requestAnimationFrame(() =>
+        (delta < 0 ? later : earlier).current?.focus(),
+      );
+    }
+  }
+  function pricing(value: Mode) {
+    if (
+      value === "single" &&
+      zones.some((s) => s.price) &&
+      !window.confirm(
+        "Remove all zone prices and use the event price when you save?",
+      )
+    )
+      return;
+    setMode(value);
+    setMissing([]);
+    edit(value === "single" ? zones.map((s) => ({ ...s, price: "" })) : zones);
+  }
+  async function save(activate: boolean) {
+    const invalid = zones.findIndex(
+      (s) =>
+        !s.name.trim() ||
+        (s.price && !validPrice(s.price)) ||
+        ![s.columnCount, ...(s.type === "ga" ? [] : [s.rowCount])].every(
+          (n) => Number.isSafeInteger(n) && n > 0,
+        ),
+    );
+    if (invalid !== -1) {
+      select(invalid);
+      setError(
+        "Check zone " +
+          (invalid + 1) +
+          ". Enter a name, positive whole counts and a price with up to two decimal places.",
+      );
+      return;
+    }
+    attempted.current = true;
+    setBusy(true);
+    setError("");
+    setMissing([]);
+    try {
+      const result = await saveDraft(saved, zones, mode, activate);
+      setSaved(result.saved);
+      setZones(result.zones);
+      setDirty(!activate && !!result.error);
+      setError(result.error);
+      setMissing(result.missing);
+      if (!result.error && activate) {
+        window.location.reload();
+        return;
+      }
+    } catch {
+      if (activate && (await isPlanActive(saved.plan.id).catch(() => false))) {
+        window.location.reload();
+        return;
+      }
+      // Retrying the same values again adds nothing to explain.
+      const pending = saved.pending ?? [];
+      const known = pending.some(
+        (a) => !a.write && a.zones === zones && a.mode === mode,
+      );
+      if (!activate && !known)
+        setSaved({ ...saved, pending: [...pending, { zones, mode }] });
+      setError(
+        activate
+          ? "Activation could not be confirmed. Retry to check whether the plan is active."
+          : "Save could not be confirmed. Check your connection and retry.",
+      );
+    }
+    setBusy(false);
+  }
+  return (
+    <div className="space-y-4">
+      <Link
+        href={"/tickets/" + initial.plan.ticketId}
+        className="inline-flex gap-2 items-center text-sm text-mute hover:text-ink"
+      >
+        <ArrowLeft size={15} />
+        Back to Ticket
+      </Link>
+      <fieldset disabled={busy} className="min-w-0 space-y-4">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="min-w-0">
+            <div className="text-xs font-semibold tracking-widest text-accent mb-1">
+              <span>DRAFT</span> SEATING PLAN
+            </div>
+            <h1 className="font-bold tracking-tight text-2xl sm:text-3xl break-words">
+              {initial.plan.name}
+            </h1>
+          </div>
+          <div className="flex items-center gap-3">
+            <span
+              className="text-xs text-mute inline-flex items-center gap-1"
+              role="status"
+            >
+              {busy ? (
+                "Saving…"
+              ) : dirty ? (
+                "Unsaved changes"
+              ) : (
+                <>
+                  <Check size={15} />
+                  Saved
+                </>
+              )}
+            </span>
+            <Button
+              size="lg"
+              variant="outline"
+              disabled={!dirty}
+              onClick={() => save(false)}
+            >
+              Save changes
+            </Button>
+          </div>
+        </div>
+        <div className="flex flex-wrap items-center gap-x-4 gap-y-2">
+          <select
+            aria-label="Pricing"
+            value={mode}
+            onChange={(e) => pricing(e.target.value as Mode)}
+            className={selectStyle + " max-w-48"}
+          >
+            <option value="single">One event price</option>
+            <option disabled={ga} value="section">
+              Price per zone
+            </option>
+            {initial.plan.pricingMode === "seat" && (
+              <option value="seat" disabled={ga}>
+                Existing seat prices
+              </option>
+            )}
+          </select>
+          <p className="text-sm text-mute">
+            {pricedStanding
+              ? "Clear the price override on " +
+                pricedStanding.name +
+                " before activating."
+              : ga
+                ? "Standing zones require one event price."
+                : mode === "single"
+                  ? "Zones without a price use the event price."
+                  : mode === "seat"
+                    ? "Existing seat pricing is preserved."
+                    : "Every zone needs a price. Enter 0 for free admission."}
+          </p>
+        </div>
+        <div className="flex flex-wrap items-center gap-3 sm:gap-6 rounded-2xl bg-slate-950 px-4 sm:px-6 py-4 text-white text-sm">
+          <strong className="text-lime-200 flex items-center gap-2 text-lg sm:text-xl">
+            <Users size={20} />
+            {zones
+              .reduce((n, s) => n + capacity(s), 0)
+              .toLocaleString("en-US")}{" "}
+            people
+          </strong>
+          <span>
+            {zones.length} {zones.length === 1 ? "zone" : "zones"}
+          </span>
+          {mode === "section" && !!unpriced.length && (
+            <span className="text-amber-200">
+              {unpriced.length} missing{" "}
+              {unpriced.length === 1 ? "price" : "prices"}
+            </span>
+          )}
+          <Button
+            size="lg"
+            className="sm:ml-auto bg-lime-200 text-slate-950 hover:bg-lime-100 disabled:opacity-60"
+            disabled={
+              !zones.length ||
+              dirty ||
+              !!pricedStanding ||
+              (ga && mode !== "single")
+            }
+            onClick={() => save(true)}
+          >
+            Activate Plan
+          </Button>
+          {dirty && <span className="text-xs">Save before activating</span>}
+        </div>
+        {(error || missing.length > 0) && (
+          <div
+            role="alert"
+            className="rounded-xl border border-bad/30 bg-bad/5 p-3 text-sm text-bad"
+          >
+            {error || "Still missing a price:"}
+            {missing.map((item) => (
+              <button
+                key={item.id}
+                className="underline ml-3 font-semibold"
+                onClick={() => {
+                  const i = zones.findIndex((s) => s.id === item.id);
+                  if (i < 0) {
+                    window.location.reload();
+                    return;
+                  }
+                  select(i);
+                  requestAnimationFrame(() => price.current?.focus());
+                }}
+              >
+                {zones.some((s) => s.id === item.id)
+                  ? zones.findIndex((s) => s.id === item.id) +
+                    1 +
+                    " · " +
+                    item.name
+                  : "Reload to see " + item.name}
+              </button>
+            ))}
+          </div>
+        )}
+        <div className="grid gap-4 lg:grid-cols-[minmax(0,1fr)_320px] items-start">
+          <DraftHall
+            busy={busy}
+            saved={settled}
+            zones={zones}
+            mode={mode}
+            selected={index}
+            select={select}
+            add={() => add()}
+            move={(i, box) => update({ box }, i)}
+          />
+          <section className="rounded-2xl border border-line bg-card p-5 space-y-4 min-w-0 text-sm font-medium [&_label]:block [&_label>*]:mt-1.5 [&_input]:h-10">
+            <div className="flex items-baseline justify-between">
+              <h2 className="text-lg font-semibold">Zone settings</h2>
+              {z && <span className="text-accent">{capacity(z)} people</span>}
+            </div>
+            {!z ? (
+              <p className="text-mute">
+                Add your first zone to set capacity and pricing.
+              </p>
+            ) : (
+              <>
+                <label>
+                  Editing
+                  <select
+                    className={selectStyle + " text-accent"}
+                    value={index}
+                    onChange={(e) => select(Number(e.target.value))}
+                  >
+                    {zones.map((s, i) => (
+                      <option key={s.id} value={i}>
+                        {i + 1} · {s.name}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+                <label>
+                  Zone name
+                  <Input
+                    value={z.name}
+                    onChange={(e) => update({ name: e.target.value })}
+                  />
+                </label>
+                <label>
+                  Zone type
+                  <select
+                    className={selectStyle}
+                    value={z.type}
+                    onChange={(e) =>
+                      update({
+                        type: e.target.value as Zone["type"],
+                        rowCount: z.rowCount || 1,
+                      })
+                    }
+                  >
+                    <option value="seated">Seated</option>
+                    <option
+                      value="ga"
+                      disabled={mode !== "single" || !!z.price}
+                    >
+                      Standing · event price only
+                    </option>
+                  </select>
+                </label>
+                {mode === "section" && z.type === "seated" && (
+                  <label>
+                    Zone price ($)
+                    <Input
+                      ref={price}
+                      inputMode="decimal"
+                      aria-invalid={missing.some((m) => m.id === z.id)}
+                      placeholder="Needs price"
+                      value={z.price}
+                      onChange={(e) => update({ price: e.target.value })}
+                    />
+                  </label>
+                )}
+                {mode === "single" && !!z.price && (
+                  <Button
+                    variant="outline"
+                    onClick={() => update({ price: "" })}
+                  >
+                    Clear {z.price} override
+                  </Button>
+                )}
+                <div className="flex gap-3 [&>label]:flex-1">
+                  {z.type === "seated" && (
+                    <label>
+                      Rows
+                      <Input
+                        type="number"
+                        min={1}
+                        value={z.rowCount || ""}
+                        onChange={(e) =>
+                          update({ rowCount: Number(e.target.value) })
+                        }
+                      />
+                    </label>
+                  )}
+                  <label>
+                    {z.type === "ga" ? "Capacity" : "Seats per row"}
+                    <Input
+                      type="number"
+                      min={1}
+                      value={z.columnCount || ""}
+                      onChange={(e) =>
+                        update({ columnCount: Number(e.target.value) })
+                      }
+                    />
+                  </label>
+                </div>
+                <p className="text-xs text-mute font-normal">
+                  Changing type or capacity regenerates seats on save.
+                </p>
+                <div className="flex items-center gap-2 border-t border-line pt-4">
+                  <span className="mr-auto">Zone order</span>
+                  <Button
+                    variant="outline"
+                    ref={earlier}
+                    aria-label="Move earlier"
+                    disabled={!index}
+                    onClick={() => reorder(-1)}
+                  >
+                    <ArrowUp />
+                  </Button>
+                  <Button
+                    variant="outline"
+                    ref={later}
+                    aria-label="Move later"
+                    disabled={index === zones.length - 1}
+                    onClick={() => reorder(1)}
+                  >
+                    <ArrowDown />
+                  </Button>
+                </div>
+                <div className="flex gap-2">
+                  <Button variant="outline" onClick={() => add(z)}>
+                    <Copy />
+                    Duplicate
+                  </Button>
+                  <Button
+                    variant="destructive"
+                    onClick={() => {
+                      if (
+                        confirm(
+                          "Delete " + z.name + " and its seats when you save?",
+                        )
+                      ) {
+                        edit(zones.filter((s) => s !== z));
+                        select(Math.max(0, index - 1));
+                      }
+                    }}
+                  >
+                    <Trash2 />
+                    Delete
+                  </Button>
+                </div>
+              </>
+            )}
+          </section>
+        </div>
+      </fieldset>
+    </div>
+  );
+}

@@ -1,6 +1,5 @@
+import { DraftEditor } from "@/components/draft-editor";
 // app/tickets/[ticketId]/plans/[planId]/page.tsx — Ticket-scoped plan detail page.
-// Shows plan info, sections, and allows adding sections + activating.
-// Draft plans get the full interactive SeatingPlanCanvas editor.
 
 export const dynamic = "force-dynamic";
 
@@ -8,16 +7,13 @@ import { cookies } from "next/headers";
 import { redirect, notFound } from "next/navigation";
 import Link from "next/link";
 import { ApiError, serverApi } from "@/lib/api";
-import { createPriceTier, createSection, fetchPriceTiers } from "@/app/actions/venues";
+import { fetchPriceTiers } from "@/app/actions/venues";
 import { replaceInactivePlan } from "@/app/actions/tickets";
 import { buttonVariants } from "@/components/ui/button-variants";
 import { Badge } from "@/components/ui/badge";
-import { SeatingPlanCanvas } from "@/components/seating-plan-canvas";
-import { SectionForm } from "@/components/section-form";
 import { ActivatePlanButton } from "@/components/activate-plan-button";
 import { DeactivatePlanButton } from "@/components/deactivate-plan-button";
 import { ReplacePlanButton } from "@/components/replace-plan-button";
-import { PriceTierForm } from "@/components/price-tier-form";
 import { cn } from "@/lib/utils";
 import {
   ArrowLeft,
@@ -27,7 +23,6 @@ import {
   Grid3X3,
 } from "lucide-react";
 import type { SeatingPlan, Section, PriceTier } from "@/lib/types";
-import type { PlanState } from "@/app/actions/venues";
 
 interface Props {
   params: Promise<{ ticketId: string; planId: string }>;
@@ -40,11 +35,11 @@ async function loadTicketAndPlan(ticketId: string, planId: string) {
 
   for (let attempt = 0; attempt <= TICKET_PLAN_LOAD_RETRY_DELAYS_MS.length; attempt += 1) {
     try {
-      const [plan, sectionsData, tiers] = await Promise.all([
+      const [plan, sectionsData] = await Promise.all([
         serverApi<SeatingPlan>(`/api/seating-plans/${planId}`),
         serverApi<{ sections: Section[] }>(`/api/seating-plans/${planId}/sections`),
-        fetchPriceTiers(planId),
       ]);
+      const tiers = plan.status === "draft" ? [] : await fetchPriceTiers(planId);
       return { plan, sectionsData, tiers };
     } catch (error) {
       lastError = error;
@@ -97,20 +92,13 @@ export default async function TicketPlanDetailPage({ params }: Props) {
 
   const sections = sectionsData?.sections ?? [];
 
-  const addTierAction = createPriceTier.bind(null, planId, "", ticketId) as (
-    prev: PlanState,
-    formData: FormData
-  ) => Promise<PlanState>;
-  const addSectionAction = createSection.bind(null, planId, "", ticketId) as (
-    prev: PlanState,
-    formData: FormData
-  ) => Promise<PlanState>;
+  if (plan.status === "draft") return <DraftEditor key={planId} plan={plan} sections={sections} />;
+
   const replacePlanAction = replaceInactivePlan.bind(null, ticketId, planId);
 
-  const isDraft = plan.status === "draft";
   const isActive = plan.status === "active";
   const isInactive = plan.status === "inactive";
-  const canActivate = (isDraft || isInactive) && sections.length > 0;
+  const canActivate = isInactive && sections.length > 0;
 
   return (
     <div className="flex flex-col gap-8 max-w-6xl mx-auto">
@@ -178,27 +166,6 @@ export default async function TicketPlanDetailPage({ params }: Props) {
         )}
       </div>
 
-      {/* Canvas for draft plans — interactive once at least one section exists. */}
-      {isDraft && sections.length > 0 && (
-        <SeatingPlanCanvas planId={planId} sections={sections} isDraft={isDraft} tiers={tiers} />
-      )}
-
-      {/* Draft with no sections yet: prompt to add the first one. */}
-      {isDraft && sections.length === 0 && (
-        <div className="glass rounded-2xl p-8 flex flex-col items-center gap-2 text-center border border-line/70">
-          <Grid3X3 className="w-10 h-10 text-mute" />
-          <p className="font-semibold text-sm">No sections yet</p>
-          <p className="text-sm text-mute max-w-sm">
-            Add a section below to start arranging the seating canvas.
-          </p>
-        </div>
-      )}
-
-      {/* Add section form — draft plans only. */}
-      {isDraft && (
-        <SectionForm action={addSectionAction} tiers={tiers} />
-      )}
-
       {/* Sections */}
       {sections.length > 0 && (
         <div className="flex flex-col gap-4">
@@ -265,11 +232,6 @@ export default async function TicketPlanDetailPage({ params }: Props) {
             ))}
           </div>
         </div>
-      )}
-
-      {/* Add price tier form */}
-      {isDraft && (
-        <PriceTierForm action={addTierAction} tiers={tiers} />
       )}
     </div>
   );
