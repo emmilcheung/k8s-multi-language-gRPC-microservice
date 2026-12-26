@@ -1386,7 +1386,7 @@ paths:
               schema:
                 $ref: "#/components/schemas/SeatingPlan"
         "400":
-          description: Unknown `assignmentMode` or `pricingMode`, or `maxSeatsPerOrder` not above 0
+          description: The body is not a single valid JSON value, `assignmentMode` or `pricingMode` is unknown, or `maxSeatsPerOrder` is not above 0
           content:
             application/json:
               schema:
@@ -1410,8 +1410,12 @@ paths:
       summary: Save canvas layout (draft plans only, owner only)
       description: |
         Persists section node positions and row offsets from the drag-and-drop canvas editor.
-        A node whose id is a UUID that is not a section of this plan is not stored, so an older
-        copy of the layout cannot bring back a deleted section. Other nodes are stored as sent.
+        A section node is `{id, position: {x, y}, data, size}`: `id` is the section's id in any case,
+        `data` is absent, empty or holds only `rowOffsets`, `size` is optional, and `type` is absent
+        or `sectionNode`. A section node that names no section of this plan is not stored, so an
+        older copy of the layout cannot bring back a deleted section. Every other node (another
+        type, another key or another shape) is stored as sent, whatever its id looks like.
+        Deleting a section removes its section nodes by the same rule.
       security:
         - cookieAuth: []
       requestBody:
@@ -1427,6 +1431,8 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/SeatingPlan"
+        "400":
+          description: The body is not a single valid JSON value
         "404":
           description: Plan not found
         "409":
@@ -1617,7 +1623,7 @@ paths:
               schema:
                 $ref: "#/components/schemas/Section"
         "400":
-          description: Body is not valid JSON, or a field has the wrong JSON type
+          description: Body is not a single valid JSON value, or a field has the wrong JSON type
         "409":
           description: Plan is not in draft status
         "422":
@@ -1666,7 +1672,7 @@ paths:
           description: No such plan, or no such section in it
         "400":
           description: |
-            Body is not valid JSON, or a field has the wrong JSON type. A wrongly typed `price`
+            Body is not a single valid JSON value, or a field has the wrong JSON type. A wrongly typed `price`
             is answered with 422.
         "409":
           description: |
