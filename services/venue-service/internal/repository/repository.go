@@ -288,6 +288,9 @@ type SectionRepository interface {
 	SellSeats(ctx context.Context, seatIDs []string) error
 }
 
+// SeatChooser picks seat IDs from a section's free seats.
+type SeatChooser func(available []*Seat) ([]string, error)
+
 // ReservationRepository manages the durable seat reservation ledger.
 type ReservationRepository interface {
 	// CreateReservation writes the reservation + items atomically.
@@ -310,6 +313,9 @@ type ReservationRepository interface {
 	// ledger (idempotency guard under concurrent retries).
 	// maxPerUser applies the same per-buyer cap as HoldSeats.
 	AtomicReserveAndCreate(ctx context.Context, seatIDs []string, r *SeatReservation, ticketBasePrice string, maxPerUser int) error
+	// AutoAssignAndCreate chooses free seats in r.SectionID and reserves them as
+	// one step, one request per section at a time.
+	AutoAssignAndCreate(ctx context.Context, r *SeatReservation, ticketBasePrice string, maxPerUser int, choose SeatChooser) error
 
 	// ReleaseReservation transitions RESERVED → RELEASED and restores seats to AVAILABLE.
 	// Idempotent: RELEASED reservations return success.
