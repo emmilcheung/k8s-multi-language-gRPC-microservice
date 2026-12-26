@@ -134,6 +134,9 @@ export interface PriceTier {
 
 /** A seat section from venue-service GET /api/seating-plans/:id */
 export interface Section {
+  price?: string | null;
+  displayOrder?: number;
+  updatedAt?: string;
   id: string;
   planId?: string;
   name: string;
@@ -148,6 +151,7 @@ export interface Section {
 
 /** Per-section node entry in the seating plan layout JSON blob. */
 export interface LayoutNode {
+  size?: { width: number; height: number };
   /** Matches a Section.id — used to correlate canvas position with the section record. */
   id: string;
   position: { x: number; y: number };
