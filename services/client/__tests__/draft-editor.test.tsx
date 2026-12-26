@@ -1,9 +1,13 @@
+import Link from "next/link";
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { it, expect, vi } from "vitest";
 import { DraftEditor } from "@/components/draft-editor";
-import { saveDraft } from "@/app/actions/draft-plan";
+import { saveDraft, isPlanActive } from "@/app/actions/draft-plan";
 import type { SeatingPlan, Section } from "@/lib/types";
-vi.mock("@/app/actions/draft-plan", () => ({ saveDraft: vi.fn() }));
+vi.mock("@/app/actions/draft-plan", () => ({
+  saveDraft: vi.fn(),
+  isPlanActive: vi.fn(),
+}));
 const plan = { id: "p", name: "Hall", pricingMode: "section" } as SeatingPlan;
 const a: Section = {
   id: "a",
@@ -30,7 +34,7 @@ it("distinguishes free, missing and priced zones and focuses a refused price", a
   expect(button("Arrange Rear")).toHaveTextContent("Needs price");
   fireEvent.click(button("Activate Plan"));
   await screen.findByText("Price needed");
-  fireEvent.click(button("Rear"));
+  fireEvent.click(button("2 · Rear"));
   await waitFor(() =>
     expect(screen.getByLabelText("Zone price ($)")).toHaveFocus(),
   );
@@ -73,4 +77,104 @@ it("keeps standing capacity on the event price", () => {
   change("Capacity", "78");
   expect(screen.getByRole("option", { name: "Price per zone" })).toBeDisabled();
   expect(button("Arrange Zone 1")).toHaveTextContent("78 standingEvent price");
+});
+it("announces limits, describes seats and prices and keeps reorder focus", async () => {
+  render(<DraftEditor plan={plan} sections={sections} />);
+  const front = button("Arrange Front");
+  expect(front).toHaveAccessibleDescription(/40 seats.*Free/);
+  fireEvent.keyDown(front, { key: "ArrowRight", shiftKey: true });
+  for (let i = 0; i < 3; i++)
+    fireEvent.keyDown(front, { key: "ArrowRight", shiftKey: true });
+  expect(screen.getByText(/cannot overlap/)).toHaveAttribute(
+    "aria-live",
+    "polite",
+  );
+  fireEvent.click(button("Move later"));
+  await waitFor(() => expect(button("Move earlier")).toHaveFocus());
+  fireEvent.click(button("Move earlier"));
+  await waitFor(() => expect(button("Move later")).toHaveFocus());
+});
+it("ignores pointer jitter and blocks dragging and resizing while saving", () => {
+  vi.mocked(saveDraft).mockImplementationOnce(() => new Promise(() => {}));
+  render(<DraftEditor plan={plan} sections={sections} />);
+  const front = button("Arrange Front");
+  Object.defineProperty(front.parentElement, "clientWidth", { value: 772 });
+  front.setPointerCapture = vi.fn();
+  const original = front.style.cssText;
+  function drag(target: Element, dx: number) {
+    const init = { pointerId: 1, isPrimary: true, clientX: 20, clientY: 20 };
+    fireEvent.pointerDown(target, init);
+    fireEvent.pointerMove(front, { ...init, clientX: 20 + dx });
+  }
+  drag(front, 0);
+  drag(front, 4);
+  expect(button("Save changes")).toBeDisabled();
+  expect(front.style.cssText).toBe(original);
+  drag(front, 6);
+  expect(front.style.cssText).not.toBe(original);
+  const moved = front.style.cssText;
+  fireEvent.click(button("Save changes"));
+  drag(front, -8);
+  drag(front.querySelector("[data-resize]")!, -10);
+  expect(front.style.cssText).toBe(moved);
+});
+it("numbers duplicate names and retains the attempted values after a lost server action", async () => {
+  vi.mocked(saveDraft)
+    .mockImplementationOnce(async (saved, zones) => ({
+      saved,
+      zones,
+      error: "Price needed",
+      missing: zones.map(({ id, name }) => ({ id, name })),
+    }))
+    .mockRejectedValueOnce(new Error())
+    .mockImplementationOnce(async (saved, zones) => ({
+      saved,
+      zones,
+      error: "retry",
+      missing: [],
+    }));
+  render(
+    <DraftEditor
+      plan={plan}
+      sections={sections.map((s) => ({ ...s, name: "Same", price: null }))}
+    />,
+  );
+  fireEvent.click(button("Activate Plan"));
+  await screen.findByText("Price needed");
+  expect(button("1 · Same")).toBeVisible();
+  fireEvent.click(button("2 · Same"));
+  change("Zone price ($)", "12");
+  fireEvent.click(button("Save changes"));
+  await screen.findByText(/could not be confirmed/);
+  change("Zone price ($)", "13");
+  fireEvent.click(button("Save changes"));
+  await screen.findByText("retry");
+  const call = vi.mocked(saveDraft).mock.calls.at(-1)!;
+  expect(call[0].pending?.zones[1].price).toBe("12");
+  expect(call[1][1].price).toBe("13");
+});
+it("guards in-app links and history traversal when dirty", () => {
+  const confirm = vi.spyOn(window, "confirm").mockReturnValue(false);
+  render(
+    <>
+      <Link href="/orders">Orders</Link>
+      <DraftEditor plan={plan} sections={sections} />
+    </>,
+  );
+  change("Zone name", "Unsaved");
+  expect(fireEvent.click(screen.getByText("Orders"))).toBe(false);
+  const url = location.href;
+  history.pushState(null, "", "/outside");
+  window.dispatchEvent(new PopStateEvent("popstate"));
+  expect(location.href).toBe(url);
+  expect(confirm).toHaveBeenCalledTimes(2);
+  confirm.mockRestore();
+});
+it("checks activation status when the entire action response goes missing", async () => {
+  vi.mocked(saveDraft).mockRejectedValueOnce(new Error());
+  vi.mocked(isPlanActive).mockResolvedValueOnce(false);
+  render(<DraftEditor plan={plan} sections={sections} />);
+  fireEvent.click(button("Activate Plan"));
+  await screen.findByText(/Activation could not be confirmed/);
+  expect(isPlanActive).toHaveBeenCalledWith("p");
 });

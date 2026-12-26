@@ -116,7 +116,7 @@ test("draft layout survives reload and missing prices lead to the right zone", a
   await expect(front).toContainText("$42.50");
   await expect(button("Arrange Zone 3")).toHaveCount(0);
   await button("Activate Plan").click();
-  await button("Rear").click();
+  await button("2 · Rear").click();
   await expect(page.getByLabel("Zone price")).toBeFocused();
   await page.getByLabel("Zone price").fill("0");
   await save();

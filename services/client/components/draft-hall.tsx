@@ -1,5 +1,5 @@
 "use client";
-import { useRef } from "react";
+import { useRef, useState } from "react";
 import { Plus } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import {
@@ -33,6 +33,7 @@ function priceLabel(z: Zone, mode: Mode) {
       : "$" + Number(z.price).toFixed(2);
 }
 export function DraftHall({
+  busy,
   zones,
   selected,
   mode,
@@ -40,6 +41,7 @@ export function DraftHall({
   add,
   move,
 }: {
+  busy: boolean;
   zones: Zone[];
   selected: number;
   mode: Mode;
@@ -47,6 +49,7 @@ export function DraftHall({
   add: () => void;
   move: (index: number, box: Box) => void;
 }) {
+  const [notice, setNotice] = useState("");
   const drag = useRef<{
     x: number;
     y: number;
@@ -54,6 +57,7 @@ export function DraftHall({
     resize: boolean;
     scale: number;
     pointer: number;
+    started: boolean;
   } | null>(null);
   const left = Math.min(0, ...zones.map((z) => z.box.x - 16)),
     top = Math.min(0, ...zones.map((z) => z.box.y - 16));
@@ -65,18 +69,31 @@ export function DraftHall({
     const next = resize
       ? { ...b, width: b.width + dx, height: b.height + dy }
       : { ...b, x: b.x + dx, y: b.y + dy };
+    if (busy) return;
+    if (next.width < 150 || next.height < 74)
+      return setNotice("This zone is at its minimum size.");
     if (
-      next.x >= left &&
-      next.y >= top &&
-      next.x + next.width <= width + left &&
-      next.y + next.height <= height + top &&
-      fits(
+      next.x < left ||
+      next.y < top ||
+      next.x + next.width > width + left ||
+      next.y + next.height > height + top
+    )
+      return setNotice("Keep the zone inside the hall.");
+    if (
+      !fits(
         next,
         zones.filter((_, j) => i !== j).map((z) => z.box),
       )
     )
-      move(i, next);
+      return setNotice("Zones cannot overlap. Move into an open space.");
+    setNotice("");
+    move(i, next);
   }
+  // Allow internal scrolling instead of shrinking legacy cards below three lines.
+  const scale = Math.max(
+    0.42,
+    ...zones.map(({ box }) => Math.max(136 / box.width, 68 / box.height)),
+  );
   return (
     <section className="min-w-0 rounded-2xl border border-line bg-card p-3 sm:p-5">
       <div className="flex items-center justify-between mb-4">
@@ -98,7 +115,7 @@ export function DraftHall({
       >
         <div
           className="relative"
-          style={{ aspectRatio: width + "/" + height, minWidth: width * 0.42 }}
+          style={{ aspectRatio: width + "/" + height, minWidth: width * scale }}
         >
           {!zones.length && (
             <div className="absolute inset-0 flex items-center justify-center text-sm text-mute">
@@ -112,8 +129,11 @@ export function DraftHall({
                 key={z.id}
                 aria-pressed={i === selected}
                 aria-label={"Arrange " + z.name}
-                className={`absolute touch-none select-none cursor-move overflow-hidden rounded-lg border-2 p-1.5 sm:p-3 text-left text-slate-900 text-[11px] sm:text-sm ${colors[i % colors.length]} ${selected === i ? "border-accent ring-2 ring-accent ring-offset-2" : "border-transparent hover:border-accent/40"}`}
+                aria-describedby={"zone-info-" + z.id}
+                title={z.name + " · " + priceLabel(z, mode)}
+                className={`absolute touch-none select-none cursor-move overflow-hidden rounded-lg border-2 p-1.5 text-left text-slate-900 text-[11px] leading-4 sm:text-[13px] sm:leading-[17px] ${colors[i % colors.length]} ${selected === i ? "border-accent ring-2 ring-accent ring-offset-2" : "border-transparent hover:border-accent/40"}`}
                 style={{
+                  zIndex: i === selected ? 1 : 0,
                   left: ((b.x - left) / width) * 100 + "%",
                   top: ((b.y - top) / height) * 100 + "%",
                   width: (b.width / width) * 100 + "%",
@@ -121,11 +141,13 @@ export function DraftHall({
                 }}
                 onClick={() => select(i)}
                 onPointerDown={(e) => {
-                  if (!e.isPrimary) return;
+                  if (busy || !e.isPrimary) return;
+                  setNotice("");
                   select(i);
                   e.currentTarget.setPointerCapture(e.pointerId);
                   drag.current = {
                     pointer: e.pointerId,
+                    started: false,
                     x: e.clientX,
                     y: e.clientY,
                     box: b,
@@ -140,7 +162,17 @@ export function DraftHall({
                 }}
                 onPointerMove={(e) => {
                   const d = drag.current;
+                  if (busy) {
+                    drag.current = null;
+                    return;
+                  }
                   if (!d || e.pointerId !== d.pointer) return;
+                  if (
+                    !d.started &&
+                    Math.hypot(e.clientX - d.x, e.clientY - d.y) < 5
+                  )
+                    return;
+                  d.started = true;
                   change(
                     i,
                     d.box,
@@ -150,6 +182,7 @@ export function DraftHall({
                   );
                 }}
                 onKeyDown={(e) => {
+                  if (busy) return;
                   const dx =
                     e.key === "ArrowLeft" ? -8 : e.key === "ArrowRight" ? 8 : 0;
                   const dy =
@@ -164,18 +197,20 @@ export function DraftHall({
                 <strong className="block truncate">
                   {i + 1} · {z.name || "Untitled"}
                 </strong>
-                <span className="block truncate">
-                  {capacity(z).toLocaleString("en-US")}{" "}
-                  {z.type === "ga" ? "standing" : "seats"}
-                </span>
-                <span
-                  className={
-                    mode === "section" && !z.price
-                      ? "font-semibold text-red-800"
-                      : ""
-                  }
-                >
-                  {priceLabel(z, mode)}
+                <span id={"zone-info-" + z.id}>
+                  <span className="block truncate">
+                    {capacity(z).toLocaleString("en-US")}{" "}
+                    {z.type === "ga" ? "standing" : "seats"}
+                  </span>
+                  <span
+                    className={
+                      mode === "section" && !z.price
+                        ? "font-semibold text-red-800"
+                        : ""
+                    }
+                  >
+                    {priceLabel(z, mode)}
+                  </span>
                 </span>
                 <span
                   data-resize=""
@@ -187,6 +222,9 @@ export function DraftHall({
           })}
         </div>
       </div>
+      <p aria-live="polite" className="text-sm text-bad">
+        {notice}
+      </p>
       <p className="mt-3 text-xs leading-5 text-mute">
         Drag a zone to move it or its corner to resize. Use arrow keys to move
         and Shift + arrows to resize. Size on the plan doesn’t change capacity.

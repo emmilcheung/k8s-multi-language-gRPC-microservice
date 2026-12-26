@@ -1,5 +1,6 @@
 "use client";
-import { useEffect, useRef, useState } from "react";
+import { useDraftNavigation } from "./use-draft-navigation";
+import { useRef, useState } from "react";
 import Link from "next/link";
 import {
   ArrowLeft,
@@ -12,7 +13,7 @@ import {
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
-import { saveDraft } from "@/app/actions/draft-plan";
+import { saveDraft, isPlanActive } from "@/app/actions/draft-plan";
 import {
   capacity,
   place,
@@ -40,15 +41,9 @@ export function DraftEditor(initial: Snapshot) {
   const ga = zones.some((s) => s.type === "ga");
   const pricedStanding = zones.find((s) => s.type === "ga" && s.price);
   const unpriced = zones.filter((s) => !s.price);
-  useEffect(() => {
-    if (!dirty) return;
-    function warn(e: BeforeUnloadEvent) {
-      e.preventDefault();
-      e.returnValue = true;
-    }
-    window.addEventListener("beforeunload", warn);
-    return () => window.removeEventListener("beforeunload", warn);
-  }, [dirty]);
+  useDraftNavigation(dirty);
+  const earlier = useRef<HTMLButtonElement>(null);
+  const later = useRef<HTMLButtonElement>(null);
   function edit(next: Zone[]) {
     setZones(next);
     setDirty(true);
@@ -83,6 +78,11 @@ export function DraftEditor(initial: Snapshot) {
     next.splice(index + delta, 0, z);
     edit(next);
     select(index + delta);
+    if (index + delta === 0 || index + delta === zones.length - 1) {
+      requestAnimationFrame(() =>
+        (delta < 0 ? later : earlier).current?.focus(),
+      );
+    }
   }
   function pricing(value: Mode) {
     if (
@@ -130,7 +130,16 @@ export function DraftEditor(initial: Snapshot) {
         return;
       }
     } catch {
-      setError("Save could not be confirmed. Check your connection and retry.");
+      if (activate && (await isPlanActive(saved.plan.id).catch(() => false))) {
+        window.location.reload();
+        return;
+      }
+      if (!activate) setSaved({ ...saved, pending: { zones, mode } });
+      setError(
+        activate
+          ? "Activation could not be confirmed. Retry to check whether the plan is active."
+          : "Save could not be confirmed. Check your connection and retry.",
+      );
     }
     setBusy(false);
   }
@@ -138,9 +147,6 @@ export function DraftEditor(initial: Snapshot) {
     <div className="space-y-4">
       <Link
         href={"/tickets/" + initial.plan.ticketId}
-        onClick={(e) => {
-          if (dirty && !confirm("Discard unsaved changes?")) e.preventDefault();
-        }}
         className="inline-flex gap-2 items-center text-sm text-mute hover:text-ink"
       >
         <ArrowLeft size={15} />
@@ -265,13 +271,19 @@ export function DraftEditor(initial: Snapshot) {
                   requestAnimationFrame(() => price.current?.focus());
                 }}
               >
-                {item.name}
+                {zones.some((s) => s.id === item.id)
+                  ? zones.findIndex((s) => s.id === item.id) +
+                    1 +
+                    " · " +
+                    item.name
+                  : "Reload to see " + item.name}
               </button>
             ))}
           </div>
         )}
         <div className="grid gap-4 lg:grid-cols-[minmax(0,1fr)_320px] items-start">
           <DraftHall
+            busy={busy}
             zones={zones}
             mode={mode}
             selected={index}
@@ -386,6 +398,7 @@ export function DraftEditor(initial: Snapshot) {
                   <span className="mr-auto">Zone order</span>
                   <Button
                     variant="outline"
+                    ref={earlier}
                     aria-label="Move earlier"
                     disabled={!index}
                     onClick={() => reorder(-1)}
@@ -394,6 +407,7 @@ export function DraftEditor(initial: Snapshot) {
                   </Button>
                   <Button
                     variant="outline"
+                    ref={later}
                     aria-label="Move later"
                     disabled={index === zones.length - 1}
                     onClick={() => reorder(1)}
