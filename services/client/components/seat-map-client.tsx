@@ -40,6 +40,7 @@ import type { SeatedOrderState } from "@/app/actions/orders";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Card, CardContent } from "@/components/ui/card";
+import { MobileActionBar } from "@/components/mobile-action-bar";
 import { SeatGrid } from "@/components/system/seat-grid";
 import { HoldTimerRibbon } from "@/components/system/hold-timer";
 
@@ -331,10 +332,13 @@ export function SeatMapClient({ ticketId, planId, plan, basePrice, priceTiers = 
     return sum + price;
   }, 0);
 
+  // The sidebar's error is off screen on small screens, so the bar repeats it.
+  const barError = isAutoAssignMode ? autoState?.error : manualState?.error;
+
   // ── render ────────────────────────────────────────────────────────────────
 
   return (
-    <div className="flex flex-col gap-6 pb-24 lg:pb-0">
+    <div className="flex flex-col gap-6">
       {/* Section tabs as filter chip row */}
       {sections.length > 1 && (
         <div className="flex gap-2 flex-wrap">
@@ -369,7 +373,7 @@ export function SeatMapClient({ ticketId, planId, plan, basePrice, priceTiers = 
         </p>
       </div>
 
-      <div className="grid gap-4 lg:grid-cols-[1fr_300px]">
+      <div className="grid grid-cols-1 gap-4 lg:grid-cols-[minmax(0,1fr)_300px]">
         {/* Seat map */}
         <div className="flex flex-col gap-4">
           {/* Hold timer ribbon */}
@@ -508,7 +512,7 @@ export function SeatMapClient({ ticketId, planId, plan, basePrice, priceTiers = 
                   {autoState?.error && (
                     <div
                       role="alert"
-                      className="flex items-start gap-2 text-sm text-bad bg-bad-soft border border-bad/20 rounded-md px-3 py-2.5"
+                      className="hidden lg:flex items-start gap-2 text-sm text-bad bg-bad-soft border border-bad/20 rounded-md px-3 py-2.5"
                     >
                       <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
                       <span>{autoState.error}</span>
@@ -637,7 +641,7 @@ export function SeatMapClient({ ticketId, planId, plan, basePrice, priceTiers = 
                   {manualState?.error && (
                     <div
                       role="alert"
-                      className="flex items-start gap-2 text-sm text-bad bg-bad-soft border border-bad/20 rounded-md px-3 py-2.5"
+                      className="hidden lg:flex items-start gap-2 text-sm text-bad bg-bad-soft border border-bad/20 rounded-md px-3 py-2.5"
                     >
                       <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
                       <span>{manualState.error}</span>
@@ -749,7 +753,12 @@ export function SeatMapClient({ ticketId, planId, plan, basePrice, priceTiers = 
         </div>
       </div>
 
-      <div className="fixed inset-x-0 bottom-0 z-40 border-t border-line bg-card/95 px-4 py-3 backdrop-blur lg:hidden">
+      <MobileActionBar>
+        {barError && (
+          <p role="alert" className="mx-auto mb-2 max-w-5xl text-sm text-bad">
+            {barError}
+          </p>
+        )}
         <div className="mx-auto flex max-w-5xl items-center gap-3">
           {isAutoAssignMode ? (
             <>
@@ -784,7 +793,7 @@ export function SeatMapClient({ ticketId, planId, plan, basePrice, priceTiers = 
             </>
           )}
         </div>
-      </div>
+      </MobileActionBar>
     </div>
   );
 }
