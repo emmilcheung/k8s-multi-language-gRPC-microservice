@@ -4,14 +4,14 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"github.com/99designs/gqlgen/graphql"
-	"github.com/vektah/gqlparser/v2/gqlerror"
 	"net/http"
 
+	"github.com/99designs/gqlgen/graphql"
 	"github.com/acme/venue-service/internal/authz"
 	"github.com/acme/venue-service/internal/repository"
 	"github.com/acme/venue-service/internal/security"
 	"github.com/acme/venue-service/internal/service"
+	"github.com/vektah/gqlparser/v2/gqlerror"
 	"go.uber.org/zap"
 )
 

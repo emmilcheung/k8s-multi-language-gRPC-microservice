@@ -222,7 +222,7 @@ func (r *PlanRepo) Activate(ctx context.Context, planID string, expectedVersion 
 		if err != nil {
 			return err
 		}
-		if err := repository.CheckActivation(p.pricingMode, zones); err != nil {
+		if err := repository.CheckActivation(p.status, p.pricingMode, zones); err != nil {
 			return err
 		}
 
