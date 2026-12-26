@@ -684,7 +684,7 @@ func TestZoneEditing(t *testing.T) {
 		plan := f.plan("single")
 		keep := f.zone(plan, fmt.Sprintf(seated, "A", 1, 1))
 		layout := func(gone string) string {
-			return fmt.Sprintf(`{"layoutJson":{"nodes":[{"id":"stage"},{"id":"%s"},{"id":"%s"},{"data":{}}],"viewport":{"zoom":2}}}`,
+			return fmt.Sprintf(`{"layoutJson":{"nodes":[{"id":"stage"},{"id":"%s","position":{"x":1,"y":1}},{"id":"%s","position":{"x":2,"y":2}},{"data":{}}],"viewport":{"zoom":2}}}`,
 				gone, strings.ToUpper(keep))
 		}
 		ids := func() (out []any) {
@@ -730,6 +730,94 @@ func TestZoneEditing(t *testing.T) {
 		code, out = f.do(http.MethodPatch, plan+"/layout", `{"layoutJson":{"rows":1}}`)
 		require.Equal(t, http.StatusOK, code, out)
 		assert.Equal(t, map[string]any{"rows": 1.0}, out["layoutJson"])
+	})
+
+	t.Run("only a node in the form of a zone node is dropped from a layout", func(t *testing.T) {
+		f := newZoneFixture(t, pool)
+		plan := f.plan("single")
+		stored := func() any {
+			var raw []byte
+			require.NoError(t, pool.QueryRow(ctx, `SELECT layout_json->'nodes' FROM seating_plans WHERE id = $1`, plan).Scan(&raw))
+			var nodes any
+			require.NoError(t, json.Unmarshal(raw, &nodes))
+			return nodes
+		}
+		for _, deleteFirst := range []bool{false, true} {
+			gone := f.zone(plan, fmt.Sprintf(seated, "A", 1, 1))
+			const at = `"position":{"x":1,"y":2}`
+			// Each id is shaped like a zone's; none of these nodes is a zone node.
+			var others []string
+			for _, id := range []string{uuid.NewString(), gone, strings.ToUpper(gone)} {
+				for _, rest := range []string{
+					`"type":"stage",` + at + `,"data":{}`,
+					at + `,"data":{"kind":"stage"}`,
+					at + `,"label":"Bar"`,
+					at + `,"data":null`,
+					`"position":[1,2]`,
+					`"width":3`,
+				} {
+					others = append(others, `{"id":"`+id+`",`+rest+`}`)
+				}
+			}
+			others = append(others, `{"id":"stage",`+at+`}`, `{"data":{}}`, `"note"`, `7`, `null`)
+			// The forms the clients have written, and React Flow's node type.
+			zones := []string{
+				`{"id":"` + gone + `",` + at + `,"data":{}}`,
+				`{"id":"` + strings.ToUpper(gone) + `",` + at + `,"data":{"rowOffsets":{"0":4}}}`,
+				`{"id":"` + gone + `",` + at + `,"size":{"width":3,"height":4},"type":"sectionNode"}`,
+			}
+			save := func() {
+				code, out := f.do(http.MethodPatch, plan+"/layout",
+					`{"layoutJson":{"nodes":[`+strings.Join(append(zones, others...), ",")+`]}}`)
+				require.Equal(t, http.StatusOK, code, out)
+			}
+			remove := func() {
+				code, out := f.do(http.MethodDelete, plan+"/sections/"+gone, "")
+				require.Equal(t, http.StatusNoContent, code, out)
+			}
+			if deleteFirst {
+				remove()
+				save()
+			} else {
+				save()
+				remove()
+			}
+			var want any
+			require.NoError(t, json.Unmarshal([]byte("["+strings.Join(others, ",")+"]"), &want))
+			assert.Equal(t, want, stored(), "delete first: %v", deleteFirst)
+		}
+	})
+
+	t.Run("a body with content after the JSON changes nothing", func(t *testing.T) {
+		f := newZoneFixture(t, pool)
+		plan := f.plan("single")
+		z := f.zone(plan, fmt.Sprintf(seated, "A", 1, 1))
+		state := func() (out string) {
+			require.NoError(t, pool.QueryRow(ctx, `
+				SELECT concat_ws('|', p.name, p.layout_json::text,
+				       (SELECT string_agg(name, ',' ORDER BY name) FROM sections WHERE plan_id = p.id),
+				       (SELECT count(*) FROM audit_log WHERE resource = 'seating_plan:' || p.id::text))
+				FROM seating_plans p WHERE p.id = $1`, plan).Scan(&out))
+			return out
+		}
+		before := state()
+		for _, call := range []struct{ method, path, body string }{
+			{http.MethodPost, "/sections", `{"name":"B","type":"seated","rowCount":1,"columnCount":1}`},
+			{http.MethodPatch, "/sections/" + z, `{"name":"B"}`},
+			{http.MethodPost, "/sections/" + z + "/duplicate", `{"name":"B"}`},
+			{http.MethodPatch, "/layout", `{"layoutJson":{"rows":1}}`},
+			{http.MethodPut, "", `{"name":"B"}`},
+		} {
+			for _, tail := range []string{` {}`, ` garbage`, `}`} {
+				code, out := f.do(call.method, plan+call.path, call.body+tail)
+				assert.Equal(t, http.StatusBadRequest, code, "%s %s %q: %v", call.method, call.path, tail, out)
+			}
+		}
+		assert.Equal(t, before, state())
+
+		// White space after the value is part of a JSON document.
+		code, out := f.do(http.MethodPatch, plan+"/sections/"+z, "{\"name\":\"B\"} \n")
+		assert.Equal(t, http.StatusOK, code, out)
 	})
 
 	t.Run("a plan that is not a draft cannot switch to zone pricing with an unpriced zone", func(t *testing.T) {

@@ -339,9 +339,9 @@ func (r *PlanRepo) Update(ctx context.Context, planID, organizerID string, c rep
 // SaveLayout persists a free-form layout_json blob for the given draft plan.
 // Only the owner may save the layout, and the plan must still be in 'draft' status.
 //
-// Zone nodes carry the zone's id. A node whose id is shaped like one but names
-// no zone of this plan is left out, so an editor holding an older copy cannot
-// bring a deleted zone back. Other nodes, such as a stage, are stored as sent.
+// A zone node (see zoneNodeSQL) that names no zone of this plan is left out, so
+// an editor holding an older copy cannot bring a deleted zone back. Every other
+// node, such as a stage, is stored as sent.
 func (r *PlanRepo) SaveLayout(ctx context.Context, planID, organizerID string, layoutJSON json.RawMessage) error {
 	if len(layoutJSON) == 0 {
 		layoutJSON = json.RawMessage("{}")
@@ -352,7 +352,7 @@ func (r *PlanRepo) SaveLayout(ctx context.Context, planID, organizerID string, l
 		        THEN jsonb_set($1::jsonb, '{nodes}', COALESCE(
 		            (SELECT jsonb_agg(n.node ORDER BY n.i)
 		             FROM jsonb_array_elements($1::jsonb->'nodes') WITH ORDINALITY AS n(node, i)
-		             WHERE COALESCE(n.node->>'id', '') !~* '^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$'
+		             WHERE NOT (` + zoneNodeSQL + `)
 		                OR EXISTS (SELECT 1 FROM sections s WHERE s.plan_id = p.id AND s.id::text = lower(n.node->>'id'))),
 		            '[]'::jsonb))
 		        ELSE $1::jsonb END,

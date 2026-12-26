@@ -123,7 +123,7 @@ func (h *SectionHandler) UpdateSection(c echo.Context) error {
 		return err
 	}
 	var req updateZoneRequest
-	if err := c.Bind(&req); err != nil {
+	if err := bindBody(c, &req); err != nil {
 		return c.JSON(http.StatusBadRequest, errorResponse("invalid request body"))
 	}
 	changes, msg := req.changes()
@@ -178,7 +178,7 @@ func (h *SectionHandler) DuplicateSection(c echo.Context) error {
 		return err
 	}
 	var req duplicateZoneRequest
-	if err := c.Bind(&req); err != nil {
+	if err := bindBody(c, &req); err != nil {
 		return c.JSON(http.StatusBadRequest, errorResponse("invalid request body"))
 	}
 	ctx := c.Request().Context()

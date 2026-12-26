@@ -136,7 +136,7 @@ func (h *SectionHandler) CreateSection(c echo.Context) error {
 	}
 
 	var req createSectionRequest
-	if err := c.Bind(&req); err != nil {
+	if err := bindBody(c, &req); err != nil {
 		return c.JSON(http.StatusBadRequest, errorResponse("invalid request body"))
 	}
 	if req.Name == "" {

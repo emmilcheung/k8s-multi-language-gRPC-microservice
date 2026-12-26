@@ -457,7 +457,7 @@ func (r *SectionRepo) DeleteZone(ctx context.Context, planID, sectionID string) 
 			SET layout_json = jsonb_set(layout_json, '{nodes}', COALESCE(
 			        (SELECT jsonb_agg(n.node ORDER BY n.i)
 			         FROM jsonb_array_elements(layout_json->'nodes') WITH ORDINALITY AS n(node, i)
-			         WHERE n.node->>'id' IS DISTINCT FROM $2),
+			         WHERE NOT (`+zoneNodeSQL+` AND lower(n.node->>'id') IS NOT DISTINCT FROM $2)),
 			        '[]'::jsonb)),
 			    updated_at = now()
 			WHERE id = $1 AND jsonb_typeof(layout_json->'nodes') = 'array'`, planID, old.ID); err != nil {

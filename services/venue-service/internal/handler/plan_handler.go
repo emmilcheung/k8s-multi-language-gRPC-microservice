@@ -301,7 +301,7 @@ func (h *PlanHandler) Update(c echo.Context) error {
 	id := c.Param("id")
 
 	var req updatePlanRequest
-	if err := c.Bind(&req); err != nil {
+	if err := bindBody(c, &req); err != nil {
 		return c.JSON(http.StatusBadRequest, errorResponse("invalid request body"))
 	}
 	if req.Name == "" {
@@ -496,7 +496,7 @@ func (h *PlanHandler) SaveLayout(c echo.Context) error {
 	id := c.Param("id")
 
 	var req saveLayoutRequest
-	if err := c.Bind(&req); err != nil {
+	if err := bindBody(c, &req); err != nil {
 		return c.JSON(http.StatusBadRequest, errorResponse("invalid request body"))
 	}
 	if len(req.LayoutJSON) == 0 {
