@@ -278,9 +278,10 @@ func (r *PlanRepo) Deactivate(ctx context.Context, planID, organizerID string) e
 // "old" makes a concurrent writer finish first, so both the values kept and the
 // values reported as previous are the ones stored at write time.
 //
-// Changing an active plan to per-zone pricing while a zone has no price would
-// sidestep the check made at activation, so it is refused with the same
-// UnpricedZonesError and nothing is written.
+// Changing a plan that is no longer a draft to per-zone pricing while a zone has
+// no price would sidestep the check made at activation, directly or through a
+// pause and resume. It is refused with the same UnpricedZonesError and nothing
+// is written.
 func (r *PlanRepo) Update(ctx context.Context, planID, organizerID string, c repository.PlanChanges) (*repository.SeatingPlan, *repository.SeatingPlan, error) {
 	const q = `
 		WITH old AS (
@@ -314,7 +315,7 @@ func (r *PlanRepo) Update(ctx context.Context, planID, organizerID string, c rep
 		if err != nil {
 			return err
 		}
-		if after.Status != repository.PlanStatusActive || after.PricingMode != "section" || previous.PricingMode == "section" {
+		if after.Status == repository.PlanStatusDraft || after.PricingMode != "section" || previous.PricingMode == "section" {
 			return nil
 		}
 		zones, err := listSections(ctx, tx, planID)

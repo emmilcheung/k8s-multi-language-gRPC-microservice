@@ -732,7 +732,7 @@ func TestZoneEditing(t *testing.T) {
 		assert.Equal(t, map[string]any{"rows": 1.0}, out["layoutJson"])
 	})
 
-	t.Run("an active plan cannot switch to zone pricing with an unpriced zone", func(t *testing.T) {
+	t.Run("a plan that is not a draft cannot switch to zone pricing with an unpriced zone", func(t *testing.T) {
 		f := newZoneFixture(t, pool)
 		const refusal = "every zone needs a price before activation: Unpriced"
 		newPlan := func(status repository.PlanStatus) string {
@@ -755,30 +755,37 @@ func TestZoneEditing(t *testing.T) {
 		}
 		const change = `{"name":"New","pricingMode":"section"}`
 
-		plan := newPlan(repository.PlanStatusActive)
-		code, out := f.do(http.MethodPut, plan, change)
-		assert.Equal(t, http.StatusUnprocessableEntity, code, out)
-		assert.Equal(t, refusal, out["error"])
-		assert.Contains(t, fmt.Sprint(out["unpricedSections"]), "Unpriced")
-		gql := fmt.Sprint(graphQL(plan)["errors"])
-		assert.Contains(t, gql, "unprocessable: "+refusal)
-		assert.Contains(t, gql, "unpricedSections")
-		assert.Equal(t, "single", mode(plan))
-		assert.Equal(t, 1, f.count(`SELECT count(*) FROM seating_plans WHERE id = $1 AND name = 'Plan'`, plan), "nothing is written")
-		assert.Zero(t, f.count(`SELECT count(*) FROM audit_log WHERE resource = $1 AND action = 'seating_plan.update'`, "seating_plan:"+plan))
+		for _, status := range []repository.PlanStatus{repository.PlanStatusActive, repository.PlanStatusInactive} {
+			plan := newPlan(status)
+			code, out := f.do(http.MethodPut, plan, change)
+			assert.Equal(t, http.StatusUnprocessableEntity, code, out)
+			assert.Equal(t, refusal, out["error"])
+			assert.Contains(t, fmt.Sprint(out["unpricedSections"]), "Unpriced")
+			gql := fmt.Sprint(graphQL(plan)["errors"])
+			assert.Contains(t, gql, "unprocessable: "+refusal)
+			assert.Contains(t, gql, "unpricedSections")
+			assert.Equal(t, "single", mode(plan))
+			assert.Equal(t, 1, f.count(`SELECT count(*) FROM seating_plans WHERE id = $1 AND name = 'Plan'`, plan), "nothing is written")
+			assert.Zero(t, f.count(`SELECT count(*) FROM audit_log WHERE resource = $1 AND action = 'seating_plan.update'`, "seating_plan:"+plan))
 
-		// Sending the mode a plan already has is not a change.
-		_, err := pool.Exec(ctx, `UPDATE seating_plans SET pricing_mode = 'section' WHERE id = $1`, plan)
-		require.NoError(t, err)
-		code, out = f.do(http.MethodPut, plan, change)
-		assert.Equal(t, http.StatusOK, code, out)
+			// Sending the mode a plan already has is not a change.
+			_, err := pool.Exec(ctx, `UPDATE seating_plans SET pricing_mode = 'section' WHERE id = $1`, plan)
+			require.NoError(t, err)
+			code, out = f.do(http.MethodPut, plan, change)
+			assert.Equal(t, http.StatusOK, code, out)
+			if status == repository.PlanStatusInactive {
+				// A paused plan already priced per zone resumes as before.
+				code, out = f.do(http.MethodPost, plan+"/activate", "")
+				assert.Equal(t, http.StatusOK, code, out)
+			}
+		}
 
 		draft := newPlan(repository.PlanStatusDraft)
-		code, out = f.do(http.MethodPut, draft, change)
+		code, out := f.do(http.MethodPut, draft, change)
 		assert.Equal(t, http.StatusOK, code, "activation checks a draft: %v", out)
 
 		priced := newPlan(repository.PlanStatusActive)
-		_, err = pool.Exec(ctx, `UPDATE sections SET price_tier_id = (SELECT price_tier_id FROM sections WHERE plan_id = $1 AND price_tier_id IS NOT NULL LIMIT 1) WHERE plan_id = $1`, priced)
+		_, err := pool.Exec(ctx, `UPDATE sections SET price_tier_id = (SELECT price_tier_id FROM sections WHERE plan_id = $1 AND price_tier_id IS NOT NULL LIMIT 1) WHERE plan_id = $1`, priced)
 		require.NoError(t, err)
 		assert.Nil(t, graphQL(priced)["errors"])
 		assert.Equal(t, "section", mode(priced))

@@ -1367,7 +1367,8 @@ paths:
       description: |
         `name` is required. Any other field that is omitted keeps its stored value.
         This endpoint does not change `holdTtlSec`: a value sent for it is ignored.
-        An `active` plan cannot change to the `section` pricing mode while a section has no price.
+        A plan that is not a `draft` (such as `active` or `inactive`) cannot change to the `section`
+        pricing mode while a section has no price. A plan already on that mode is not affected.
         GraphQL `updateSeatingPlan` applies the same rule.
       security:
         - cookieAuth: []
@@ -1392,8 +1393,8 @@ paths:
                 $ref: "#/components/schemas/Error"
         "422":
           description: |
-            `name` is missing, or an active plan would change to `section` pricing with unpriced
-            sections. The latter lists them in `unpricedSections`, as activation does.
+            `name` is missing, or a plan that is not a draft would change to `section` pricing with
+            unpriced sections. The latter lists them in `unpricedSections`, as activation does.
 
   /api/seating-plans/{id}/layout:
     parameters:
