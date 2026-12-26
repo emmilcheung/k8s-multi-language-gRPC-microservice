@@ -81,6 +81,8 @@ jobs:
               - 'services/attendance-service/**'
               - 'proto/**'
               - 'libs/grpc-stubs/**'
+              # Attendance tests run the router with the chart's configuration.
+              - 'infra/helm/charts/apollo-router/**'
               - '.github/workflows/ci.yml'
             auth:
               - 'services/auth-service/**'

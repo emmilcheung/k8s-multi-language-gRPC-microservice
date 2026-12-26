@@ -6,41 +6,55 @@
 import type { ScannerRequest, ScannerResponse, ScannerResultClass } from "@/lib/types";
 import { executeMutation, executeQuery } from "@/lib/graphql/execute";
 import {
-  ValidateScanDocument,
-  RecordCheckinDocument,
-  RecordCheckinByUserIdDocument,
+  CheckInByUserIdDocument,
+  CheckInScanDocument,
   UserLookupDocument,
 } from "@/lib/graphql/generated";
 
+const SCAN_OUTCOMES: Record<string, ScannerResultClass> = {
+  VALID: "valid",
+  ALREADY_USED: "already_used",
+  REVOKED: "revoked",
+  INVALID_SIGNATURE: "invalid_signature",
+  WRONG_EVENT: "wrong_event",
+  NOT_FOUND: "not_found",
+  POLICY_BLOCK: "policy_block",
+  FORBIDDEN: "forbidden",
+};
+
+// No account has this id. An unknown email is checked in under it, so that the
+// service still decides first whether this caller may be told anything.
+const NO_BUYER_ID = "00000000-0000-0000-0000-000000000000";
+
+// Both check-in mutations answer refusals as outcomes, because the router
+// redacts subgraph error messages and Next.js masks Server Action errors.
+// Anything that is not a known outcome is thrown, so the scanner can never read
+// it as an admission.
+function toResponse(
+  answer: { outcome: string; credentialId?: string | null },
+  eventId: string
+): ScannerResponse {
+  const result = SCAN_OUTCOMES[answer.outcome];
+  if (!result) {
+    throw new Error("Unrecognised check-in outcome.");
+  }
+
+  return {
+    result,
+    eventId,
+    ...(answer.credentialId ? { credentialId: answer.credentialId } : {}),
+    ...(result === "valid" || result === "already_used" ? { status: "USED" as const } : {}),
+  };
+}
+
+// The attendance service checks the event and consumes the credential in one call.
 export async function scanCheckIn(
   input: ScannerRequest
 ): Promise<ScannerResponse> {
-  // Step 1: validate the QR token to get ticketId and confirm it is unused.
-  const { validateScan: scan } = await executeMutation(ValidateScanDocument, {
-    token: input.token,
+  const { checkInScan } = await executeMutation(CheckInScanDocument, {
+    input: { token: input.token, eventId: input.eventId, deviceId: input.deviceId },
   });
-
-  if (!scan.valid) {
-    return {
-      result: (scan.reason ?? "invalid_signature") as ScannerResultClass,
-      eventId: scan.eventId ?? undefined,
-    };
-  }
-
-  if (!scan.ticketId) {
-    return { result: "invalid_signature" };
-  }
-
-  // Step 2: record the check-in with QR source.
-  const { recordCheckin: checkin } = await executeMutation(RecordCheckinDocument, {
-    input: { ticketId: scan.ticketId, source: "QR_SCAN" },
-  });
-
-  return {
-    result: "valid",
-    credentialId: checkin.id,
-    eventId: checkin.eventId,
-  };
+  return toResponse(checkInScan, input.eventId);
 }
 
 export async function scanCheckInByEmail(input: {
@@ -49,18 +63,10 @@ export async function scanCheckInByEmail(input: {
   deviceId: string;
 }): Promise<ScannerResponse> {
   const lookupData = await executeQuery(UserLookupDocument, { email: input.email });
-  const buyerUserId = lookupData.userLookup?.id;
-  if (!buyerUserId) {
-    throw new Error("Buyer account not found for the provided email.");
-  }
+  const buyerUserId = lookupData.userLookup?.id ?? NO_BUYER_ID;
 
-  const { recordCheckinByUserId: checkin } = await executeMutation(
-    RecordCheckinByUserIdDocument,
-    { input: { eventId: input.eventId, userId: buyerUserId } }
-  );
-
-  return {
-    result: "valid",
-    eventId: checkin.eventId,
-  };
+  const { checkInByUserId } = await executeMutation(CheckInByUserIdDocument, {
+    input: { eventId: input.eventId, userId: buyerUserId },
+  });
+  return toResponse(checkInByUserId, input.eventId);
 }

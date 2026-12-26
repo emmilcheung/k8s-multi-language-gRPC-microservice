@@ -1,0 +1,6 @@
+mutation CheckInByUserId($input: RecordCheckinByUserIdInput!) {
+  checkInByUserId(input: $input) {
+    outcome
+    credentialId
+  }
+}

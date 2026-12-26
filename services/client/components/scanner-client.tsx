@@ -57,17 +57,38 @@ function resultMessage(result: ScannerResponse["result"]): string {
     case "revoked":
       return "This credential is revoked or expired.";
     case "policy_block":
-      return "Manual check-in is disabled by organizer policy.";
+      return "Organizer policy does not allow this check-in method. Do not admit.";
     case "wrong_event":
-      return "This credential belongs to a different event.";
+      return "This ticket is for a different event. Do not admit. The ticket has not been used.";
     case "invalid_signature":
       return "The QR token is invalid.";
+    case "forbidden":
+      return "You are not allowed to check people in for this event. Do not admit.";
     default:
       return `Check-in result: ${result}`;
   }
 }
 
-function getScanState(result: ScannerResponse | null) {
+type ScanPhase = "idle" | "checking" | "unconfirmed";
+
+function getScanState(result: ScannerResponse | null, phase: ScanPhase) {
+  if (phase === "checking") {
+    return {
+      label: "CHECKING",
+      description: "Checking the ticket. Do not admit yet.",
+      icon: QrCode,
+    };
+  }
+
+  if (phase === "unconfirmed") {
+    return {
+      label: "NOT CONFIRMED",
+      description:
+        "Do not admit. The check-in could not be confirmed. Try again; if it then says already admitted, the first attempt went through.",
+      icon: ShieldAlert,
+    };
+  }
+
   if (!result) {
     return {
       label: "READY",
@@ -92,6 +113,22 @@ function getScanState(result: ScannerResponse | null) {
     };
   }
 
+  if (result.result === "forbidden") {
+    return {
+      label: "NOT ALLOWED",
+      description: resultMessage(result.result),
+      icon: ShieldAlert,
+    };
+  }
+
+  if (result.result === "wrong_event") {
+    return {
+      label: "WRONG EVENT",
+      description: resultMessage(result.result),
+      icon: XCircle,
+    };
+  }
+
   return {
     label: "INVALID",
     description: resultMessage(result.result),
@@ -99,7 +136,13 @@ function getScanState(result: ScannerResponse | null) {
   };
 }
 
-export function ScannerClient({ eventId, eventTitle, venueName }: ScannerClientProps) {
+// One scanner per event: switching events starts a fresh one, so nothing from the
+// previous event (result, camera, pending answer) can show up at the next.
+export function ScannerClient(props: ScannerClientProps) {
+  return <EventScanner key={props.eventId} {...props} />;
+}
+
+function EventScanner({ eventId, eventTitle, venueName }: ScannerClientProps) {
   const [manualEntryEnabled, setManualEntryEnabled] = useState(false);
   const [token, setToken] = useState("");
   const [buyerEmail, setBuyerEmail] = useState("");
@@ -110,16 +153,23 @@ export function ScannerClient({ eventId, eventTitle, venueName }: ScannerClientP
   const [result, setResult] = useState<ScannerResponse | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [pending, setPending] = useState(false);
+  const [unconfirmed, setUnconfirmed] = useState(false);
+  const inFlightRef = useRef(false);
+  // Counts camera sessions. Work started under an earlier number is discarded.
+  const cameraSessionRef = useRef(0);
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const streamRef = useRef<MediaStream | null>(null);
   const frameRequestRef = useRef<number | null>(null);
   const detectorRef = useRef<BarcodeDetectorLike | null>(null);
 
-  const scanState = getScanState(result);
+  const phase: ScanPhase = pending ? "checking" : unconfirmed ? "unconfirmed" : "idle";
+  const scanState = getScanState(result, phase);
   const StateIcon = scanState.icon;
+  const tone = unconfirmed ? resultTone("invalid_signature") : resultTone(result?.result);
   const eventLabel = eventTitle ? `${eventTitle}${venueName ? ` · ${venueName}` : ""}` : eventId;
 
   function stopCamera() {
+    cameraSessionRef.current += 1;
     if (frameRequestRef.current !== null) {
       cancelAnimationFrame(frameRequestRef.current);
       frameRequestRef.current = null;
@@ -158,61 +208,77 @@ export function ScannerClient({ eventId, eventTitle, venueName }: ScannerClientP
     };
   }, []);
 
-  async function runTokenCheckIn(scanToken: string) {
-    const sanitizedToken = scanToken.trim();
-    if (!sanitizedToken) {
-      setError("QR token is required.");
-      setResult(null);
+  // Every new scan starts from a blank result, so an earlier admission can
+  // never be read as the answer for the person now at the gate.
+  function clearLastScan() {
+    setResult(null);
+    setError(null);
+    setUnconfirmed(false);
+  }
+
+  async function runCheckIn(request: () => Promise<ScannerResponse>, failureMessage: string) {
+    if (inFlightRef.current) {
       return;
     }
-
+    inFlightRef.current = true;
+    stopCamera();
+    clearLastScan();
     setPending(true);
-    setError(null);
     try {
-      const payload = { token: sanitizedToken, eventId, deviceId };
-      const response = await scanCheckIn(payload);
-      setResult(response);
+      setResult(await request());
     } catch (err) {
-      setResult(null);
-      setError(err instanceof Error ? err.message : "Check-in failed.");
+      setUnconfirmed(true);
+      setError(err instanceof Error ? err.message : failureMessage);
     } finally {
+      inFlightRef.current = false;
       setPending(false);
     }
   }
 
+  async function runTokenCheckIn(scanToken: string) {
+    const sanitizedToken = scanToken.trim();
+    if (!sanitizedToken) {
+      clearLastScan();
+      setError("QR token is required.");
+      return;
+    }
+
+    await runCheckIn(
+      () => scanCheckIn({ token: sanitizedToken, eventId, deviceId }),
+      "Check-in failed.",
+    );
+  }
+
   async function onTokenSubmit(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault();
+    stopCamera();
     await runTokenCheckIn(token);
   }
 
   async function onEmailSubmit(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault();
+    stopCamera();
     const normalizedEmail = buyerEmail.trim().toLowerCase();
     if (!normalizedEmail) {
+      clearLastScan();
       setError("Buyer email is required.");
-      setResult(null);
       return;
     }
 
-    setPending(true);
-    setError(null);
-    try {
-      const response = await scanCheckInByEmail({
-        eventId,
-        email: normalizedEmail,
-        deviceId,
-      });
-      setResult(response);
-    } catch (err) {
-      setResult(null);
-      setError(err instanceof Error ? err.message : "Email check-in failed.");
-    } finally {
-      setPending(false);
-    }
+    await runCheckIn(
+      () => scanCheckInByEmail({ eventId, email: normalizedEmail, deviceId }),
+      "Email check-in failed.",
+    );
   }
 
   async function startCamera() {
+    stopCamera();
+    // A stop, a typed submit or leaving the page ends this session. Anything
+    // still awaiting then has to do nothing when it resumes.
+    const session = cameraSessionRef.current;
+    const isStale = () => session !== cameraSessionRef.current;
     setCameraError(null);
+    clearLastScan();
 
     if (!navigator.mediaDevices?.getUserMedia) {
       setCameraError("Camera access is not available in this browser.");
@@ -229,6 +295,12 @@ export function ScannerClient({ eventId, eventTitle, venueName }: ScannerClientP
       const stream = await navigator.mediaDevices.getUserMedia({
         video: { facingMode: { ideal: "environment" } },
       });
+      if (isStale()) {
+        for (const track of stream.getTracks()) {
+          track.stop();
+        }
+        return;
+      }
       streamRef.current = stream;
 
       const video = videoRef.current;
@@ -239,16 +311,22 @@ export function ScannerClient({ eventId, eventTitle, venueName }: ScannerClientP
       }
       video.srcObject = stream;
       await video.play();
+      if (isStale()) {
+        return;
+      }
 
       detectorRef.current = new BarcodeDetector({ formats: ["qr_code"] });
       setCameraActive(true);
 
       const detectLoop = async () => {
-        if (!streamRef.current || !videoRef.current || !detectorRef.current) {
+        if (isStale() || !videoRef.current || !detectorRef.current) {
           return;
         }
         try {
           const detections = await detectorRef.current.detect(videoRef.current);
+          if (isStale()) {
+            return;
+          }
           const scannedToken = detections.find((entry) => entry.rawValue?.trim())?.rawValue?.trim();
           if (scannedToken) {
             setToken(scannedToken);
@@ -257,6 +335,9 @@ export function ScannerClient({ eventId, eventTitle, venueName }: ScannerClientP
             return;
           }
         } catch {
+          if (isStale()) {
+            return;
+          }
           stopCamera();
           setCameraError("Could not decode QR from camera feed. Try manual fallback.");
           return;
@@ -270,13 +351,16 @@ export function ScannerClient({ eventId, eventTitle, venueName }: ScannerClientP
         void detectLoop();
       });
     } catch {
+      if (isStale()) {
+        return;
+      }
       stopCamera();
       setCameraError("Camera permission denied or unavailable.");
     }
   }
 
   return (
-    <div className={cn("overflow-hidden rounded-2xl border border-line transition-colors", shellTone(result?.result))}>
+    <div className={cn("overflow-hidden rounded-2xl border border-line transition-colors", shellTone(unconfirmed ? "invalid_signature" : result?.result))}>
       <div className="flex flex-col gap-3 border-b border-line bg-card px-6 py-4 lg:flex-row lg:items-center lg:justify-between">
         <div className="space-y-1">
           <div className="flex flex-wrap items-center gap-2">
@@ -316,8 +400,8 @@ export function ScannerClient({ eventId, eventTitle, venueName }: ScannerClientP
             </div>
           </div>
 
-          <div className="flex flex-col items-center gap-2 text-center">
-            <div className={cn("inline-flex items-center gap-3 rounded-full border px-6 py-3", resultTone(result?.result))}>
+          <div role="status" className="flex flex-col items-center gap-2 text-center">
+            <div className={cn("inline-flex items-center gap-3 rounded-full border px-6 py-3", tone)}>
               <StateIcon className="size-5" />
               <span className="text-xl font-semibold tracking-[0.16em]">{scanState.label}</span>
             </div>
@@ -327,6 +411,7 @@ export function ScannerClient({ eventId, eventTitle, venueName }: ScannerClientP
           <div className="flex flex-wrap justify-center gap-3">
             <Button
               type="button"
+              disabled={pending}
               onClick={() => {
                 if (cameraActive) {
                   stopCamera();
@@ -357,7 +442,7 @@ export function ScannerClient({ eventId, eventTitle, venueName }: ScannerClientP
             <div className="space-y-3 px-4 py-4 text-sm">
               <div className="flex items-start justify-between gap-4">
                 <span className="text-mute">Result</span>
-                <span className={cn("rounded-full border px-2 py-1 text-xs font-semibold", resultTone(result?.result))}>
+                <span className={cn("rounded-full border px-2 py-1 text-xs font-semibold", tone)}>
                   {scanState.label}
                 </span>
               </div>
@@ -373,7 +458,7 @@ export function ScannerClient({ eventId, eventTitle, venueName }: ScannerClientP
               </div>
               <div className="flex items-start justify-between gap-4">
                 <span className="text-mute">Status</span>
-                <span className="text-right text-ink">{result?.status ?? "Not checked in"}</span>
+                <span className="text-right text-ink">{result?.status ?? (pending || unconfirmed ? "Unknown" : "Not checked in")}</span>
               </div>
             </div>
           </div>

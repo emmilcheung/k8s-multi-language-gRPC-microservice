@@ -85,6 +85,9 @@ func (s *scanService) CheckIn(
 ) (*ScanOutcome, error) {
 	ctx, span := s.tracer.Start(ctx, "attendance.scan.checkin")
 	defer span.End()
+	if eventID == "" {
+		return nil, errors.New("scan: check-in requires the event being admitted for")
+	}
 	return s.evaluate(ctx, token, eventID, scannerUserID, deviceID, gateID, true)
 }
 
@@ -206,10 +209,10 @@ func (s *scanService) evaluate(
 		return outcome, nil
 	}
 
-	if eventID != "" && claims.EventID != eventID {
-		// The scanner is authorized for eventID only. A valid QR for another event
-		// is answered generically: no identifiers from the token in the response or
-		// logs, no scan row and no credential change.
+	// The scanner is authorized for eventID only. A valid QR for another event
+	// is answered generically: no identifiers from the token in the response or
+	// logs, no scan row and no credential change.
+	wrongEvent := func() (*ScanOutcome, error) {
 		outcome := &ScanOutcome{Result: ScanResultWrongEvent}
 		observeScanByMode(consume, outcome.Result)
 		s.log.Info("attendance scan result",
@@ -220,6 +223,9 @@ func (s *scanService) evaluate(
 			zap.String("traceId", traceID),
 		)
 		return outcome, nil
+	}
+	if eventID != "" && canonicalID(claims.EventID) != canonicalID(eventID) {
+		return wrongEvent()
 	}
 
 	cred, err := s.credRepo.FindByID(ctx, claims.CredentialID)
@@ -243,6 +249,11 @@ func (s *scanService) evaluate(
 			return outcome, nil
 		}
 		return nil, fmt.Errorf("scan: find credential: %w", err)
+	}
+
+	// The stored pass, not only the token, must belong to the expected event.
+	if eventID != "" && canonicalID(cred.EventID) != canonicalID(eventID) {
+		return wrongEvent()
 	}
 
 	if cred.TokenVersion != claims.TokenVersion {
