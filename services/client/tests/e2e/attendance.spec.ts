@@ -615,7 +615,7 @@ test(
     await signup(page, buyerEmail);
     await page.goto(`/tickets/${ticketId}`, { waitUntil: "commit" });
     await page.getByRole("button", { name: /purchase ticket/i }).waitFor({ state: "visible", timeout: 30_000 });
-    await page.locator('#quantity[type="number"]').first().fill("2");
+    await page.getByRole("spinbutton", { name: "Quantity" }).fill("2");
     await page.getByRole("button", { name: /purchase ticket/i }).click();
     const orderId = await payCurrentOrder(page);
 
