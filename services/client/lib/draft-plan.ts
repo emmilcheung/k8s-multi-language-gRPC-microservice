@@ -1,6 +1,12 @@
 import type { LayoutNode, SeatingPlan, Section } from "./types";
 
-export type Snapshot = { plan: SeatingPlan; sections: Section[] };
+export type Snapshot = {
+  plan: SeatingPlan;
+  sections: Section[];
+  // A missing action reply leaves the entire batch uncertain. When only an
+  // API reply was lost, restrict reconciliation to that specific write.
+  pending?: { zones: Zone[]; mode: Mode; write?: string };
+};
 export type Box = { x: number; y: number; width: number; height: number };
 export type Zone = Pick<
   Section,
@@ -14,8 +20,8 @@ export const validPrice = (price: string) =>
 export function fits(b: Box, others: Box[]) {
   return (
     Object.values(b).every(Number.isFinite) &&
-    b.width >= 180 &&
-    b.height >= 100 &&
+    b.width >= 150 &&
+    b.height >= 74 &&
     !others.some(
       (a) =>
         b.x < a.x + a.width &&
@@ -43,9 +49,14 @@ export function restore({ sections, plan }: Snapshot): Zone[] {
   for (const node of nodes(plan)) {
     if (!sections.some((s) => s.id === node.id) || !node.position) continue;
     const { x, y } = node.position;
-    const { width, height } = node.size ?? { width: 200, height: 140 };
+    const { width, height } = node.size ?? { width: 150, height: 74 };
     const box = { x, y, width, height };
-    if (fits(box, [...boxes.values()])) boxes.set(node.id, box);
+    // A saved position is authoritative, even when old cards overlap.
+    if (Number.isFinite(x) && Number.isFinite(y))
+      boxes.set(
+        node.id,
+        fits(box, []) ? box : { x, y, width: 150, height: 74 },
+      );
   }
   return sections.map((s) => {
     const box = boxes.get(s.id) ?? place([...boxes.values()]);

@@ -1,5 +1,6 @@
 "use server";
 import { isDeepStrictEqual } from "node:util";
+import { fieldsFor, layout, reconcile, reordered } from "@/lib/draft-recovery";
 import { ApiError, serverApi } from "@/lib/api";
 import { nodes, type Snapshot, type Zone, type Mode } from "@/lib/draft-plan";
 import type { SeatingPlan, Section } from "@/lib/types";
@@ -7,6 +8,13 @@ import type { SeatingPlan, Section } from "@/lib/types";
 type Missing = { id: string; name: string };
 const conflict =
   "This plan changed or a zone has reservations. Copy your edits and reload to review the latest plan.";
+
+export async function isPlanActive(planId: string) {
+  const plan = await serverApi<SeatingPlan>(
+    "/api/seating-plans/" + encodeURIComponent(planId),
+  );
+  return plan.status === "active";
+}
 
 // Each successful write advances the baseline. A later failure must leave new
 // IDs available for retry, especially when the final layout request fails.
@@ -18,74 +26,59 @@ export async function saveDraft(
 ) {
   // React may reuse input references in action responses. Return a fresh array
   // so assigned section IDs always reach the next save.
-  const zones = [...draft];
+  let zones = [...draft];
   const base = "/api/seating-plans/" + encodeURIComponent(saved.plan.id);
   const list = base + "/sections";
-  const sections = [...saved.sections];
+  let sections = [...saved.sections];
   let plan = saved.plan;
+  let pending = saved.pending;
+  let write: string | undefined;
   let target = "";
   function result(error = "", missing: Missing[] = []) {
-    return { saved: { plan, sections }, zones, error, missing };
+    const baseline: Snapshot = { plan, sections, pending };
+    return { saved: baseline, zones, error, missing };
   }
   try {
     const [current, data] = await Promise.all([
       serverApi<SeatingPlan>(base),
       serverApi<{ sections: Section[] }>(list),
     ]);
-    if (
-      current.status !== "draft" ||
-      current.pricingMode !== plan.pricingMode ||
-      !isDeepStrictEqual(current.layoutJson, plan.layoutJson) ||
-      data.sections.length !== sections.length ||
-      data.sections.some(
-        (s) =>
-          !sections.some(
-            (old) =>
-              old.id === s.id &&
-              old.updatedAt === s.updatedAt &&
-              old.price === s.price,
-          ),
-      )
-    )
-      return result(conflict);
+    if (activate && current.status === "active") return result();
+    const recovered = reconcile(
+      saved,
+      { plan: current, sections: data.sections },
+      draft,
+    );
+    if (!recovered) return result(conflict);
+    zones = recovered;
+    sections = [...data.sections];
+    plan = current;
+    pending = undefined;
     if (mode !== "single" && zones.some((z) => z.type === "ga"))
       return result("Choose one event price for standing zones.");
     if (activate) {
       await serverApi(base + "/activate", { method: "POST" });
       return result();
     }
-    const reorder =
-      zones.map((z) => z.id).join() !==
-      sections
-        .filter((s) => zones.some((z) => z.id === s.id))
-        .map((s) => s.id)
-        .concat(zones.filter((z) => z.id.startsWith("new-")).map((z) => z.id))
-        .join();
+    const reorder = reordered(sections, zones);
     for (const [index, z] of zones.entries()) {
       target = z.name;
       const i = sections.findIndex((s) => s.id === z.id);
       const old = sections[i];
-      const fields = {
-        name: z.name.trim(),
-        type: z.type,
-        rowCount:
-          z.type === "ga"
-            ? old?.type === "ga"
-              ? old.rowCount
-              : 0
-            : z.rowCount,
-        columnCount: z.columnCount,
-        price: z.price || null,
-        ...(reorder ? { displayOrder: index } : {}),
-      };
+      const fields = fieldsFor(z, old, reorder ? index : undefined);
       const changes = Object.fromEntries(
         Object.entries(fields).filter(
-          ([k, v]) => !old || old[k as keyof Section] !== v,
+          ([k, v]) =>
+            !old ||
+            (k === "price" && v != null && old.price != null
+              ? Number(v) !== Number(old.price)
+              : old[k as keyof Section] !== v),
         ),
       );
       if (!Object.keys(changes).length) continue;
       // Copies may include unsaved edits or have a deleted source. Create from
       // their complete draft values so a copied price is always independent.
+      write = z.id;
       const updated = await serverApi<Section>(
         old ? list + "/" + encodeURIComponent(old.id) : list,
         { method: old ? "PATCH" : "POST", body: JSON.stringify(changes) },
@@ -102,6 +95,7 @@ export async function saveDraft(
     for (const s of [...sections]) {
       if (zones.some((z) => z.id === s.id)) continue;
       target = s.name;
+      write = s.id;
       await serverApi(list + "/" + encodeURIComponent(s.id), {
         method: "DELETE",
       });
@@ -117,21 +111,14 @@ export async function saveDraft(
     }
     target = "";
     if (mode !== current.pricingMode) {
+      write = "mode";
       plan = await serverApi<SeatingPlan>(base, {
         method: "PUT",
         body: JSON.stringify({ name: current.name, pricingMode: mode }),
       });
     }
-    const layoutJson = {
-      ...plan.layoutJson,
-      nodes: zones.map(({ id, box: { x, y, width, height } }) => ({
-        data: {},
-        ...nodes(plan).find((n) => n.id === id),
-        id,
-        position: { x, y },
-        size: { width, height },
-      })),
-    };
+    const layoutJson = layout(plan, zones);
+    write = "layout";
     if (!isDeepStrictEqual(layoutJson, plan.layoutJson))
       plan = await serverApi<SeatingPlan>(base + "/layout", {
         method: "PATCH",
@@ -150,13 +137,17 @@ export async function saveDraft(
         return result(prefix + conflict);
       if (e.body?.unpricedSections?.length)
         return result(
-          "Sales are closed. Add a price to each highlighted zone.",
+          "Could not activate the plan. Add a price to each listed zone.",
           e.body.unpricedSections,
         );
       if (e.status === 400 || e.status === 422)
         return result(
           prefix +
-            (typeof e.body?.error === "string" ? e.body.error : e.message) +
+            (typeof e.body?.error === "string"
+              ? e.body.error
+              : e.message
+            ).replace(/[.?!\s]+$/, "") +
+            "." +
             " Check the zone settings and retry.",
         );
       if (e.status === 401 || e.status === 403)
@@ -164,6 +155,17 @@ export async function saveDraft(
           "Check your organizer account and sign in again before retrying.",
         );
     }
+    if (activate) {
+      try {
+        if (await isPlanActive(plan.id)) return result();
+      } catch {
+        /* A retry checks status before posting again. */
+      }
+      return result(
+        "Activation could not be confirmed. Retry to check whether the plan is active.",
+      );
+    }
+    if (write) pending = { zones, mode, write };
     return result(
       prefix +
         "Check your connection and try again. Some changes may already be saved.",
