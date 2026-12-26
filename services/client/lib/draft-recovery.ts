@@ -1,6 +1,12 @@
 import { isDeepStrictEqual as equal } from "node:util";
-import { nodes, type Snapshot, type Zone } from "./draft-plan";
-import type { SeatingPlan, Section } from "./types";
+import {
+  nodes,
+  type Attempt,
+  type Mode,
+  type Snapshot,
+  type Zone,
+} from "./draft-plan";
+import type { LayoutNode, SeatingPlan, Section } from "./types";
 
 // Nodes that belong to no zone are not ours to remove.
 export function layout(plan: SeatingPlan, zones: Zone[]) {
@@ -22,125 +28,207 @@ export function layout(plan: SeatingPlan, zones: Zone[]) {
   };
 }
 export function reordered(sections: Section[], zones: Zone[]) {
-  const ids = sections
-    .filter((s) => zones.some((z) => z.id === s.id))
-    .map((s) => s.id);
+  const known = sections.filter((s) => zones.some((z) => z.id === s.id));
+  const added = zones.filter((z) => !known.some((s) => s.id === z.id));
   return !equal(
     zones.map((z) => z.id),
-    [...ids, ...zones.filter((z) => z.id.startsWith("new-")).map((z) => z.id)],
+    [...known, ...added].map((s) => s.id),
   );
 }
-export function fieldsFor(z: Zone, old: Section | undefined, order?: number) {
-  return {
+// What a save sends for one zone: everything for a new one, otherwise only what
+// differs. The order is given only when the save changes it.
+export function changesTo(old: Section | undefined, z: Zone, order?: number) {
+  const price = z.price || null;
+  const fields = {
     name: z.name.trim(),
     type: z.type,
     rowCount:
       z.type === "ga" ? (old?.type === "ga" ? old.rowCount : 1) : z.rowCount,
     columnCount: z.columnCount,
-    price: z.price || null,
+    price: samePrice(old?.price, price) ? old?.price : price,
     ...(order === undefined ? {} : { displayOrder: order }),
   };
+  return Object.fromEntries(
+    Object.entries(fields).filter(
+      ([k, v]) => !old || old[k as keyof Section] !== v,
+    ),
+  ) as Partial<Section>;
 }
 function samePrice(a?: string | null, b?: string | null) {
-  return a == null || b == null ? a == b : Number(a) === Number(b);
+  return a == null || b == null ? a === b : Number(a) === Number(b);
 }
-// The server chooses the row count of a standing zone, and zone order is
-// checked on its own because a save writes it only when the order changed.
-function matches(s: Section, z: Zone) {
-  const { name, type, rowCount, columnCount, price } = fieldsFor(z, s);
-  return (
-    s.name === name &&
-    s.type === type &&
-    s.rowCount === rowCount &&
-    s.columnCount === columnCount &&
-    samePrice(s.price, price)
-  );
+
+// What a save can change on the server. Sections stay in the order they were
+// created, which is how the server lists those with the same display order.
+type Stored = { sections: Section[]; mode?: Mode; nodes: LayoutNode[] };
+const order = (s: Section) => s.displayOrder ?? 0;
+const listed = (sections: Section[]) =>
+  [...sections].sort((a, b) => order(a) - order(b));
+// Server timestamps drop trailing zeros, so compare them without the zone.
+const created = (s: Section) => (s.createdAt ?? "").replace(/Z$/, "");
+
+// Repeats a save on what the server held before it and gives what the server
+// holds after each write. Must make the same writes as saveDraft.
+function* replay(
+  stored: Stored,
+  { zones, mode, reorder }: Attempt,
+  nodes: LayoutNode[],
+): Generator<Stored> {
+  const before = listed(stored.sections);
+  reorder ??= reordered(before, zones);
+  for (const [index, z] of zones.entries()) {
+    const { sections } = stored;
+    const old = sections.find((s) => s.id === z.id);
+    const changes = changesTo(old, z, reorder ? index : undefined);
+    if (!Object.keys(changes).length) continue;
+    // Without an order the server puts a new zone level with the last one, and
+    // a standing zone gets one row when its capacity is set.
+    const next = {
+      id: z.id,
+      displayOrder: Math.max(...(sections.length ? sections.map(order) : [0])),
+      ...old,
+      ...changes,
+      ...(z.type === "ga" && changes.columnCount ? { rowCount: 1 } : {}),
+      // Sets a zone we moved and moved back apart from one we never wrote.
+      updatedAt: undefined,
+    } as Section;
+    stored = {
+      ...stored,
+      sections: old
+        ? sections.map((s) => (s === old ? next : s))
+        : [...sections, next],
+    };
+    yield stored;
+  }
+  for (const { id } of before) {
+    if (zones.some((z) => z.id === id)) continue;
+    stored = {
+      ...stored,
+      sections: stored.sections.filter((s) => s.id !== id),
+    };
+    yield stored;
+  }
+  if (mode !== stored.mode) yield (stored = { ...stored, mode });
+  if (nodes !== stored.nodes) yield { ...stored, nodes };
+}
+
+// Everything the server can hold after our unconfirmed saves. They were sent one
+// after another, and each ran completely, stopped after any of its writes, or
+// never arrived. Saves that ran completely are tried first, then combinations
+// with one that stopped halfway, then with two, and so on. That finds likely
+// results early, so the limit on zones looked at only ends a search that is all
+// but hopeless. The saves come from the browser and could be made to run forever.
+const LIMIT = 500_000;
+function* reachable({ plan, sections, pending = [] }: Snapshot) {
+  const base = nodes(plan);
+  const layouts = pending.map((a) => {
+    const wanted = layout(plan, a.zones).nodes;
+    return equal(wanted, base) ? base : wanted;
+  });
+  const start = {
+    sections: [...sections].sort((a, b) =>
+      created(a) < created(b) ? -1 : created(a) > created(b) ? 1 : 0,
+    ),
+    mode: plan.pricingMode,
+    nodes: base,
+  };
+  yield start;
+  // The first save that can follow each state, so none is searched twice.
+  const seen = new Map<string, number>();
+  let work = 0;
+  let states: [Stored, number][] = [[start, 0]];
+  while (states.length) {
+    const halfway: typeof states = [];
+    for (const [stored, from] of states) {
+      for (let i = from; i < pending.length; i++) {
+        const { write } = pending[i];
+        // The same save may have been sent again, so it can follow itself.
+        const next = write ? i + 1 : i;
+        const writes = replay(stored, pending[i], layouts[i]);
+        let step = writes.next();
+        while (!step.done) {
+          const result = step.value;
+          work += result.sections.length + 1;
+          if (work > LIMIT) return;
+          // Every write before the one in doubt is in the baseline already.
+          step = write ? { done: true, value: undefined } : writes.next();
+          const key = JSON.stringify([
+            result.sections,
+            result.mode,
+            layouts.indexOf(result.nodes),
+          ]);
+          const known = seen.get(key) ?? Infinity;
+          if (known <= next) continue;
+          seen.set(key, next);
+          if (known === Infinity) yield result;
+          (step.done ? states : halfway).push([result, next]);
+        }
+      }
+    }
+    states = halfway;
+  }
 }
 
 // Decides whether the server's plan is the last confirmed one plus nothing but
 // our own unconfirmed saves, and returns the draft with the IDs those saves were
 // given. Returns undefined when someone else's change is the only explanation.
-//
-// Each save writes a zone, the pricing and the layout separately and can stop
-// after any of them, so each part may come from a different attempt.
 export function reconcile(saved: Snapshot, current: Snapshot, draft: Zone[]) {
-  const { plan, sections, pending = [] } = saved;
-  const remote = current.sections;
-  const attempts = (write: string) =>
-    pending.filter((a) => !a.write || a.write === write);
-  if (
-    current.plan.status !== "draft" ||
-    current.plan.name !== plan.name ||
-    (current.plan.pricingMode !== plan.pricingMode &&
-      !attempts("mode").some((a) => a.mode === current.plan.pricingMode))
-  )
-    return;
-  for (const old of sections) {
-    const actual = remote.find((s) => s.id === old.id);
-    if (equal(old, actual)) continue;
-    const tries = attempts(old.id).map((a) => ({
-      zone: a.zones.find((z) => z.id === old.id),
-      order: a.zones.findIndex((z) => z.id === old.id),
-    }));
-    const explained = actual
-      ? tries.some((t) => t.zone && matches(actual, t.zone)) &&
-        [old.displayOrder, ...tries.map((t) => t.order)].includes(
-          actual.displayOrder,
-        )
-      : tries.some((t) => !t.zone);
-    if (!explained) return;
-  }
   // Everything in the layout but the nodes, such as the old canvas's viewport.
   const rest = (p: SeatingPlan) => ({ ...p.layoutJson, nodes: undefined });
-  if (!equal(rest(plan), rest(current.plan))) return;
-  const added = remote.filter((s) => !sections.some((old) => old.id === s.id));
-  const layouts = [
-    nodes(plan),
-    ...attempts("layout").map((a) => layout(plan, a.zones).nodes),
-  ];
-  // The layout is one write, so one candidate has to explain every position. It
-  // also tells apart new zones that are otherwise identical.
-  for (const candidate of layouts) {
-    const placed = (s: Section, id: string) => {
-      const node = candidate.find((n) => n.id === id);
-      return equal(
-        nodes(current.plan).find((n) => n.id === s.id),
-        node && { ...node, id: s.id },
-      );
-    };
-    if (!remote.every((s) => added.includes(s) || placed(s, s.id))) continue;
-    const ids = pair(added, (s) => [
-      ...new Set(
-        pending.flatMap((a) =>
-          a.zones
-            .filter(
-              (z) =>
-                z.id.startsWith("new-") &&
-                (!a.write || a.write === z.id) &&
-                matches(s, z) &&
-                placed(s, z.id),
-            )
-            .map((z) => z.id),
-        ),
-      ),
-    ]);
+  if (
+    current.plan.status !== "draft" ||
+    current.plan.name !== saved.plan.name ||
+    !equal(rest(saved.plan), rest(current.plan))
+  )
+    return;
+  for (const stored of reachable(saved)) {
+    const ids = explain(stored, saved, current);
     if (ids) return draft.map((z) => ({ ...z, id: ids.get(z.id) ?? z.id }));
   }
 }
 
-// Gives every created section its own draft zone, moving earlier choices when a
-// later section has no other candidate. Undefined when one is left over.
-function pair(sections: Section[], options: (s: Section) => string[]) {
-  const taken = new Map<string, Section>();
-  const claim = (s: Section, tried: Set<string>): boolean =>
-    options(s).some((id) => {
-      if (tried.has(id)) return false;
-      tried.add(id);
-      const holder = taken.get(id);
-      if (holder && !claim(holder, tried)) return false;
-      taken.set(id, s);
-      return true;
-    });
-  if (!sections.every((s) => claim(s, new Set()))) return;
-  return new Map([...taken].map(([id, s]) => [id, s.id]));
+// Gives the server's ID for each zone when the server holds exactly this. New
+// zones have only their place in the list to go by, so identical ones are told
+// apart by order.
+function explain(
+  stored: Stored,
+  saved: Snapshot,
+  { plan, sections }: Snapshot,
+) {
+  if (
+    stored.mode !== plan.pricingMode ||
+    stored.sections.length !== sections.length
+  )
+    return;
+  const existing = (s: Section) => saved.sections.some((o) => o.id === s.id);
+  const added = sections.filter((s) => !existing(s));
+  const ids = new Map<string, string>();
+  for (const s of listed(stored.sections)) {
+    const actual = existing(s)
+      ? sections.find((o) => o.id === s.id)
+      : added.shift();
+    const node = stored.nodes.find((n) => n.id === s.id);
+    if (
+      !actual ||
+      // A zone none of the saves wrote must be untouched, timestamp included.
+      !(saved.sections.includes(s) ? equal(s, actual) : same(s, actual)) ||
+      !equal(
+        nodes(plan).find((n) => n.id === actual.id),
+        node && { ...node, id: actual.id },
+      )
+    )
+      return;
+    ids.set(s.id, actual.id);
+  }
+  return ids;
+}
+function same(a: Section, b: Section) {
+  return (
+    a.name === b.name &&
+    a.type === b.type &&
+    a.rowCount === b.rowCount &&
+    a.columnCount === b.columnCount &&
+    samePrice(a.price, b.price) &&
+    order(a) === order(b)
+  );
 }

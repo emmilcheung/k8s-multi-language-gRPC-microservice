@@ -1,8 +1,15 @@
 import type { LayoutNode, SeatingPlan, Section } from "./types";
 
 // A save whose result is unknown. When the whole reply went missing every write
-// is uncertain; when only one API reply did, `write` names that write.
-export type Attempt = { zones: Zone[]; mode: Mode; write?: string };
+// is uncertain; when only one API reply did, `write` names that write. The writes
+// before it are confirmed and can hide that the save was changing the zone order,
+// so `reorder` keeps that.
+export type Attempt = {
+  zones: Zone[];
+  mode: Mode;
+  write?: string;
+  reorder?: boolean;
+};
 export type Snapshot = {
   plan: SeatingPlan;
   sections: Section[];

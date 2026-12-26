@@ -242,8 +242,9 @@ it("punctuates validation feedback", async () => {
   );
 });
 
-// Stands in for the venue service: stores what it is sent, and can stop
-// answering after a number of writes.
+// Stands in for the venue service: stores what it is sent, lists sections by
+// display order and then age, puts a new one last unless told otherwise, and can
+// stop answering after a number of writes.
 function venue(sections = [a]) {
   const stored = structuredClone({ plan, sections });
   const writes: string[] = [];
@@ -252,7 +253,7 @@ function venue(sections = [a]) {
     if (!opts)
       return structuredClone(
         path.endsWith("/sections")
-          ? { sections: stored.sections }
+          ? { sections: listed(stored.sections) }
           : stored.plan,
       );
     if (!left--) throw new Error("offline");
@@ -260,12 +261,19 @@ function venue(sections = [a]) {
     const id = decodeURIComponent(path.split("/")[5] ?? "");
     const i = stored.sections.findIndex((s) => s.id === id);
     writes.push(opts.method + " " + (id || path.split("/")[4] || "plan"));
-    if (opts.method === "POST")
-      return structuredClone(
-        stored.sections[
-          stored.sections.push({ ...data, id: "s" + writes.length }) - 1
-        ],
-      );
+    if (opts.method === "POST") {
+      const section = {
+        displayOrder: Math.max(
+          0,
+          ...stored.sections.map((s) => s.displayOrder ?? 0),
+        ),
+        ...data,
+        id: "s" + writes.length,
+        createdAt: new Date(1e12 + writes.length).toISOString(),
+      };
+      stored.sections.push(section);
+      return structuredClone(section);
+    }
     if (opts.method === "DELETE") return void stored.sections.splice(i, 1);
     if (i >= 0)
       return structuredClone(
@@ -279,6 +287,8 @@ function venue(sections = [a]) {
   });
   return { stored, writes, stopAfter: (n: number) => (left = n) };
 }
+const listed = (sections: Section[]) =>
+  [...sections].sort((x, y) => (x.displayOrder ?? 0) - (y.displayOrder ?? 0));
 const added = (id: string, name: string, x = 300): Zone => ({
   ...restore(saved)[0],
   id,
@@ -423,4 +433,196 @@ it("keeps layout entries that belong to no zone", async () => {
   expect((await saveDraft(opened, zones, "single", false)).error).toBe("");
   expect(server.stored.plan.layoutJson).toMatchObject({ viewport });
   expect(server.stored.plan.layoutJson!.nodes).toContainEqual(stage);
+});
+
+// Zone order. Each case starts with a save whose reply went missing, followed by
+// someone else moving a zone in their own editor.
+const floor: Section = { ...a, displayOrder: 0 };
+const terrace: Section = { ...a, id: "b", name: "Terrace", displayOrder: 1 };
+const read = (server: ReturnType<typeof venue>) =>
+  structuredClone({
+    plan: server.stored.plan,
+    sections: listed(server.stored.sections),
+  });
+const names = (server: ReturnType<typeof venue>) =>
+  read(server).sections.map((s) => s.name);
+const arrange = (zones: Zone[], order: string[]) =>
+  order.map((name) => zones.find((z) => z.name === name)!);
+it.each([
+  {
+    moved: "new zones among themselves",
+    ours: ["Floor", "Terrace", "Balcony", "Gallery"],
+    theirs: ["Floor", "Terrace", "Gallery", "Balcony"],
+  },
+  {
+    moved: "new zones around existing ones",
+    ours: ["Balcony", "Floor", "Gallery", "Terrace"],
+    theirs: ["Gallery", "Floor", "Balcony", "Terrace"],
+  },
+  {
+    moved: "existing zones",
+    ours: ["Floor", "Terrace", "Balcony", "Gallery"],
+    theirs: ["Terrace", "Floor", "Balcony", "Gallery"],
+  },
+])("refuses to undo someone else's order of $moved", async (order) => {
+  const server = venue([floor, terrace]);
+  const opened = read(server);
+  const ours = arrange(
+    [
+      ...restore(opened),
+      added("new-1", "Balcony"),
+      added("new-2", "Gallery", 480),
+    ],
+    order.ours,
+  );
+  await saveDraft(opened, ours, "single", false);
+  const other = read(server);
+  const moved = arrange(restore(other), order.theirs);
+  expect((await saveDraft(other, moved, "single", false)).error).toBe("");
+  expect(names(server)).toEqual(order.theirs);
+  const before = server.writes.length;
+  const renamed = ours.map((z) =>
+    z.id === "new-2" ? { ...z, name: "Upper gallery" } : z,
+  );
+  const retry = await saveDraft(
+    { ...opened, pending: [{ zones: ours, mode: "single" }] },
+    renamed,
+    "single",
+    false,
+  );
+  expect(retry.error).toContain("reload");
+  expect(retry.zones).toEqual(renamed);
+  expect(server.writes).toHaveLength(before);
+  expect(names(server)).toEqual(order.theirs);
+});
+it("refuses to undo someone else moving zones back to the order we started from", async () => {
+  const server = venue([floor, terrace]);
+  const opened = read(server);
+  const ours = restore(opened).reverse();
+  await saveDraft(opened, ours, "single", false);
+  const other = read(server);
+  await saveDraft(other, restore(other).reverse(), "single", false);
+  const before = server.writes.length;
+  const retry = await saveDraft(
+    { ...opened, pending: [{ zones: ours, mode: "single" }] },
+    ours,
+    "single",
+    false,
+  );
+  expect(retry.error).toContain("reload");
+  expect(server.writes).toHaveLength(before);
+  expect(names(server)).toEqual(["Floor", "Terrace"]);
+});
+// The first save ran up to one write and the second up to another, or not at all.
+it.each(
+  [0, 1, 2, 3, 4, 5, Infinity].flatMap((n) =>
+    [0, 1, 2, 3, Infinity].map((m) => [n, m]),
+  ),
+)(
+  "accepts the order of two lost saves that stopped after %f and %f writes",
+  async (one, two) => {
+    const server = venue([floor, terrace]);
+    const opened = read(server);
+    const zones = [
+      ...restore(opened),
+      added("new-1", "Balcony"),
+      added("new-2", "Gallery", 480),
+    ];
+    const orders = [
+      ["Gallery", "Floor", "Balcony", "Terrace"],
+      ["Terrace", "Balcony", "Gallery", "Floor"],
+    ].map((order) => arrange(zones, order));
+    const pending: { zones: Zone[]; mode: "single" }[] = [];
+    for (const [i, count] of [one, two].entries()) {
+      server.stopAfter(count);
+      await saveDraft({ ...opened, pending }, orders[i], "single", false);
+      pending.push({ zones: orders[i], mode: "single" });
+    }
+    server.stopAfter(Infinity);
+    const now = arrange(zones, ["Balcony", "Terrace", "Floor", "Gallery"]);
+    const retry = await saveDraft({ ...opened, pending }, now, "single", false);
+    expect(retry.error).toBe("");
+    expect(shown(restore(read(server)))).toEqual(shown(now));
+  },
+);
+it("accepts a lost order write after the earlier writes already settled the order", async () => {
+  const server = venue([
+    { ...floor, displayOrder: 1 },
+    { ...terrace, displayOrder: 1 },
+  ]);
+  const opened = read(server);
+  const zones = [added("new-1", "Balcony"), ...restore(opened)];
+  const answer = api.getMockImplementation()!;
+  let lost = false;
+  api.mockImplementation(async (path, opts) => {
+    const reply = await answer(path, opts);
+    if (lost || opts?.method !== "PATCH") return reply;
+    lost = true;
+    throw new Error("lost");
+  });
+  const first = await saveDraft(opened, zones, "single", false);
+  expect(first.error).toContain("try again");
+  const retry = await saveDraft(first.saved, first.zones, "single", false);
+  expect(retry.error).toBe("");
+  expect(names(server)).toEqual(["Balcony", "Floor", "Terrace"]);
+});
+it("keeps settings the editor does not show when someone changes them before a retry", async () => {
+  const server = venue([floor]);
+  const opened = read(server);
+  const zones = [...restore(opened), added("new-1", "Balcony")];
+  await saveDraft(opened, zones, "single", false);
+  const stage = { id: "stage", position: { x: 1, y: 2 }, data: {} };
+  server.stored.plan.layoutJson!.nodes.push(stage);
+  server.stored.plan.maxSeatsPerOrder = 9;
+  const retry = await saveDraft(
+    { ...opened, pending: [{ zones, mode: "single" }] },
+    [{ ...zones[0], name: "Pit" }, zones[1]],
+    "section",
+    false,
+  );
+  expect(retry.error).toBe("");
+  expect(server.stored.plan.layoutJson!.nodes).toContainEqual(stage);
+  expect(server.stored.plan.maxSeatsPerOrder).toBe(9);
+});
+it("gives up in time on saves that could have ended in endless ways", async () => {
+  const sections = Array.from({ length: 30 }, (_, i) => ({
+    ...a,
+    id: "z" + i,
+    displayOrder: i,
+  }));
+  const server = venue(sections);
+  const opened = read(server);
+  const zones = restore(opened);
+  const pending = Array.from({ length: 8 }, (_, n) => ({
+    zones: zones.map((z) => ({ ...z, name: z.id + " " + n })),
+    mode: "single" as const,
+  }));
+  server.stored.sections[0].name = "Theirs";
+  const retry = await saveDraft({ ...opened, pending }, zones, "single", false);
+  expect(retry.error).toContain("reload");
+  expect(server.writes).toEqual([]);
+});
+it("accepts a zone that our own lost saves moved and then moved back", async () => {
+  const server = venue([floor, terrace]);
+  const opened = read(server);
+  const there = restore(opened).reverse();
+  const back = restore(opened);
+  // Both saves stop before the layout, so the zones alone tell what happened.
+  server.stopAfter(2);
+  await saveDraft(opened, there, "single", false);
+  const pending = [there, back].map((zones) => ({
+    zones,
+    mode: "single" as const,
+  }));
+  server.stopAfter(1);
+  await saveDraft(
+    { ...opened, pending: pending.slice(0, 1) },
+    back,
+    "single",
+    false,
+  );
+  server.stopAfter(Infinity);
+  const retry = await saveDraft({ ...opened, pending }, back, "single", false);
+  expect(retry.error).toBe("");
+  expect(names(server)).toEqual(["Floor", "Terrace"]);
 });

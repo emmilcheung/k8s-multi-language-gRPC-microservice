@@ -136,6 +136,7 @@ export interface PriceTier {
 export interface Section {
   price?: string | null;
   displayOrder?: number;
+  createdAt?: string;
   updatedAt?: string;
   id: string;
   planId?: string;

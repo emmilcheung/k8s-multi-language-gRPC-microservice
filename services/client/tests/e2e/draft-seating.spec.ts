@@ -262,6 +262,59 @@ test("a save can be retried after its reply is lost and more edits were made", a
   await expect(page.getByRole("button", { name: /^Arrange / })).toHaveCount(2);
 });
 
+test("a retry does not undo the zone order someone else saved", async ({
+  page,
+  context,
+}) => {
+  await openDraftPlan(page);
+  const plan = page.url();
+  let lose = true;
+  await page.route(plan, async (route) => {
+    const request = route.request();
+    if (
+      !lose ||
+      request.method() !== "POST" ||
+      !request.headers()["next-action"]
+    )
+      return route.fallback();
+    lose = false;
+    await route.fetch();
+    await route.abort();
+  });
+  const name = page.getByLabel("Zone name");
+  for (const zone of ["Balcony", "Gallery"]) {
+    await button(page, "Add zone").click();
+    await name.fill(zone);
+  }
+  await button(page, "Save changes").click();
+  await expect(page.getByText(/could not be confirmed/)).toBeVisible({
+    timeout: 20000,
+  });
+
+  // Someone else has the plan open too and moves Gallery before Balcony.
+  const other = await context.newPage();
+  const order = () =>
+    other
+      .getByRole("button", { name: /^Arrange / })
+      .evaluateAll((zones) => zones.map((z) => z.getAttribute("aria-label")));
+  const theirs = ["Arrange Floor A", "Arrange Gallery", "Arrange Balcony"];
+  await other.goto(plan);
+  await button(other, "Arrange Gallery").click();
+  await button(other, "Move earlier").click();
+  await save(other);
+  expect(await order()).toEqual(theirs);
+
+  await name.fill("Upper gallery");
+  await button(page, "Save changes").click();
+  await expect(page.getByText(/This plan changed/)).toBeVisible({
+    timeout: 20000,
+  });
+  await expect(name).toHaveValue("Upper gallery");
+  await other.reload();
+  await expect(button(other, "Arrange Gallery")).toBeVisible();
+  expect(await order()).toEqual(theirs);
+});
+
 test("a zone dragged past the edge stops there and nothing else moves", async ({
   page,
 }) => {

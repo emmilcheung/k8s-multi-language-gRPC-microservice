@@ -1,6 +1,6 @@
 "use server";
 import { isDeepStrictEqual } from "node:util";
-import { fieldsFor, layout, reconcile, reordered } from "@/lib/draft-recovery";
+import { changesTo, layout, reconcile, reordered } from "@/lib/draft-recovery";
 import { ApiError, serverApi } from "@/lib/api";
 import type { Snapshot, Zone, Mode } from "@/lib/draft-plan";
 import type { SeatingPlan, Section } from "@/lib/types";
@@ -33,6 +33,7 @@ export async function saveDraft(
   let plan = saved.plan;
   let pending = saved.pending;
   let write: string | undefined;
+  let reorder = false;
   let target = "";
   function result(error = "", missing: Missing[] = []) {
     const baseline: Snapshot = { plan, sections, pending };
@@ -60,21 +61,12 @@ export async function saveDraft(
       await serverApi(base + "/activate", { method: "POST" });
       return result();
     }
-    const reorder = reordered(sections, zones);
+    reorder = reordered(sections, zones);
     for (const [index, z] of zones.entries()) {
       target = z.name;
       const i = sections.findIndex((s) => s.id === z.id);
       const old = sections[i];
-      const fields = fieldsFor(z, old, reorder ? index : undefined);
-      const changes = Object.fromEntries(
-        Object.entries(fields).filter(
-          ([k, v]) =>
-            !old ||
-            (k === "price" && v != null && old.price != null
-              ? Number(v) !== Number(old.price)
-              : old[k as keyof Section] !== v),
-        ),
-      );
+      const changes = changesTo(old, z, reorder ? index : undefined);
       if (!Object.keys(changes).length) continue;
       // Copies may include unsaved edits or have a deleted source. Create from
       // their complete draft values so a copied price is always independent.
@@ -165,7 +157,7 @@ export async function saveDraft(
         "Activation could not be confirmed. Retry to check whether the plan is active.",
       );
     }
-    if (write) pending = [{ zones, mode, write }];
+    if (write) pending = [{ zones, mode, write, reorder }];
     return result(
       prefix +
         "Check your connection and try again. Some changes may already be saved.",
