@@ -12,9 +12,15 @@ import (
 var (
 	// ErrPlanNotDraft is returned when zones of an active or inactive plan are changed.
 	ErrPlanNotDraft = errors.New("zones can only be changed while the plan is in draft")
-	// ErrZoneInUse is returned when a zone has held, reserved or sold seats, or
-	// any reservation record, so it must stay as it is.
+	// ErrZoneInUse is returned when a zone has held, reserved or sold seats, so
+	// it must stay as it is.
 	ErrZoneInUse = errors.New("zone has held, reserved or sold seats and cannot be changed")
+	// ErrZoneHasRecords is returned when a change would remove seats that
+	// reservation records, of any status, still point at.
+	ErrZoneHasRecords = errors.New("zone has reservation records, so its seats cannot be removed")
+	// ErrPriceTierNotInPlan is returned when a new zone names a price tier that
+	// does not exist or belongs to another plan.
+	ErrPriceTierNotInPlan = errors.New("priceTierId is not a price tier of this plan")
 	// ErrZoneSize is returned when a change would leave a zone with no seats.
 	ErrZoneSize = errors.New("a seated zone needs at least 1 row and 1 column; a ga zone needs a columnCount (headcount) of at least 1")
 	// ErrGAInZonePricing refuses activation of GA zones outside single pricing.
@@ -54,13 +60,13 @@ func (s *Section) Capacity() int {
 // CheckActivation is the one rule for whether a plan with these zones may go on
 // sale. It is applied by PlanRepository.Activate, so every caller gets it.
 //
-// Zone prices are required only when a draft first goes on sale. A paused
-// plan's zones cannot be edited, so refusing to resume it would strand it; its
-// unpriced zones sell at the ticket's price.
+// The GA and zone price rules apply only when a draft first goes on sale. A
+// paused plan's zones cannot be edited, so refusing to resume it would strand
+// it; its unpriced zones sell at the ticket's price.
 func CheckActivation(status PlanStatus, pricingMode string, zones []*Section) error {
 	total := 0
 	for _, z := range zones {
-		if pricingMode != "single" && z.Type == SectionTypeGA {
+		if status == PlanStatusDraft && pricingMode != "single" && z.Type == SectionTypeGA {
 			return ErrGAInZonePricing
 		}
 		total += z.Capacity()
@@ -72,15 +78,22 @@ func CheckActivation(status PlanStatus, pricingMode string, zones []*Section) er
 		return ErrPlanHasNoSeats
 	}
 	if status == PlanStatusDraft && pricingMode == "section" {
-		var unpriced []ZoneRef
-		for _, z := range zones {
-			if z.PriceTierID == "" {
-				unpriced = append(unpriced, ZoneRef{ID: z.ID, Name: z.Name})
-			}
+		return CheckZonePrices(zones)
+	}
+	return nil
+}
+
+// CheckZonePrices returns an UnpricedZonesError naming every zone without a
+// price, or nil when all have one.
+func CheckZonePrices(zones []*Section) error {
+	var unpriced []ZoneRef
+	for _, z := range zones {
+		if z.PriceTierID == "" {
+			unpriced = append(unpriced, ZoneRef{ID: z.ID, Name: z.Name})
 		}
-		if len(unpriced) > 0 {
-			return &UnpricedZonesError{Zones: unpriced}
-		}
+	}
+	if len(unpriced) > 0 {
+		return &UnpricedZonesError{Zones: unpriced}
 	}
 	return nil
 }

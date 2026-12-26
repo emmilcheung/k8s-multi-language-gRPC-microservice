@@ -374,14 +374,31 @@ func TestZoneEditing(t *testing.T) {
 			require.NoError(t, pool.QueryRow(ctx, `SELECT id FROM seats WHERE section_id = $1 LIMIT 1`, z).Scan(&seat))
 			use(plan, z, []string{seat})
 
-			for _, body := range []string{`{"rowCount":3}`, `{"price":"1"}`, `{"name":"B"}`} {
+			// Name, price and order change no seat, so only seats in use block them.
+			labels := []string{`{"name":"B"}`, `{"price":"1"}`, `{"displayOrder":3}`}
+			released := name == "released reservation"
+			wantLabels := http.StatusConflict
+			if released {
+				wantLabels = http.StatusOK
+			}
+			for _, body := range labels {
+				code, out := f.do(http.MethodPatch, plan+"/sections/"+z, body)
+				assert.Equal(t, wantLabels, code, "%s %s: %v", name, body, out)
+			}
+			for _, body := range []string{`{"rowCount":3}`, `{"columnCount":1}`, `{"type":"ga","columnCount":2}`} {
 				code, out := f.do(http.MethodPatch, plan+"/sections/"+z, body)
 				assert.Equal(t, http.StatusConflict, code, "%s %s: %v", name, body, out)
 			}
 			code, out := f.do(http.MethodDelete, plan+"/sections/"+z, "")
 			assert.Equal(t, http.StatusConflict, code, "%s delete: %v", name, out)
 			assert.Equal(t, 2, f.seats(z), name)
-			assert.Equal(t, "10.00", f.price(z), name)
+			if released {
+				assert.Equal(t, "1.00", f.price(z), name)
+				assert.Equal(t, 1, f.count(`SELECT count(*) FROM seat_reservation_items WHERE section_id = $1 AND price = 10`, z),
+					"the record keeps the price it was made at")
+			} else {
+				assert.Equal(t, "10.00", f.price(z), name)
+			}
 			code, _ = f.do(http.MethodPost, plan+"/sections/"+z+"/duplicate", "")
 			assert.Equal(t, http.StatusCreated, code, "copying reads the zone only")
 		}
@@ -406,7 +423,7 @@ func TestZoneEditing(t *testing.T) {
 			unpriced   []string
 		}{
 			{"no zones", "single", nil, 422, "plan must have at least one section before activation", nil},
-			{"no seats", "single", []string{`{"name":"A","type":"seated"}`}, 422, repository.ErrPlanHasNoSeats.Error(), nil},
+			{"no seats", "single", []string{`{"name":"A","type":"seated","rowCount":1,"columnCount":1}`}, 422, repository.ErrPlanHasNoSeats.Error(), nil},
 			{"ga priced per zone", "section", []string{`{"name":"G","type":"ga","columnCount":5,"price":"1"}`}, 400, repository.ErrGAInZonePricing.Error(), nil},
 			{"ga priced per seat", "seat", []string{`{"name":"G","type":"ga","columnCount":5}`}, 400, repository.ErrGAInZonePricing.Error(), nil},
 			{"two unpriced zones", "section", []string{
@@ -427,6 +444,10 @@ func TestZoneEditing(t *testing.T) {
 				plan := f.plan(tc.mode)
 				for _, z := range tc.zones {
 					f.zone(plan, z)
+				}
+				if tc.name == "no seats" { // only stored data can be this empty
+					_, err := pool.Exec(ctx, `UPDATE sections SET row_count = 0, column_count = 0 WHERE plan_id = $1`, plan)
+					require.NoError(t, err)
 				}
 				return plan
 			}
@@ -550,6 +571,344 @@ func TestZoneEditing(t *testing.T) {
 			func(ctx context.Context) error { _, _, err := f.sections.UpdateZone(ctx, plan, z, unprice); return err })
 		assert.ErrorIs(t, err, repository.ErrPlanNotDraft)
 		assert.Equal(t, "10.00", f.price(z))
+	})
+
+	t.Run("a reservation that waited for a price edit pays the new price", func(t *testing.T) {
+		f := newZoneFixture(t, pool)
+		reservations := pgrepo.NewReservationRepo(pool)
+		set := func(price string) repository.PriceChange { return repository.PriceChange{Set: true, Price: &price} }
+		for name, tc := range map[string]struct {
+			create, edit, want string
+			auto               bool
+		}{
+			"rewritten tier":                 {`,"price":"30"`, "5", "5.00", false},
+			"new tier":                       {``, "7", "7.00", false},
+			"automatic, with rewritten tier": {`,"price":"30"`, "5", "5.00", true},
+			"automatic, with new tier":       {``, "7", "7.00", true},
+		} {
+			plan := f.plan("single")
+			z := f.zone(plan, `{"name":"A","type":"seated","rowCount":1,"columnCount":1`+tc.create+`}`)
+			var seat string
+			require.NoError(t, pool.QueryRow(ctx, `SELECT id FROM seats WHERE section_id = $1`, z).Scan(&seat))
+			res := &repository.SeatReservation{ID: uuid.NewString(), Status: repository.ReservationStatusReserved,
+				PlanID: plan, TicketID: uuid.NewString(), UserID: uuid.NewString(), SectionID: z}
+			done := make(chan error, 1)
+			require.NoError(t, pgrepo.NewTxRunner(pool).InTx(ctx, func(txCtx context.Context, _ pgx.Tx) error {
+				_, _, err := f.sections.UpdateZone(txCtx, plan, z, repository.ZoneChanges{Price: set(tc.edit)})
+				require.NoError(t, err)
+				go func() {
+					if tc.auto {
+						done <- reservations.AutoAssignAndCreate(ctx, res, "10.00", 0,
+							func([]*repository.Seat) ([]string, error) { return []string{seat}, nil })
+						return
+					}
+					done <- reservations.AtomicReserveAndCreate(ctx, []string{seat}, res, "10.00", 0)
+				}()
+				require.Eventually(t, func() bool {
+					return f.count(`SELECT count(*) FROM pg_stat_activity WHERE wait_event_type = 'Lock'`) > 0
+				}, 5*time.Second, 20*time.Millisecond, "the reservation waits for the edit")
+				return nil
+			}))
+			require.NoError(t, <-done, name)
+			var charged string
+			require.NoError(t, pool.QueryRow(ctx,
+				`SELECT price::text FROM seat_reservation_items WHERE reservation_id = $1`, res.ID).Scan(&charged))
+			assert.Equal(t, tc.want, charged, name)
+		}
+	})
+
+	t.Run("a paused plan with a ga zone and zone pricing resumes", func(t *testing.T) {
+		f := newZoneFixture(t, pool)
+		for _, mode := range []string{"section", "seat"} {
+			for _, api := range []string{"REST", "GraphQL"} {
+				plan := f.plan(mode)
+				f.zone(plan, `{"name":"G","type":"ga","rowCount":0,"columnCount":5}`)
+				_, err := pool.Exec(ctx, `UPDATE seating_plans SET status = 'inactive' WHERE id = $1`, plan)
+				require.NoError(t, err)
+				if api == "REST" {
+					code, out := f.do(http.MethodPost, plan+"/activate", "")
+					assert.Equal(t, http.StatusOK, code, "%s: %v", mode, out)
+				} else {
+					out := f.activateGraphQL(plan)
+					assert.Nil(t, out["errors"], "%s: %v", mode, out)
+				}
+				assert.Equal(t, repository.PlanStatusActive, f.status(plan), "%s %s", mode, api)
+			}
+		}
+	})
+
+	t.Run("a zone that cannot be created leaves nothing behind", func(t *testing.T) {
+		f := newZoneFixture(t, pool)
+		plan, other := f.plan("single"), f.plan("single")
+		foreign := &repository.PriceTier{PlanID: other, Name: "Theirs", Price: "1.00"}
+		require.NoError(t, f.tiers.Create(ctx, foreign))
+		for _, fields := range []string{
+			`"type":"seated","rowCount":0,"columnCount":2`,
+			`"type":"seated","rowCount":2,"columnCount":0`,
+			`"type":"seated"`,
+			`"type":"ga","columnCount":0`,
+			`"type":"ga","rowCount":-1,"columnCount":2`,
+			`"type":"seated","rowCount":1,"columnCount":1,"priceTierId":"` + uuid.NewString() + `"`,
+			`"type":"seated","rowCount":1,"columnCount":1,"priceTierId":"` + foreign.ID + `"`,
+			`"type":"seated","rowCount":1,"columnCount":1,"priceTierId":"not-an-id"`,
+		} {
+			code, out := f.do(http.MethodPost, plan+"/sections", `{"name":"A",`+fields+`}`)
+			assert.Equal(t, http.StatusUnprocessableEntity, code, "%s: %v", fields, out)
+		}
+		assert.Zero(t, f.count(`SELECT count(*) FROM sections WHERE plan_id = $1`, plan))
+		assert.Zero(t, f.count(`SELECT count(*) FROM seats WHERE plan_id = $1`, plan))
+		assert.Zero(t, f.count(`SELECT count(*) FROM audit_log WHERE resource = $1`, "seating_plan:"+plan))
+	})
+
+	t.Run("a ga zone refuses a row count below one", func(t *testing.T) {
+		f := newZoneFixture(t, pool)
+		plan := f.plan("single")
+		ga := f.zone(plan, `{"name":"G","type":"ga","rowCount":0,"columnCount":5}`)
+		for _, body := range []string{`{"rowCount":-7}`, `{"rowCount":0}`, `{"name":"B","rowCount":0,"columnCount":6}`} {
+			code, out := f.do(http.MethodPatch, plan+"/sections/"+ga, body)
+			assert.Equal(t, http.StatusUnprocessableEntity, code, "%s: %v", body, out)
+		}
+		assert.Equal(t, 1, f.count(`SELECT count(*) FROM sections WHERE id = $1 AND name = 'G' AND column_count = 5`, ga))
+
+		z := f.zone(plan, fmt.Sprintf(seated, "S", 2, 2))
+		code, out := f.do(http.MethodPatch, plan+"/sections/"+z, `{"type":"ga","rowCount":-1,"columnCount":3}`)
+		assert.Equal(t, http.StatusUnprocessableEntity, code, out)
+		// The draft editor sends this when it turns a seated zone into a ga one.
+		code, out = f.do(http.MethodPatch, plan+"/sections/"+z, `{"type":"ga","rowCount":0,"columnCount":3}`)
+		assert.Equal(t, http.StatusOK, code, out)
+		assert.Equal(t, 3, f.seats(z))
+	})
+
+	t.Run("a saved layout does not bring back a deleted zone", func(t *testing.T) {
+		f := newZoneFixture(t, pool)
+		plan := f.plan("single")
+		keep := f.zone(plan, fmt.Sprintf(seated, "A", 1, 1))
+		layout := func(gone string) string {
+			return fmt.Sprintf(`{"layoutJson":{"nodes":[{"id":"stage"},{"id":"%s","position":{"x":1,"y":1},"data":{}},{"id":"%s","position":{"x":2,"y":2},"data":{}},{"data":{}}],"viewport":{"zoom":2}}}`,
+				gone, strings.ToUpper(keep))
+		}
+		ids := func() (out []any) {
+			code, body := f.do(http.MethodGet, plan, "")
+			require.Equal(t, http.StatusOK, code)
+			stored := body["layoutJson"].(map[string]any)
+			assert.Equal(t, map[string]any{"zoom": 2.0}, stored["viewport"])
+			for _, n := range stored["nodes"].([]any) {
+				out = append(out, n.(map[string]any)["id"])
+			}
+			return out
+		}
+		want := []any{"stage", strings.ToUpper(keep), nil}
+
+		gone := f.zone(plan, fmt.Sprintf(seated, "B", 1, 1))
+		code, out := f.do(http.MethodPatch, plan+"/layout", layout(gone))
+		require.Equal(t, http.StatusOK, code, out)
+		code, _ = f.do(http.MethodDelete, plan+"/sections/"+gone, "")
+		require.Equal(t, http.StatusNoContent, code)
+		code, out = f.do(http.MethodPatch, plan+"/layout", layout(gone))
+		require.Equal(t, http.StatusOK, code, out)
+		assert.Equal(t, want, ids(), "saved after the delete")
+
+		gone = f.zone(plan, fmt.Sprintf(seated, "C", 1, 1))
+		var body struct {
+			LayoutJSON json.RawMessage `json:"layoutJson"`
+		}
+		require.NoError(t, json.Unmarshal([]byte(layout(gone)), &body))
+		done := make(chan error, 1)
+		require.NoError(t, pgrepo.NewTxRunner(pool).InTx(ctx, func(txCtx context.Context, _ pgx.Tx) error {
+			_, err := f.sections.DeleteZone(txCtx, plan, gone)
+			require.NoError(t, err)
+			go func() { done <- f.plans.SaveLayout(ctx, plan, f.owner, body.LayoutJSON) }()
+			require.Eventually(t, func() bool {
+				return f.count(`SELECT count(*) FROM pg_stat_activity WHERE wait_event_type = 'Lock'`) > 0
+			}, 5*time.Second, 20*time.Millisecond, "the save waits for the delete")
+			return nil
+		}))
+		require.NoError(t, <-done)
+		assert.Equal(t, want, ids(), "saved while deleting")
+
+		// Layouts without a node list are stored as sent.
+		code, out = f.do(http.MethodPatch, plan+"/layout", `{"layoutJson":{"rows":1}}`)
+		require.Equal(t, http.StatusOK, code, out)
+		assert.Equal(t, map[string]any{"rows": 1.0}, out["layoutJson"])
+	})
+
+	t.Run("only a node in the form of a zone node is dropped from a layout", func(t *testing.T) {
+		f := newZoneFixture(t, pool)
+		plan := f.plan("single")
+		stored := func() any {
+			var raw []byte
+			require.NoError(t, pool.QueryRow(ctx, `SELECT layout_json->'nodes' FROM seating_plans WHERE id = $1`, plan).Scan(&raw))
+			var nodes any
+			require.NoError(t, json.Unmarshal(raw, &nodes))
+			return nodes
+		}
+		for _, deleteFirst := range []bool{false, true} {
+			gone := f.zone(plan, fmt.Sprintf(seated, "A", 1, 1))
+			const at = `"position":{"x":1,"y":2}`
+			// Each id is shaped like a zone's; none of these nodes is a zone node.
+			var others []string
+			for _, id := range []string{uuid.NewString(), gone, strings.ToUpper(gone)} {
+				for _, rest := range []string{
+					`"type":"stage",` + at + `,"data":{}`,
+					at + `,"data":{"kind":"stage"}`,
+					at + `,"label":"Bar"`,
+					at,
+					at + `,"data":{},"type":null`,
+					at + `,"data":{},"type":"sectionNode"`,
+					at + `,"data":{},"size":"big"`,
+					at + `,"data":{},"size":{"width":"3","height":4}`,
+					at + `,"data":{"rowOffsets":"0"}`,
+					at + `,"data":{"rowOffsets":{"0":"4"}}`,
+					`"position":{"x":1,"y":2,"label":"Bar"},"data":{}`,
+					at + `,"data":null`,
+					`"position":[1,2]`,
+					`"width":3`,
+				} {
+					others = append(others, `{"id":"`+id+`",`+rest+`}`)
+				}
+			}
+			others = append(others, `{"id":"stage",`+at+`}`, `{"data":{}}`, `"note"`, `7`, `null`)
+			// The forms the clients have written.
+			zones := []string{
+				`{"id":"` + gone + `",` + at + `,"data":{}}`,
+				`{"id":"` + strings.ToUpper(gone) + `",` + at + `,"data":{"rowOffsets":{"0":4}}}`,
+				`{"id":"` + gone + `",` + at + `,"data":{},"size":{"width":3,"height":4}}`,
+			}
+			save := func() {
+				code, out := f.do(http.MethodPatch, plan+"/layout",
+					`{"layoutJson":{"nodes":[`+strings.Join(append(zones, others...), ",")+`]}}`)
+				require.Equal(t, http.StatusOK, code, out)
+			}
+			remove := func() {
+				code, out := f.do(http.MethodDelete, plan+"/sections/"+gone, "")
+				require.Equal(t, http.StatusNoContent, code, out)
+			}
+			if deleteFirst {
+				remove()
+				save()
+			} else {
+				save()
+				remove()
+			}
+			var want any
+			require.NoError(t, json.Unmarshal([]byte("["+strings.Join(others, ",")+"]"), &want))
+			assert.Equal(t, want, stored(), "delete first: %v", deleteFirst)
+		}
+	})
+
+	t.Run("a layout the database refuses is refused with or without a node to remove", func(t *testing.T) {
+		f := newZoneFixture(t, pool)
+		plan := f.plan("single")
+		code, out := f.do(http.MethodPatch, plan+"/layout", `{"layoutJson":{"meta":"before","nodes":[]}}`)
+		require.Equal(t, http.StatusOK, code, out)
+		stored := func() (layout string) {
+			require.NoError(t, pool.QueryRow(ctx, `SELECT layout_json::text FROM seating_plans WHERE id = $1`, plan).Scan(&layout))
+			return layout
+		}
+		stale := `{"id":"` + uuid.NewString() + `","position":{"x":1,"y":2},"data":{}}`
+		for _, refused := range []string{
+			`"\ud800":"stage"`,
+			`"meta":"\u0000","meta":"valid"`,
+		} {
+			for _, nodes := range []string{``, stale} {
+				before := stored()
+				code, out := f.do(http.MethodPatch, plan+"/layout",
+					`{"layoutJson":{`+refused+`,"nodes":[`+nodes+`]}}`)
+				assert.Equal(t, http.StatusInternalServerError, code, "%s %q: %v", refused, nodes, out)
+				assert.Equal(t, before, stored(), "%s %q", refused, nodes)
+			}
+		}
+	})
+
+	t.Run("a body with content after the JSON changes nothing", func(t *testing.T) {
+		f := newZoneFixture(t, pool)
+		plan := f.plan("single")
+		z := f.zone(plan, fmt.Sprintf(seated, "A", 1, 1))
+		state := func() (out string) {
+			require.NoError(t, pool.QueryRow(ctx, `
+				SELECT concat_ws('|', p.name, p.layout_json::text,
+				       (SELECT string_agg(name, ',' ORDER BY name) FROM sections WHERE plan_id = p.id),
+				       (SELECT count(*) FROM audit_log WHERE resource = 'seating_plan:' || p.id::text))
+				FROM seating_plans p WHERE p.id = $1`, plan).Scan(&out))
+			return out
+		}
+		before := state()
+		for _, call := range []struct{ method, path, body string }{
+			{http.MethodPost, "/sections", `{"name":"B","type":"seated","rowCount":1,"columnCount":1}`},
+			{http.MethodPatch, "/sections/" + z, `{"name":"B"}`},
+			{http.MethodPost, "/sections/" + z + "/duplicate", `{"name":"B"}`},
+			{http.MethodPatch, "/layout", `{"layoutJson":{"rows":1}}`},
+			{http.MethodPut, "", `{"name":"B"}`},
+		} {
+			for _, tail := range []string{` {}`, ` garbage`, `}`} {
+				code, out := f.do(call.method, plan+call.path, call.body+tail)
+				assert.Equal(t, http.StatusBadRequest, code, "%s %s %q: %v", call.method, call.path, tail, out)
+			}
+		}
+		assert.Equal(t, before, state())
+
+		// White space after the value is part of a JSON document.
+		code, out := f.do(http.MethodPatch, plan+"/sections/"+z, "{\"name\":\"B\"} \n")
+		assert.Equal(t, http.StatusOK, code, out)
+	})
+
+	t.Run("a plan that is not a draft cannot switch to zone pricing with an unpriced zone", func(t *testing.T) {
+		f := newZoneFixture(t, pool)
+		const refusal = "every zone needs a price before activation: Unpriced"
+		newPlan := func(status repository.PlanStatus) string {
+			plan := f.plan("single")
+			f.zone(plan, `{"name":"Priced","type":"seated","rowCount":1,"columnCount":1,"price":"5"}`)
+			f.zone(plan, `{"name":"Unpriced","type":"seated","rowCount":1,"columnCount":1}`)
+			_, err := pool.Exec(ctx, `UPDATE seating_plans SET status = $2 WHERE id = $1`, plan, status)
+			require.NoError(t, err)
+			return plan
+		}
+		mode := func(plan string) string {
+			p, err := f.plans.FindByID(ctx, plan)
+			require.NoError(t, err)
+			return p.PricingMode
+		}
+		graphQL := func(plan string) map[string]any {
+			body := fmt.Sprintf(`{"query":"mutation { updateSeatingPlan(id: \"%s\", input: {name: \"New\", pricingMode: \"section\"}) { id } }"}`, plan)
+			_, out := f.serve(f.gql, f.owner, http.MethodPost, "/graphql", body)
+			return out
+		}
+		const change = `{"name":"New","pricingMode":"section"}`
+
+		for _, status := range []repository.PlanStatus{repository.PlanStatusActive, repository.PlanStatusInactive} {
+			plan := newPlan(status)
+			code, out := f.do(http.MethodPut, plan, change)
+			assert.Equal(t, http.StatusUnprocessableEntity, code, out)
+			assert.Equal(t, refusal, out["error"])
+			assert.Contains(t, fmt.Sprint(out["unpricedSections"]), "Unpriced")
+			gql := fmt.Sprint(graphQL(plan)["errors"])
+			assert.Contains(t, gql, "unprocessable: "+refusal)
+			assert.Contains(t, gql, "unpricedSections")
+			assert.Equal(t, "single", mode(plan))
+			assert.Equal(t, 1, f.count(`SELECT count(*) FROM seating_plans WHERE id = $1 AND name = 'Plan'`, plan), "nothing is written")
+			assert.Zero(t, f.count(`SELECT count(*) FROM audit_log WHERE resource = $1 AND action = 'seating_plan.update'`, "seating_plan:"+plan))
+
+			// Sending the mode a plan already has is not a change.
+			_, err := pool.Exec(ctx, `UPDATE seating_plans SET pricing_mode = 'section' WHERE id = $1`, plan)
+			require.NoError(t, err)
+			code, out = f.do(http.MethodPut, plan, change)
+			assert.Equal(t, http.StatusOK, code, out)
+			if status == repository.PlanStatusInactive {
+				// A paused plan already priced per zone resumes as before.
+				code, out = f.do(http.MethodPost, plan+"/activate", "")
+				assert.Equal(t, http.StatusOK, code, out)
+			}
+		}
+
+		draft := newPlan(repository.PlanStatusDraft)
+		code, out := f.do(http.MethodPut, draft, change)
+		assert.Equal(t, http.StatusOK, code, "activation checks a draft: %v", out)
+
+		priced := newPlan(repository.PlanStatusActive)
+		_, err := pool.Exec(ctx, `UPDATE sections SET price_tier_id = (SELECT price_tier_id FROM sections WHERE plan_id = $1 AND price_tier_id IS NOT NULL LIMIT 1) WHERE plan_id = $1`, priced)
+		require.NoError(t, err)
+		assert.Nil(t, graphQL(priced)["errors"])
+		assert.Equal(t, "section", mode(priced))
 	})
 }
 

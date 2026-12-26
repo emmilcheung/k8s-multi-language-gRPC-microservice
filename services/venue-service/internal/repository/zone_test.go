@@ -25,6 +25,6 @@ func TestCheckActivation(t *testing.T) {
 
 	// A paused plan resumes with unpriced zones; the other rules still hold.
 	assert.NoError(t, CheckActivation(PlanStatusInactive, "section", []*Section{seated, priced}))
-	assert.ErrorIs(t, CheckActivation(PlanStatusInactive, "section", []*Section{ga}), ErrGAInZonePricing)
+	assert.NoError(t, CheckActivation(PlanStatusInactive, "section", []*Section{ga}), "a paused plan keeps its ga zones")
 	assert.ErrorIs(t, CheckActivation(PlanStatusInactive, "section", nil), ErrPlanHasNoSections)
 }

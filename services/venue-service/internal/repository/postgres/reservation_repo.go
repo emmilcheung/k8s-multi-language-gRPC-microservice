@@ -3,6 +3,7 @@ package postgres
 import (
 	"context"
 	"errors"
+	"sync"
 
 	"github.com/acme/venue-service/internal/repository"
 	"github.com/jackc/pgx/v5"
@@ -13,11 +14,22 @@ import (
 // ReservationRepo implements repository.ReservationRepository using pgxpool.
 type ReservationRepo struct {
 	pool *pgxpool.Pool
+
+	// sectionTurns holds one single-slot channel per section, so that only one
+	// auto-assign per section and process holds a pool connection; the rest
+	// wait here instead of draining the pool while they queue for the lock.
+	sectionTurns sync.Map
+
+	// autoAssignSlots caps the auto-assigns holding a connection across all
+	// sections at half the pool. One waiting for a section lock keeps its
+	// connection, so without a cap a few busy sections could take them all.
+	autoAssignSlots chan struct{}
 }
 
 // NewReservationRepo creates a new ReservationRepo backed by the given pool.
 func NewReservationRepo(pool *pgxpool.Pool) *ReservationRepo {
-	return &ReservationRepo{pool: pool}
+	slots := max(1, int(pool.Config().MaxConns)/2)
+	return &ReservationRepo{pool: pool, autoAssignSlots: make(chan struct{}, slots)}
 }
 
 // CreateReservation writes the reservation header and items atomically.
@@ -330,13 +342,28 @@ func (r *ReservationRepo) AtomicReserveAndCreate(ctx context.Context, seatIDs []
 	}
 	defer tx.Rollback(ctx) //nolint:errcheck
 
+	if err := reserveSeats(ctx, tx, seatIDs, res, ticketBasePrice, maxPerUser); err != nil {
+		return err
+	}
+	return tx.Commit(ctx)
+}
+
+// reserveSeats is the body of AtomicReserveAndCreate inside the caller's transaction.
+func reserveSeats(ctx context.Context, tx pgx.Tx, seatIDs []string, res *repository.SeatReservation, ticketBasePrice string, maxPerUser int) error {
 	if err := lockBuyerOnPlan(ctx, tx, res.PlanID, res.UserID, maxPerUser); err != nil {
 		return err
 	}
 
-	// 1. Lock seats and fetch status + snapshotted price in one pass.
-	//    FOR UPDATE OF s prevents concurrent reservations for the same seats.
+	// 1. Lock the seats, then read their status and price. The lock prevents
+	//    concurrent reservations of the same seats, and reading in a second
+	//    statement sees a price edit that committed while the lock was waited
+	//    for. Seats are locked in id order, as zone edits lock them.
 	//    Price resolution: seat tier > section tier > ticket base price.
+	if _, err := tx.Exec(ctx,
+		`SELECT id FROM seats WHERE id = ANY($1) AND plan_id = $2 ORDER BY id FOR UPDATE`,
+		seatIDs, res.PlanID); err != nil {
+		return err
+	}
 	const lockQ = `
 		SELECT s.id,
 		       s.section_id,
@@ -352,8 +379,7 @@ func (r *ReservationRepo) AtomicReserveAndCreate(ctx context.Context, seatIDs []
 		LEFT JOIN price_tiers seat_pt ON seat_pt.id = s.price_tier_id
 		LEFT JOIN sections sec ON sec.id = s.section_id
 		LEFT JOIN price_tiers section_pt ON section_pt.id = sec.price_tier_id
-		WHERE  s.id = ANY($1) AND s.plan_id = $4
-		FOR UPDATE OF s`
+		WHERE  s.id = ANY($1) AND s.plan_id = $4`
 
 	type seatRow struct {
 		id         string
@@ -452,7 +478,91 @@ func (r *ReservationRepo) AtomicReserveAndCreate(ctx context.Context, seatIDs []
 		res.Items = append(res.Items, item)
 	}
 
+	return nil
+}
+
+// AutoAssignAndCreate lets choose pick seats from the section's free ones and
+// reserves them in the same transaction. Requests for one section take turns
+// (an advisory lock held until commit), so each chooses from what the previous
+// one left instead of all picking the same block. Holds and manual reserves do
+// not take that lock: losing a seat to one of them returns ErrSeatNotAvailable.
+//
+// Returns ErrReservationAlreadyDone when r.ID already exists, and choose's own
+// error unchanged.
+func (r *ReservationRepo) AutoAssignAndCreate(ctx context.Context, res *repository.SeatReservation, ticketBasePrice string, maxPerUser int, choose repository.SeatChooser) error {
+	done, err := r.waitSectionTurn(ctx, res.SectionID)
+	if err != nil {
+		return err
+	}
+	defer done()
+
+	// Taken after the section's turn, so requests queued on one section do not
+	// use up slots the other sections need.
+	select {
+	case r.autoAssignSlots <- struct{}{}:
+		defer func() { <-r.autoAssignSlots }()
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+
+	tx, err := r.pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback(ctx) //nolint:errcheck
+
+	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended('auto-assign:' || $1::text, 0))`, res.SectionID); err != nil {
+		return err
+	}
+
+	// A duplicate of this request may have committed while this one waited. Its
+	// seats are no longer free, so choosing again would answer "sold out".
+	var exists bool
+	if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM seat_reservations WHERE id = $1)`, res.ID).Scan(&exists); err != nil {
+		return err
+	}
+	if exists {
+		return repository.ErrReservationAlreadyDone
+	}
+
+	// Read after the lock: this sees everything the previous holder committed.
+	rows, err := tx.Query(ctx, `
+		SELECT id, row_label, column_number, status
+		FROM   seats
+		WHERE  section_id = $1 AND plan_id = $2 AND status = 'AVAILABLE'
+		ORDER  BY row_label ASC, column_number ASC`, res.SectionID, res.PlanID)
+	if err != nil {
+		return err
+	}
+	available, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (*repository.Seat, error) {
+		seat := &repository.Seat{}
+		return seat, row.Scan(&seat.ID, &seat.RowLabel, &seat.ColumnNumber, &seat.Status)
+	})
+	if err != nil {
+		return err
+	}
+
+	seatIDs, err := choose(available)
+	if err != nil {
+		return err
+	}
+	if err := reserveSeats(ctx, tx, seatIDs, res, ticketBasePrice, maxPerUser); err != nil {
+		return err
+	}
 	return tx.Commit(ctx)
+}
+
+// waitSectionTurn blocks until this process may auto-assign in the section, or
+// ctx ends. The returned func gives the turn to the next waiter.
+func (r *ReservationRepo) waitSectionTurn(ctx context.Context, sectionID string) (func(), error) {
+	v, _ := r.sectionTurns.LoadOrStore(sectionID, make(chan struct{}, 1))
+	turn := v.(chan struct{})
+	select {
+	case turn <- struct{}{}:
+		return func() { <-turn }, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
 }
 
 // nullStr returns nil if s is empty, otherwise returns &s.

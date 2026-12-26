@@ -136,7 +136,7 @@ func (h *SectionHandler) CreateSection(c echo.Context) error {
 	}
 
 	var req createSectionRequest
-	if err := c.Bind(&req); err != nil {
+	if err := bindBody(c, &req); err != nil {
 		return c.JSON(http.StatusBadRequest, errorResponse("invalid request body"))
 	}
 	if req.Name == "" {
@@ -154,6 +154,10 @@ func (h *SectionHandler) CreateSection(c echo.Context) error {
 	}
 	if !fitsInt32(&req.RowCount, &req.ColumnCount, req.DisplayOrder) || req.RowCount < 0 || req.ColumnCount < 0 {
 		return c.JSON(http.StatusUnprocessableEntity, errorResponse("number out of range"))
+	}
+	// A GA zone holds columnCount people and has no rows, so it may send 0 rows.
+	if req.ColumnCount < 1 || (req.Type == string(repository.SectionTypeSeated) && req.RowCount < 1) {
+		return h.zoneError(c, repository.ErrZoneSize, planID)
 	}
 
 	zone := repository.NewZone{

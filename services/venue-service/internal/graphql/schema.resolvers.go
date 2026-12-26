@@ -304,6 +304,10 @@ func (r *mutationResolver) UpdateSeatingPlan(ctx context.Context, id string, inp
 		return err
 	})
 	if err != nil {
+		var unpriced *repository.UnpricedZonesError
+		if errors.As(err, &unpriced) {
+			return nil, unpricedError(ctx, unpriced)
+		}
 		if errors.Is(err, repository.ErrPlanNotFound) {
 			return nil, fmt.Errorf("not found: seating plan not found")
 		}
