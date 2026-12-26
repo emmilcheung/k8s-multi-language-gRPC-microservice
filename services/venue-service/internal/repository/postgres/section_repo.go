@@ -3,7 +3,6 @@ package postgres
 import (
 	"context"
 	"database/sql"
-	"errors"
 	"fmt"
 	"time"
 
@@ -35,12 +34,14 @@ func (r *SectionRepo) CreateSection(ctx context.Context, s *repository.Section) 
 	return createSection(ctx, conn(ctx, r.pool), s)
 }
 
+// createSection stamps created_at with the clock rather than the transaction
+// start, so sections copied together keep the order they were copied in.
 func createSection(ctx context.Context, db querier, s *repository.Section) error {
 	const q = `
-		INSERT INTO sections (plan_id, name, type, row_count, column_count, price_tier_id)
-		VALUES ($1, $2, $3, $4, $5, NULLIF($6, '')::uuid)
+		INSERT INTO sections (plan_id, name, type, row_count, column_count, price_tier_id, display_order, created_at)
+		VALUES ($1, $2, $3, $4, $5, NULLIF($6, '')::uuid, $7, clock_timestamp())
 		RETURNING id, created_at, updated_at`
-	return db.QueryRow(ctx, q, s.PlanID, s.Name, s.Type, s.RowCount, s.ColumnCount, s.PriceTierID).
+	return db.QueryRow(ctx, q, s.PlanID, s.Name, s.Type, s.RowCount, s.ColumnCount, s.PriceTierID, s.DisplayOrder).
 		Scan(&s.ID, &s.CreatedAt, &s.UpdatedAt)
 }
 
@@ -124,7 +125,7 @@ func (r *SectionRepo) ProvisionFromVenue(ctx context.Context, planID, venueID st
 
 	// Fetch venue template sections ordered by display_order.
 	const vsQ = `
-		SELECT id, name, type, row_count, column_count
+		SELECT id, name, type, row_count, column_count, display_order
 		FROM   venue_sections
 		WHERE  venue_id = $1
 		ORDER  BY display_order, created_at`
@@ -141,11 +142,12 @@ func (r *SectionRepo) ProvisionFromVenue(ctx context.Context, planID, venueID st
 		sectionType string
 		rowCount    int
 		colCount    int
+		order       int
 	}
 	var templates []templateSection
 	for rows.Next() {
 		var ts templateSection
-		if err := rows.Scan(&ts.id, &ts.name, &ts.sectionType, &ts.rowCount, &ts.colCount); err != nil {
+		if err := rows.Scan(&ts.id, &ts.name, &ts.sectionType, &ts.rowCount, &ts.colCount, &ts.order); err != nil {
 			return 0, err
 		}
 		templates = append(templates, ts)
@@ -166,6 +168,8 @@ func (r *SectionRepo) ProvisionFromVenue(ctx context.Context, planID, venueID st
 			Type:        repository.SectionType(ts.sectionType),
 			RowCount:    ts.rowCount,
 			ColumnCount: ts.colCount,
+
+			DisplayOrder: ts.order,
 		}
 		if err := createSection(ctx, tx, s); err != nil {
 			return 0, fmt.Errorf("provision section %q: %w", ts.name, err)
@@ -182,44 +186,13 @@ func (r *SectionRepo) ProvisionFromVenue(ctx context.Context, planID, venueID st
 }
 
 func (r *SectionRepo) FindSectionByID(ctx context.Context, id string) (*repository.Section, error) {
-	const q = `
-		SELECT id, plan_id, name, type, row_count, column_count, COALESCE(price_tier_id::text, ''), created_at, updated_at
-		FROM sections
-		WHERE id = $1`
-	s := &repository.Section{}
-	err := r.pool.QueryRow(ctx, q, id).
-		Scan(&s.ID, &s.PlanID, &s.Name, &s.Type, &s.RowCount, &s.ColumnCount, &s.PriceTierID, &s.CreatedAt, &s.UpdatedAt)
-	if err != nil {
-		if errors.Is(err, pgx.ErrNoRows) {
-			return nil, repository.ErrSectionNotFound
-		}
-		return nil, err
-	}
-	return s, nil
+	return scanSection(conn(ctx, r.pool).QueryRow(ctx,
+		`SELECT `+sectionColumns+` `+sectionFrom+` WHERE s.id = $1`, id))
 }
 
-// ListSectionsByPlan returns all sections for a seating plan.
+// ListSectionsByPlan returns all sections for a seating plan in display order.
 func (r *SectionRepo) ListSectionsByPlan(ctx context.Context, planID string) ([]*repository.Section, error) {
-	const q = `
-		SELECT id, plan_id, name, type, row_count, column_count, COALESCE(price_tier_id::text, ''), created_at, updated_at
-		FROM sections
-		WHERE plan_id = $1
-		ORDER BY created_at ASC`
-	rows, err := r.pool.Query(ctx, q, planID)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-
-	var sections []*repository.Section
-	for rows.Next() {
-		s := &repository.Section{}
-		if err := rows.Scan(&s.ID, &s.PlanID, &s.Name, &s.Type, &s.RowCount, &s.ColumnCount, &s.PriceTierID, &s.CreatedAt, &s.UpdatedAt); err != nil {
-			return nil, err
-		}
-		sections = append(sections, s)
-	}
-	return sections, rows.Err()
+	return listSections(ctx, conn(ctx, r.pool), planID)
 }
 
 // UpsertSeat creates or updates a seat. ID is used for upsert key.

@@ -1,0 +1,134 @@
+package repository
+
+import (
+	"context"
+	"errors"
+	"strings"
+)
+
+// A zone is a section of one seating plan, edited as a whole: its settings, its
+// own price and its seats change together.
+
+var (
+	// ErrPlanNotDraft is returned when zones of an active or inactive plan are changed.
+	ErrPlanNotDraft = errors.New("zones can only be changed while the plan is in draft")
+	// ErrZoneInUse is returned when a zone has held, reserved or sold seats, so
+	// it must stay as it is.
+	ErrZoneInUse = errors.New("zone has held, reserved or sold seats and cannot be changed")
+	// ErrZoneHasRecords is returned when a change would remove seats that
+	// reservation records, of any status, still point at.
+	ErrZoneHasRecords = errors.New("zone has reservation records, so its seats cannot be removed")
+	// ErrPriceTierNotInPlan is returned when a new zone names a price tier that
+	// does not exist or belongs to another plan.
+	ErrPriceTierNotInPlan = errors.New("priceTierId is not a price tier of this plan")
+	// ErrZoneSize is returned when a change would leave a zone with no seats.
+	ErrZoneSize = errors.New("a seated zone needs at least 1 row and 1 column; a ga zone needs a columnCount (headcount) of at least 1")
+	// ErrGAInZonePricing refuses activation of GA zones outside single pricing.
+	// The text API clients already receive, so its punctuation stays.
+	ErrGAInZonePricing = errors.New("GA sections are not allowed in section/seat pricing plans. Create a separate GA ticket instead.") //nolint:staticcheck
+	// ErrPlanHasNoSeats refuses activation of a plan whose zones hold nobody.
+	ErrPlanHasNoSeats = errors.New("plan must have at least one seat before activation")
+)
+
+// ZoneRef names a zone in an error answer.
+type ZoneRef struct {
+	ID   string `json:"id"`
+	Name string `json:"name"`
+}
+
+// UnpricedZonesError refuses activation of a plan priced per zone and lists
+// every zone that still has no price.
+type UnpricedZonesError struct{ Zones []ZoneRef }
+
+func (e *UnpricedZonesError) Error() string {
+	names := make([]string, len(e.Zones))
+	for i, z := range e.Zones {
+		names[i] = z.Name
+	}
+	return "every zone needs a price before activation: " + strings.Join(names, ", ")
+}
+
+// Capacity is how many people a zone holds. A GA zone's headcount is its column
+// count; its row count is not used.
+func (s *Section) Capacity() int {
+	if s.Type == SectionTypeGA {
+		return s.ColumnCount
+	}
+	return s.RowCount * s.ColumnCount
+}
+
+// CheckActivation is the one rule for whether a plan with these zones may go on
+// sale. It is applied by PlanRepository.Activate, so every caller gets it.
+//
+// The GA and zone price rules apply only when a draft first goes on sale. A
+// paused plan's zones cannot be edited, so refusing to resume it would strand
+// it; its unpriced zones sell at the ticket's price.
+func CheckActivation(status PlanStatus, pricingMode string, zones []*Section) error {
+	total := 0
+	for _, z := range zones {
+		if status == PlanStatusDraft && pricingMode != "single" && z.Type == SectionTypeGA {
+			return ErrGAInZonePricing
+		}
+		total += z.Capacity()
+	}
+	if len(zones) == 0 {
+		return ErrPlanHasNoSections
+	}
+	if total == 0 {
+		return ErrPlanHasNoSeats
+	}
+	if status == PlanStatusDraft && pricingMode == "section" {
+		return CheckZonePrices(zones)
+	}
+	return nil
+}
+
+// CheckZonePrices returns an UnpricedZonesError naming every zone without a
+// price, or nil when all have one.
+func CheckZonePrices(zones []*Section) error {
+	var unpriced []ZoneRef
+	for _, z := range zones {
+		if z.PriceTierID == "" {
+			unpriced = append(unpriced, ZoneRef{ID: z.ID, Name: z.Name})
+		}
+	}
+	if len(unpriced) > 0 {
+		return &UnpricedZonesError{Zones: unpriced}
+	}
+	return nil
+}
+
+// PriceChange says what to do with a zone's price. Set false leaves it alone.
+// With Set true, a nil Price makes the zone unpriced and "0" makes it free.
+type PriceChange struct {
+	Set   bool
+	Price *string
+}
+
+// NewZone is a zone to add to a draft plan.
+type NewZone struct {
+	Section      Section
+	Price        *string // nil keeps Section.PriceTierID (which may be empty)
+	DisplayOrder *int    // nil places the zone last
+}
+
+// ZoneChanges is a partial update; nil fields keep their stored value.
+type ZoneChanges struct {
+	Name         *string
+	Type         *SectionType
+	RowCount     *int
+	ColumnCount  *int
+	DisplayOrder *int
+	Price        PriceChange
+}
+
+// ZoneRepository changes the zones of draft plans. Each call is one transaction
+// that locks the plan row, so it cannot interleave with activation. A zone
+// named under the wrong plan is ErrSectionNotFound.
+type ZoneRepository interface {
+	CreateZone(ctx context.Context, z NewZone) (*Section, error)
+	UpdateZone(ctx context.Context, planID, sectionID string, c ZoneChanges) (before, after *Section, err error)
+	DuplicateZone(ctx context.Context, planID, sectionID, name string) (*Section, error)
+	// DeleteZone also removes the zone's node from the saved layout.
+	DeleteZone(ctx context.Context, planID, sectionID string) (*Section, error)
+}
