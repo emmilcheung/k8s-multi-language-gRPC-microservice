@@ -132,17 +132,35 @@ func TestGraphQL_AdmissionPasses_Postgres(t *testing.T) {
 	t.Run("only the holder can read an order's passes", func(t *testing.T) {
 		ticket, buyer := uuid.NewString(), uuid.NewString()
 		orderID := order(ticket, buyer, 2)
-		stranger, err := list(uuid.NewString(), ticket, &orderID)
+		unused := uuid.NewString()
+		stranger := uuid.NewString()
+		issued, err := list(stranger, ticket, &orderID)
 		require.NoError(t, err)
-		assert.True(t, stranger.NotHeld)
-		assert.Empty(t, stranger.Passes)
-		assert.Zero(t, stranger.IssuedCount)
+		never, err := list(stranger, ticket, &unused)
+		require.NoError(t, err)
+		assert.Equal(t, never, issued, "a stranger cannot tell an issued order from an unused id")
+		assert.False(t, issued.NotHeld)
+		assert.Zero(t, issued.IssuedCount)
 		_, err = list("", ticket, &orderID)
 		require.ErrorContains(t, err, "unauthorized")
 		others, err := list(uuid.NewString(), ticket, nil)
 		require.NoError(t, err)
 		assert.Empty(t, others.Passes)
 		assert.Zero(t, others.IssuedCount)
+	})
+
+	t.Run("an order with a pass that has no recorded buyer says none are held, without a count", func(t *testing.T) {
+		ticket, buyer := uuid.NewString(), uuid.NewString()
+		orderID := order(ticket, buyer, 2)
+		_, err := pool.Exec(ctx, `UPDATE admission_credentials SET buyer_user_id = NULL
+			WHERE order_id = $1 AND issuance_key LIKE '%:unit:1'`, orderID)
+		require.NoError(t, err)
+		// One such pass is enough; the other still has its buyer.
+		held, err := list(uuid.NewString(), ticket, &orderID)
+		require.NoError(t, err)
+		assert.True(t, held.NotHeld)
+		assert.Empty(t, held.Passes)
+		assert.Zero(t, held.IssuedCount)
 	})
 
 	t.Run("an order without passes yet is empty, and a malformed id is not found", func(t *testing.T) {

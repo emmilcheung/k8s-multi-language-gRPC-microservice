@@ -29,15 +29,16 @@ type HeldPasses struct {
 	// bought to tell passes still being issued from passes sent to others.
 	IssuedCount int
 	// NotHeld reports that the order has passes but the caller holds none. It is
-	// a result, not an error, because routers may redact error messages. Then
-	// IssuedCount is given only to a caller who sent a pass of the order away.
+	// a result, not an error, because routers may redact error messages. It is
+	// given to a caller who sent a pass of the order away, with IssuedCount, and
+	// without it for an order with a pass that has no recorded buyer.
 	NotHeld bool
 }
 
 // ListAdmissionPasses returns every pass buyerUserID holds for the ticket,
 // limited to orderID when given. An order that has no passes yet gives an empty
-// list; an order whose passes are all held by others gives NotHeld, and nothing
-// about them to a caller who never sent one.
+// list. So does an order whose passes are all held by others, unless the caller
+// sent one or one has no recorded buyer (see NotHeld).
 func (s *attendanceService) ListAdmissionPasses(
 	ctx context.Context,
 	ticketID string,
@@ -93,13 +94,24 @@ func (s *attendanceService) ListAdmissionPasses(
 		if err != nil {
 			return nil, err
 		}
-		notHeld := &HeldPasses{Passes: []HeldPass{}, NotHeld: true}
-		if sent {
-			notHeld.IssuedCount = len(creds)
+		switch {
+		case sent:
+			return &HeldPasses{Passes: []HeldPass{}, NotHeld: true, IssuedCount: len(creds)}, nil
+		case slices.ContainsFunc(creds, hasNoBuyer):
+			// Known limit: a pass with no recorded buyer leaves no way to tell
+			// the order's buyer from a stranger, and the buyer must not be told
+			// the passes are still being prepared.
+			return &HeldPasses{Passes: []HeldPass{}, NotHeld: true}, nil
+		default:
+			// The same answer as for an order with no passes.
+			return &HeldPasses{Passes: []HeldPass{}}, nil
 		}
-		return notHeld, nil
 	}
 	return held, nil
+}
+
+func hasNoBuyer(cred *repository.AdmissionCredential) bool {
+	return cred.BuyerUserID == nil
 }
 
 // unitIndex is the position encoded in a general-admission issuance key. Other
