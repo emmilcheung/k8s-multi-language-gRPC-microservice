@@ -1410,12 +1410,13 @@ paths:
       summary: Save canvas layout (draft plans only, owner only)
       description: |
         Persists section node positions and row offsets from the drag-and-drop canvas editor.
-        A section node is `{id, position: {x, y}, data, size}`: `id` is the section's id in any case,
-        `data` is absent, empty or holds only `rowOffsets`, `size` is optional, and `type` is absent
-        or `sectionNode`. A section node that names no section of this plan is not stored, so an
-        older copy of the layout cannot bring back a deleted section. Every other node (another
-        type, another key or another shape) is stored as sent, whatever its id looks like.
-        Deleting a section removes its section nodes by the same rule.
+        A section node is exactly `{id, position: {x, y}, data}`, optionally with
+        `size: {width, height}`. `id` is the section's id in any case, `data` is `{}` or
+        `{rowOffsets: {<row index>: <number>}}`, and `position`, `size` and the row offsets hold
+        only numbers. A section node that names no section of this plan is not stored, so an older
+        copy of the layout cannot bring back a deleted section. A node that differs anywhere (a
+        missing, null or extra key, a `type`, another value type) is stored as sent, whatever its
+        id looks like. Deleting a section removes its section nodes by the same rule.
       security:
         - cookieAuth: []
       requestBody:
@@ -1738,6 +1739,8 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/Section"
+        "400":
+          description: Body is not a single valid JSON value, or a field has the wrong JSON type
         "403":
           description: Not the plan owner
         "404":

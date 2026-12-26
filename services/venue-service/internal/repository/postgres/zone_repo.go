@@ -2,6 +2,7 @@ package postgres
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 
 	"github.com/acme/venue-service/internal/repository"
@@ -452,15 +453,7 @@ func (r *SectionRepo) DeleteZone(ctx context.Context, planID, sectionID string) 
 		if _, err := tx.Exec(ctx, `DELETE FROM sections WHERE id = $1`, old.ID); err != nil {
 			return err
 		}
-		if _, err := tx.Exec(ctx, `
-			UPDATE seating_plans
-			SET layout_json = jsonb_set(layout_json, '{nodes}', COALESCE(
-			        (SELECT jsonb_agg(n.node ORDER BY n.i)
-			         FROM jsonb_array_elements(layout_json->'nodes') WITH ORDINALITY AS n(node, i)
-			         WHERE NOT (`+zoneNodeSQL+` AND lower(n.node->>'id') IS NOT DISTINCT FROM $2)),
-			        '[]'::jsonb)),
-			    updated_at = now()
-			WHERE id = $1 AND jsonb_typeof(layout_json->'nodes') = 'array'`, planID, old.ID); err != nil {
+		if err := removeZoneNodes(ctx, tx, planID, old.ID); err != nil {
 			return err
 		}
 		deleted = old
@@ -470,4 +463,19 @@ func (r *SectionRepo) DeleteZone(ctx context.Context, planID, sectionID string) 
 		return nil, err
 	}
 	return deleted, nil
+}
+
+// removeZoneNodes drops a zone's nodes from the saved layout. The caller holds
+// the plan row lock.
+func removeZoneNodes(ctx context.Context, tx pgx.Tx, planID, zoneID string) error {
+	var layout json.RawMessage
+	if err := tx.QueryRow(ctx, `SELECT layout_json FROM seating_plans WHERE id = $1`, planID).Scan(&layout); err != nil {
+		return err
+	}
+	pruned, changed, err := pruneLayout(layout, func(id string) bool { return id == zoneID })
+	if err != nil || !changed {
+		return err
+	}
+	_, err = tx.Exec(ctx, `UPDATE seating_plans SET layout_json = $2, updated_at = now() WHERE id = $1`, planID, pruned)
+	return err
 }

@@ -339,7 +339,7 @@ func (r *PlanRepo) Update(ctx context.Context, planID, organizerID string, c rep
 // SaveLayout persists a free-form layout_json blob for the given draft plan.
 // Only the owner may save the layout, and the plan must still be in 'draft' status.
 //
-// A zone node (see zoneNodeSQL) that names no zone of this plan is left out, so
+// A zone node (see zoneNodeID) that names no zone of this plan is left out, so
 // an editor holding an older copy cannot bring a deleted zone back. Every other
 // node, such as a stage, is stored as sent.
 func (r *PlanRepo) SaveLayout(ctx context.Context, planID, organizerID string, layoutJSON json.RawMessage) error {
@@ -347,18 +347,10 @@ func (r *PlanRepo) SaveLayout(ctx context.Context, planID, organizerID string, l
 		layoutJSON = json.RawMessage("{}")
 	}
 	const q = `
-		UPDATE seating_plans p
-		SET layout_json = CASE WHEN jsonb_typeof($1::jsonb->'nodes') = 'array'
-		        THEN jsonb_set($1::jsonb, '{nodes}', COALESCE(
-		            (SELECT jsonb_agg(n.node ORDER BY n.i)
-		             FROM jsonb_array_elements($1::jsonb->'nodes') WITH ORDINALITY AS n(node, i)
-		             WHERE NOT (` + zoneNodeSQL + `)
-		                OR EXISTS (SELECT 1 FROM sections s WHERE s.plan_id = p.id AND s.id::text = lower(n.node->>'id'))),
-		            '[]'::jsonb))
-		        ELSE $1::jsonb END,
-		    updated_at = now()
-		WHERE p.id = $2 AND p.organizer_id = $3 AND p.status = 'draft'
-		RETURNING p.id`
+		UPDATE seating_plans
+		SET layout_json = $1, updated_at = now()
+		WHERE id = $2 AND organizer_id = $3 AND status = 'draft'
+		RETURNING id`
 
 	var id string
 	err := inTx(ctx, r.pool, func(ctx context.Context, tx pgx.Tx) error {
@@ -367,7 +359,19 @@ func (r *PlanRepo) SaveLayout(ctx context.Context, planID, organizerID string, l
 		if _, err := lockPlan(ctx, tx, planID); err != nil {
 			return err
 		}
-		return tx.QueryRow(ctx, q, layoutJSON, planID, organizerID).Scan(&id)
+		zones, err := listSections(ctx, tx, planID)
+		if err != nil {
+			return err
+		}
+		kept := make(map[string]bool, len(zones))
+		for _, z := range zones {
+			kept[z.ID] = true
+		}
+		layout, _, err := pruneLayout(layoutJSON, func(zoneID string) bool { return !kept[zoneID] })
+		if err != nil {
+			return err
+		}
+		return tx.QueryRow(ctx, q, layout, planID, organizerID).Scan(&id)
 	})
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {

@@ -684,7 +684,7 @@ func TestZoneEditing(t *testing.T) {
 		plan := f.plan("single")
 		keep := f.zone(plan, fmt.Sprintf(seated, "A", 1, 1))
 		layout := func(gone string) string {
-			return fmt.Sprintf(`{"layoutJson":{"nodes":[{"id":"stage"},{"id":"%s","position":{"x":1,"y":1}},{"id":"%s","position":{"x":2,"y":2}},{"data":{}}],"viewport":{"zoom":2}}}`,
+			return fmt.Sprintf(`{"layoutJson":{"nodes":[{"id":"stage"},{"id":"%s","position":{"x":1,"y":1},"data":{}},{"id":"%s","position":{"x":2,"y":2},"data":{}},{"data":{}}],"viewport":{"zoom":2}}}`,
 				gone, strings.ToUpper(keep))
 		}
 		ids := func() (out []any) {
@@ -752,6 +752,14 @@ func TestZoneEditing(t *testing.T) {
 					`"type":"stage",` + at + `,"data":{}`,
 					at + `,"data":{"kind":"stage"}`,
 					at + `,"label":"Bar"`,
+					at,
+					at + `,"data":{},"type":null`,
+					at + `,"data":{},"type":"sectionNode"`,
+					at + `,"data":{},"size":"big"`,
+					at + `,"data":{},"size":{"width":"3","height":4}`,
+					at + `,"data":{"rowOffsets":"0"}`,
+					at + `,"data":{"rowOffsets":{"0":"4"}}`,
+					`"position":{"x":1,"y":2,"label":"Bar"},"data":{}`,
 					at + `,"data":null`,
 					`"position":[1,2]`,
 					`"width":3`,
@@ -760,11 +768,11 @@ func TestZoneEditing(t *testing.T) {
 				}
 			}
 			others = append(others, `{"id":"stage",`+at+`}`, `{"data":{}}`, `"note"`, `7`, `null`)
-			// The forms the clients have written, and React Flow's node type.
+			// The forms the clients have written.
 			zones := []string{
 				`{"id":"` + gone + `",` + at + `,"data":{}}`,
 				`{"id":"` + strings.ToUpper(gone) + `",` + at + `,"data":{"rowOffsets":{"0":4}}}`,
-				`{"id":"` + gone + `",` + at + `,"size":{"width":3,"height":4},"type":"sectionNode"}`,
+				`{"id":"` + gone + `",` + at + `,"data":{},"size":{"width":3,"height":4}}`,
 			}
 			save := func() {
 				code, out := f.do(http.MethodPatch, plan+"/layout",
