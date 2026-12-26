@@ -148,8 +148,11 @@ type Section struct {
 	RowCount    int         `db:"row_count"       json:"rowCount"`
 	ColumnCount int         `db:"column_count"    json:"columnCount"`
 	PriceTierID string      `db:"price_tier_id"   json:"priceTierId,omitempty"`
-	CreatedAt   time.Time   `db:"created_at"      json:"createdAt"`
-	UpdatedAt   time.Time   `db:"updated_at"      json:"updatedAt"`
+	// Price is the price of the section's tier; nil means unpriced, "0.00" free.
+	Price        *string   `db:"-"              json:"price"`
+	DisplayOrder int       `db:"display_order"  json:"displayOrder"`
+	CreatedAt    time.Time `db:"created_at"      json:"createdAt"`
+	UpdatedAt    time.Time `db:"updated_at"      json:"updatedAt"`
 }
 
 // PriceTier defines a named price level within a seating plan.

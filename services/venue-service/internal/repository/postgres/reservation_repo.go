@@ -354,9 +354,16 @@ func reserveSeats(ctx context.Context, tx pgx.Tx, seatIDs []string, res *reposit
 		return err
 	}
 
-	// 1. Lock seats and fetch status + snapshotted price in one pass.
-	//    FOR UPDATE OF s prevents concurrent reservations for the same seats.
+	// 1. Lock the seats, then read their status and price. The lock prevents
+	//    concurrent reservations of the same seats, and reading in a second
+	//    statement sees a price edit that committed while the lock was waited
+	//    for. Seats are locked in id order, as zone edits lock them.
 	//    Price resolution: seat tier > section tier > ticket base price.
+	if _, err := tx.Exec(ctx,
+		`SELECT id FROM seats WHERE id = ANY($1) AND plan_id = $2 ORDER BY id FOR UPDATE`,
+		seatIDs, res.PlanID); err != nil {
+		return err
+	}
 	const lockQ = `
 		SELECT s.id,
 		       s.section_id,
@@ -372,8 +379,7 @@ func reserveSeats(ctx context.Context, tx pgx.Tx, seatIDs []string, res *reposit
 		LEFT JOIN price_tiers seat_pt ON seat_pt.id = s.price_tier_id
 		LEFT JOIN sections sec ON sec.id = s.section_id
 		LEFT JOIN price_tiers section_pt ON section_pt.id = sec.price_tier_id
-		WHERE  s.id = ANY($1) AND s.plan_id = $4
-		FOR UPDATE OF s`
+		WHERE  s.id = ANY($1) AND s.plan_id = $4`
 
 	type seatRow struct {
 		id         string
