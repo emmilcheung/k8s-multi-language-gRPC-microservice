@@ -58,14 +58,15 @@ function samePrice(a?: string | null, b?: string | null) {
   return a == null || b == null ? a === b : Number(a) === Number(b);
 }
 
-// What a save can change on the server. Sections stay in the order they were
-// created, which is how the server lists those with the same display order.
+// What a save can change on the server. Sections stay in the order the server
+// lists those with the same display order: by age, then by ID.
 type Stored = { sections: Section[]; mode?: Mode; nodes: LayoutNode[] };
 const order = (s: Section) => s.displayOrder ?? 0;
 const listed = (sections: Section[]) =>
   [...sections].sort((a, b) => order(a) - order(b));
 // Server timestamps drop trailing zeros, so compare them without the zone.
 const created = (s: Section) => (s.createdAt ?? "").replace(/Z$/, "");
+const compare = (a: string, b: string) => (a < b ? -1 : a > b ? 1 : 0);
 
 // Repeats a save on what the server held before it and gives what the server
 // holds after each write. Must make the same writes as saveDraft.
@@ -126,8 +127,9 @@ function* reachable({ plan, sections, pending = [] }: Snapshot) {
     return equal(wanted, base) ? base : wanted;
   });
   const start = {
-    sections: [...sections].sort((a, b) =>
-      created(a) < created(b) ? -1 : created(a) > created(b) ? 1 : 0,
+    // Zones copied from a venue template can share one creation time.
+    sections: [...sections].sort(
+      (a, b) => compare(created(a), created(b)) || compare(a.id, b.id),
     ),
     mode: plan.pricingMode,
     nodes: base,

@@ -1,4 +1,4 @@
-import { beforeEach, it, expect, vi } from "vitest";
+import { beforeEach, describe, it, expect, vi } from "vitest";
 import { saveDraft } from "@/app/actions/draft-plan";
 import { restore, fits, type Zone } from "@/lib/draft-plan";
 import { serverApi, ApiError } from "@/lib/api";
@@ -243,8 +243,8 @@ it("punctuates validation feedback", async () => {
 });
 
 // Stands in for the venue service: stores what it is sent, lists sections by
-// display order and then age, puts a new one last unless told otherwise, and can
-// stop answering after a number of writes.
+// display order, then age, then ID, puts a new one last unless told otherwise,
+// and can stop answering after a number of writes.
 function venue(sections = [a]) {
   const stored = structuredClone({ plan, sections });
   const writes: string[] = [];
@@ -288,7 +288,12 @@ function venue(sections = [a]) {
   return { stored, writes, stopAfter: (n: number) => (left = n) };
 }
 const listed = (sections: Section[]) =>
-  [...sections].sort((x, y) => (x.displayOrder ?? 0) - (y.displayOrder ?? 0));
+  [...sections].sort(
+    (x, y) =>
+      (x.displayOrder ?? 0) - (y.displayOrder ?? 0) ||
+      (x.createdAt ?? "").localeCompare(y.createdAt ?? "") ||
+      x.id.localeCompare(y.id),
+  );
 const added = (id: string, name: string, x = 300): Zone => ({
   ...restore(saved)[0],
   id,
@@ -625,4 +630,49 @@ it("accepts a zone that our own lost saves moved and then moved back", async () 
   const retry = await saveDraft({ ...opened, pending }, back, "single", false);
   expect(retry.error).toBe("");
   expect(names(server)).toEqual(["Floor", "Terrace"]);
+});
+
+// Zones copied from a venue template can share one creation time, and the server
+// then lists those with the same display order by ID. The first save stops after
+// one order write, which leaves two zones level.
+describe("zones created at the same time", () => {
+  async function interrupted() {
+    const createdAt = "2026-01-05T10:00:00.123456Z";
+    const server = venue([
+      { ...floor, id: "f", createdAt },
+      { ...terrace, id: "b", createdAt },
+    ]);
+    const opened = read(server);
+    const first = restore(opened).reverse();
+    server.stopAfter(1);
+    await saveDraft(opened, first, "single", false);
+    server.stopAfter(Infinity);
+    const second = [
+      { ...first[0], box: { ...first[0].box, y: 300 } },
+      first[1],
+    ];
+    const pending = [{ zones: first, mode: "single" as const }];
+    await saveDraft({ ...opened, pending }, second, "single", false);
+    pending.push({ zones: second, mode: "single" });
+    const now = [{ ...second[0], name: "Roof" }, second[1]];
+    return { server, saved: { ...opened, pending }, now };
+  }
+  it("recovers two lost saves", async () => {
+    const { server, saved, now } = await interrupted();
+    expect(names(server)).toEqual(["Terrace", "Floor"]);
+    const retry = await saveDraft(saved, now, "single", false);
+    expect(retry.error).toBe("");
+    expect(shown(restore(read(server)))).toEqual(shown(now));
+  });
+  it("refuses to undo someone else's order", async () => {
+    const { server, saved, now } = await interrupted();
+    const other = read(server);
+    const theirs = restore(other).reverse();
+    expect((await saveDraft(other, theirs, "single", false)).error).toBe("");
+    const before = server.writes.length;
+    const retry = await saveDraft(saved, now, "single", false);
+    expect(retry.error).toContain("reload");
+    expect(server.writes).toHaveLength(before);
+    expect(names(server)).toEqual(["Floor", "Terrace"]);
+  });
 });
