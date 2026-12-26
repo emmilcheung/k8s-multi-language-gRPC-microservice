@@ -1,4 +1,4 @@
-import type { Metadata } from "next";
+import type { Metadata, Viewport } from "next";
 import { Inter, JetBrains_Mono } from "next/font/google";
 import "./globals.css";
 import { NavBar } from "@/components/nav-bar";
@@ -19,6 +19,13 @@ const jetbrainsMono = JetBrains_Mono({
 export const metadata: Metadata = {
   title: "Ticketing — Buy & Sell Event Tickets",
   description: "The marketplace for live event tickets.",
+};
+
+// "cover" is what makes env(safe-area-inset-*) non-zero on notched phones.
+export const viewport: Viewport = {
+  width: "device-width",
+  initialScale: 1,
+  viewportFit: "cover",
 };
 
 export default async function RootLayout({
@@ -42,7 +49,7 @@ export default async function RootLayout({
           {children}
         </main>
 
-        <footer className="mb-14 border-t border-line py-8 md:mb-0">
+        <footer className="mb-[calc(var(--tabbar-h)+var(--action-bar-h,0px))] border-t border-line py-8">
           <div className="container mx-auto px-4 max-w-6xl flex flex-col sm:flex-row items-center justify-between gap-3 text-xs text-mute">
             <span className="font-sans font-semibold text-ink text-sm tracking-tight">
               MARQUEE

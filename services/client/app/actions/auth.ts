@@ -62,32 +62,43 @@ async function persistAuthCookies(setCookieHeader: string | null): Promise<void>
 
 // ─── Helpers ──────────────────────────────────────────────────────────────────
 
+// Stands in for this app's own origin when resolving a relative target.
+const SAME_ORIGIN = "http://same-origin.invalid";
+
 /**
- * Guard against open-redirect attacks on the ?next parameter.
+ * Guard against open-redirect attacks on the ?next parameter. The target is
+ * resolved the way a browser resolves it (which drops tabs and newlines and
+ * reads a backslash as a slash), and the result is what gets judged and used.
  * Allows:
- *   - Relative paths starting with / (same-origin Next.js routes)
+ *   - Paths starting with / that stay on this origin
  *   - Absolute URLs whose origin matches the configured Kong proxy
  *     (so MCP OAuth callbacks can return the browser to /oauth/authorize)
  *
- * In development, any localhost/127.0.0.1 origin is accepted since the Kong
+ * Outside production, any localhost/127.0.0.1 origin is accepted since the Kong
  * proxy and the Next.js app both run on localhost with different ports.
+ *
+ * Returns null when the target is not allowed.
  */
-function isSafeRedirect(url: string | null | undefined): url is string {
-  if (!url) return false;
-  // Relative path — same origin, always safe
-  if (url.startsWith("/") && !url.startsWith("//")) return true;
+function safeRedirectTarget(target: string | null): string | null {
+  if (!target) return null;
   try {
-    const parsed = new URL(url);
+    if (target.startsWith("/")) {
+      const url = new URL(target, SAME_ORIGIN);
+      // "/..//host" stays on this origin but leaves a path that reads as
+      // "//host" once the origin is taken off again.
+      if (url.origin !== SAME_ORIGIN || url.pathname.startsWith("//")) return null;
+      return url.pathname + url.search + url.hash;
+    }
+    const url = new URL(target);
+    if (url.protocol !== "http:" && url.protocol !== "https:") return null;
     if (process.env.NODE_ENV !== "production") {
-      return parsed.hostname === "localhost" || parsed.hostname === "127.0.0.1";
+      return url.hostname === "localhost" || url.hostname === "127.0.0.1" ? url.href : null;
     }
     // Production: only allow the configured Kong gateway origin
     const kongUrl = process.env.NEXT_PUBLIC_API_URL ?? "";
-    if (!kongUrl) return false;
-    const kongOrigin = new URL(kongUrl).origin;
-    return parsed.origin === kongOrigin;
+    return kongUrl && url.origin === new URL(kongUrl).origin ? url.href : null;
   } catch {
-    return false;
+    return null;
   }
 }
 
@@ -104,6 +115,7 @@ export async function signup(
 ): Promise<AuthState> {
   const email = formData.get("email") as string;
   const password = formData.get("password") as string;
+  const next = formData.get("next") as string | null;
 
   if (!email || !password) {
     return { error: "Email and password are required." };
@@ -133,7 +145,7 @@ export async function signup(
     return { error: "An unexpected error occurred." };
   }
 
-  redirect("/");
+  redirect(safeRedirectTarget(next) ?? "/");
 }
 
 // ─── Signin ───────────────────────────────────────────────────────────────────
@@ -177,7 +189,7 @@ export async function signin(
 
   // After OAuth2-initiated signin, return the browser to the authorize endpoint.
   // Guard against open-redirect: only allow trusted origins.
-  redirect(isSafeRedirect(next) ? next : "/");
+  redirect(safeRedirectTarget(next) ?? "/");
 }
 
 // ─── Signout ──────────────────────────────────────────────────────────────────

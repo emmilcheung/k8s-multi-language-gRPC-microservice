@@ -83,7 +83,7 @@ export default async function SeatsPage({ params }: Props) {
   const cookieStore = await cookies();
   const token = cookieStore.get("token")?.value;
   if (!token) {
-    redirect("/auth/signin");
+    redirect(`/auth/signin?next=${encodeURIComponent(`/tickets/${ticketId}/seats`)}`);
   }
   const cookieHeader = `token=${token}`;
 
