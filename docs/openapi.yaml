@@ -1470,7 +1470,8 @@ paths:
         - Plan must have a `ticketId` set (via attach-ticket)
         - Plan must have at least one section and one seat
         - GA sections are only allowed with the `single` pricing mode
-        - With the `section` pricing mode every section must have a price
+        - With the `section` pricing mode every section of a `draft` plan must have a price.
+          An `inactive` plan resumes without this check; its unpriced sections sell at the ticket price.
         - Plan must be in `draft` or `inactive` status
 
         GraphQL `activateSeatingPlan` applies the same section, seat and price rules.
@@ -1499,7 +1500,7 @@ paths:
         "400":
           description: GA section in a plan priced per section or per seat
         "422":
-          description: Precondition not met. Unpriced sections are all listed.
+          description: Precondition not met. For a draft, unpriced sections are all listed.
           content:
             application/json:
               schema:

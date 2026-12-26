@@ -461,6 +461,57 @@ func TestZoneEditing(t *testing.T) {
 		}
 	})
 
+	t.Run("a paused plan resumes with an unpriced zone, a draft does not", func(t *testing.T) {
+		f := newZoneFixture(t, pool)
+		resume := map[string]func(plan string){
+			"REST": func(plan string) {
+				code, out := f.do(http.MethodPost, plan+"/activate", "")
+				require.Equal(t, http.StatusOK, code, out)
+			},
+			"GraphQL": func(plan string) {
+				out := f.activateGraphQL(plan)
+				require.Nil(t, out["errors"], out)
+			},
+		}
+		for name, activate := range resume {
+			plan := f.plan("section")
+			f.zone(plan, `{"name":"Priced","type":"seated","rowCount":1,"columnCount":1,"price":"5"}`)
+			unpriced := f.zone(plan, `{"name":"Unpriced","type":"seated","rowCount":1,"columnCount":1}`)
+			const refusal = "every zone needs a price before activation: Unpriced"
+
+			code, out := f.do(http.MethodPost, plan+"/activate", "")
+			assert.Equal(t, http.StatusUnprocessableEntity, code, out)
+			assert.Equal(t, refusal, out["error"])
+			assert.Contains(t, fmt.Sprint(f.activateGraphQL(plan)["errors"]), "unprocessable: "+refusal)
+			require.Equal(t, repository.PlanStatusDraft, f.status(plan))
+
+			// Earlier releases put such a plan on sale without asking for prices.
+			_, err := pool.Exec(ctx, `UPDATE seating_plans SET status = 'active' WHERE id = $1`, plan)
+			require.NoError(t, err)
+			pause := func() {
+				code, out := f.do(http.MethodPost, plan+"/deactivate", "")
+				require.Equal(t, http.StatusOK, code, out)
+				require.Equal(t, repository.PlanStatusInactive, f.status(plan))
+			}
+			pause()
+			activate(plan)
+			assert.Equal(t, repository.PlanStatusActive, f.status(plan), name)
+
+			// Every other rule still applies to a paused plan.
+			pause()
+			_, err = pool.Exec(ctx, `UPDATE sections SET column_count = 0 WHERE plan_id = $1`, plan)
+			require.NoError(t, err)
+			code, out = f.do(http.MethodPost, plan+"/activate", "")
+			assert.Equal(t, http.StatusUnprocessableEntity, code, out)
+			assert.Equal(t, repository.ErrPlanHasNoSeats.Error(), out["error"])
+			assert.Contains(t, fmt.Sprint(f.activateGraphQL(plan)["errors"]), "unprocessable: "+repository.ErrPlanHasNoSeats.Error())
+			assert.Equal(t, repository.PlanStatusInactive, f.status(plan))
+
+			code, out = f.do(http.MethodPatch, plan+"/sections/"+unpriced, `{"price":"1"}`)
+			assert.Equal(t, http.StatusConflict, code, out)
+		}
+	})
+
 	t.Run("a change and an activation take turns", func(t *testing.T) {
 		f := newZoneFixture(t, pool)
 		newPlan := func() (string, string) {

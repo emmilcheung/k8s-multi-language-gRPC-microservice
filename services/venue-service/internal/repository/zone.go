@@ -53,7 +53,11 @@ func (s *Section) Capacity() int {
 
 // CheckActivation is the one rule for whether a plan with these zones may go on
 // sale. It is applied by PlanRepository.Activate, so every caller gets it.
-func CheckActivation(pricingMode string, zones []*Section) error {
+//
+// Zone prices are required only when a draft first goes on sale. A paused
+// plan's zones cannot be edited, so refusing to resume it would strand it; its
+// unpriced zones sell at the ticket's price.
+func CheckActivation(status PlanStatus, pricingMode string, zones []*Section) error {
 	total := 0
 	for _, z := range zones {
 		if pricingMode != "single" && z.Type == SectionTypeGA {
@@ -67,7 +71,7 @@ func CheckActivation(pricingMode string, zones []*Section) error {
 	if total == 0 {
 		return ErrPlanHasNoSeats
 	}
-	if pricingMode == "section" {
+	if status == PlanStatusDraft && pricingMode == "section" {
 		var unpriced []ZoneRef
 		for _, z := range zones {
 			if z.PriceTierID == "" {
