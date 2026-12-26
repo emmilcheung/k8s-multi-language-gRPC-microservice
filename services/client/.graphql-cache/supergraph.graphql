@@ -145,6 +145,14 @@ input ChangeMemberRoleInput
   role: AccountRole!
 }
 
+input CheckInScanInput
+  @join__type(graph: ATTENDANCE)
+{
+  token: String!
+  eventId: ID!
+  deviceId: String!
+}
+
 enum CheckinSource
   @join__type(graph: ATTENDANCE)
 {
@@ -396,8 +404,10 @@ type Mutation
 {
   updateAttendancePolicy(eventId: ID!, input: UpdateAttendancePolicyInput!): AttendancePolicy! @join__field(graph: ATTENDANCE)
   validateScan(token: String!): ScanValidationResult! @join__field(graph: ATTENDANCE)
+  checkInScan(input: CheckInScanInput!): ScanCheckInResult! @join__field(graph: ATTENDANCE)
   recordCheckin(input: RecordCheckinInput!): EventCheckin! @join__field(graph: ATTENDANCE)
   recordCheckinByUserId(input: RecordCheckinByUserIdInput!): EventCheckin! @join__field(graph: ATTENDANCE)
+  checkInByUserId(input: RecordCheckinByUserIdInput!): ScanCheckInResult! @join__field(graph: ATTENDANCE)
   transferAdmissionCredential(input: TransferAdmissionCredentialInput!): TransferResult! @join__field(graph: ATTENDANCE)
   recallTransfer(credentialId: ID!): AdmissionPass! @join__field(graph: ATTENDANCE)
   acceptTransfer(pendingTransferId: ID!): AdmissionPass! @join__field(graph: ATTENDANCE)
@@ -419,6 +429,7 @@ type Mutation
   updateBillingAddress(input: BillingAddressInput!): BillingAddress! @join__field(graph: USERS)
   createOrganizerAccount(input: CreateOrganizerAccountInput!): CreateOrganizerAccountPayload! @join__field(graph: USERS)
   inviteMember(input: InviteMemberInput!): InviteMemberPayload! @join__field(graph: USERS)
+  revokeInvitation(input: RevokeInvitationInput!): RevokeInvitationPayload! @join__field(graph: USERS)
   acceptInvitation(token: String!): AcceptInvitationPayload! @join__field(graph: USERS)
   changeMemberRole(input: ChangeMemberRoleInput!): MemberPayload! @join__field(graph: USERS)
   removeMember(input: RemoveMemberInput!): RemoveMemberPayload! @join__field(graph: USERS)
@@ -616,7 +627,11 @@ type RefundEligibility
   orderId: ID!
   eligible: Boolean!
   reason: String
-  refundableAmount: Int!
+
+  """
+  Minor units. Null on an eligible order whose charged amount is not known.
+  """
+  refundableAmount: Int
   cutoffAt: String
 }
 
@@ -667,6 +682,20 @@ input RequestRefundInput
   reason: String!
 }
 
+input RevokeInvitationInput
+  @join__type(graph: USERS)
+{
+  accountId: ID!
+  invitationId: ID!
+}
+
+type RevokeInvitationPayload
+  @join__type(graph: USERS)
+{
+  invitation: Invitation
+  userErrors: [UserError!]!
+}
+
 type SavedEventConnection
   @join__type(graph: TICKETS)
 {
@@ -679,6 +708,26 @@ type SavedEventEdge
 {
   node: Ticket!
   cursor: String!
+}
+
+enum ScanCheckInOutcome
+  @join__type(graph: ATTENDANCE)
+{
+  VALID @join__enumValue(graph: ATTENDANCE)
+  ALREADY_USED @join__enumValue(graph: ATTENDANCE)
+  REVOKED @join__enumValue(graph: ATTENDANCE)
+  INVALID_SIGNATURE @join__enumValue(graph: ATTENDANCE)
+  WRONG_EVENT @join__enumValue(graph: ATTENDANCE)
+  NOT_FOUND @join__enumValue(graph: ATTENDANCE)
+  POLICY_BLOCK @join__enumValue(graph: ATTENDANCE)
+  FORBIDDEN @join__enumValue(graph: ATTENDANCE)
+}
+
+type ScanCheckInResult
+  @join__type(graph: ATTENDANCE)
+{
+  outcome: ScanCheckInOutcome!
+  credentialId: ID
 }
 
 type ScanValidationResult

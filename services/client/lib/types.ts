@@ -282,7 +282,8 @@ export type ScannerResultClass =
   | "invalid_signature"
   | "wrong_event"
   | "not_found"
-  | "policy_block";
+  | "policy_block"
+  | "forbidden";
 
 export interface ScannerRequest {
   token: string;

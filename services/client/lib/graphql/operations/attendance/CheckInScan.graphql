@@ -1,0 +1,6 @@
+mutation CheckInScan($input: CheckInScanInput!) {
+  checkInScan(input: $input) {
+    outcome
+    credentialId
+  }
+}
