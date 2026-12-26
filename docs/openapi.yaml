@@ -481,8 +481,8 @@ components:
           enum: [seated, ga]
         rowCount:
           type: integer
-          minimum: 1
-          description: Required for seated sections
+          minimum: 0
+          description: Required and at least 1 for seated sections. GA sections omit it or send 0.
         columnCount:
           type: integer
           minimum: 1
@@ -490,11 +490,12 @@ components:
         priceTierId:
           type: string
           format: uuid
-          description: Use an existing price tier. Not together with price.
+          description: Use an existing price tier of this plan. Not together with price.
         price:
           type: string
+          nullable: true
           pattern: '^[0-9]{1,10}(\.[0-9]{1,2})?$'
-          description: The section's own price; "0" is free. Omit to leave it unpriced.
+          description: The section's own price; "0" is free. Omit or send null to leave it unpriced.
         displayOrder:
           type: integer
           description: Defaults to after the existing sections
@@ -510,6 +511,9 @@ components:
           enum: [seated, ga]
         rowCount:
           type: integer
+          description: |
+            At least 1. A GA section has no rows: a value below 1 is refused, except 0 in the
+            request that turns a seated section into a GA one.
         columnCount:
           type: integer
           description: Seats per row; headcount for GA
@@ -1363,6 +1367,8 @@ paths:
       description: |
         `name` is required. Any other field that is omitted keeps its stored value.
         This endpoint does not change `holdTtlSec`: a value sent for it is ignored.
+        An `active` plan cannot change to the `section` pricing mode while a section has no price.
+        GraphQL `updateSeatingPlan` applies the same rule.
       security:
         - cookieAuth: []
       requestBody:
@@ -1384,6 +1390,10 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/Error"
+        "422":
+          description: |
+            `name` is missing, or an active plan would change to `section` pricing with unpriced
+            sections. The latter lists them in `unpricedSections`, as activation does.
 
   /api/seating-plans/{id}/layout:
     parameters:
@@ -1397,7 +1407,10 @@ paths:
     patch:
       tags: [seating-plans]
       summary: Save canvas layout (draft plans only, owner only)
-      description: Persists section node positions and row offsets from the drag-and-drop canvas editor.
+      description: |
+        Persists section node positions and row offsets from the drag-and-drop canvas editor.
+        A node whose id is a UUID that is not a section of this plan is not stored, so an older
+        copy of the layout cannot bring back a deleted section. Other nodes are stored as sent.
       security:
         - cookieAuth: []
       requestBody:
@@ -1469,9 +1482,10 @@ paths:
         **Pre-conditions:**
         - Plan must have a `ticketId` set (via attach-ticket)
         - Plan must have at least one section and one seat
-        - GA sections are only allowed with the `single` pricing mode
+        - A `draft` plan has GA sections only with the `single` pricing mode
         - With the `section` pricing mode every section of a `draft` plan must have a price.
-          An `inactive` plan resumes without this check; its unpriced sections sell at the ticket price.
+        - An `inactive` plan resumes without the GA and price checks; its unpriced sections sell at
+          the ticket price.
         - Plan must be in `draft` or `inactive` status
 
         GraphQL `activateSeatingPlan` applies the same section, seat and price rules.
@@ -1498,7 +1512,7 @@ paths:
         "409":
           description: Plan already active, no sections, not attached to ticket, or version conflict
         "400":
-          description: GA section in a plan priced per section or per seat
+          description: GA section in a draft plan priced per section or per seat
         "422":
           description: Precondition not met. For a draft, unpriced sections are all listed.
           content:
@@ -1601,8 +1615,12 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/Section"
+        "400":
+          description: Body is not valid JSON, or a field has the wrong JSON type
         "409":
           description: Plan is not in draft status
+        "422":
+          description: Invalid field or price, zero rows or columns, or a priceTierId that is not a tier of this plan
 
   /api/seating-plans/{planId}/sections/{sectionId}:
     parameters:
@@ -1622,7 +1640,10 @@ paths:
     patch:
       tags: [seating-plans]
       summary: Change a section of a draft plan (owner only)
-      description: Changing the type or size regenerates the section's seats.
+      description: |
+        Changing the type or size regenerates the section's seats. No change is allowed while a
+        seat is held, reserved or sold. Once reservation records exist, even released ones, the
+        name, price and order can still change but the type and size cannot.
       security:
         - cookieAuth: []
       requestBody:
@@ -1634,16 +1655,22 @@ paths:
       responses:
         "200":
           description: The changed section
-        content:
-          application/json:
-            schema:
-              $ref: "#/components/schemas/Section"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Section"
         "403":
           description: Not the plan owner
         "404":
           description: No such plan, or no such section in it
+        "400":
+          description: |
+            Body is not valid JSON, or a field has the wrong JSON type. A wrongly typed `price`
+            is answered with 422.
         "409":
-          description: Plan is not in draft status, or the section's seats are held, reserved, sold or have reservations
+          description: |
+            Plan is not in draft status, a seat is held, reserved or sold, or the type or size
+            would change while reservation records point at the seats
         "422":
           description: Invalid field, price or size
 
@@ -1661,7 +1688,9 @@ paths:
         "404":
           description: No such plan, or no such section in it
         "409":
-          description: Plan is not in draft status, or the section is in use
+          description: |
+            Plan is not in draft status, a seat is held, reserved or sold, or reservation records
+            point at the seats
 
   /api/seating-plans/{planId}/sections/{sectionId}/duplicate:
     parameters:
@@ -1694,11 +1723,14 @@ paths:
                   description: Defaults to "<source name> (copy)"
       responses:
         "201":
-          description: The new section, listed last. It has no layout node yet.
-        content:
-          application/json:
-            schema:
-              $ref: "#/components/schemas/Section"
+          description: |
+            The new section, listed last. It has no layout node yet. A price set through the
+            source's `price` is copied, so each section can change its own. A price tier chosen
+            through `priceTierId` is shared with the source.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Section"
         "403":
           description: Not the plan owner
         "404":
