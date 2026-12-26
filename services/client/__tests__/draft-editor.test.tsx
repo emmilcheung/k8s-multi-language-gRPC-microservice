@@ -178,3 +178,61 @@ it("checks activation status when the entire action response goes missing", asyn
   await screen.findByText(/Activation could not be confirmed/);
   expect(isPlanActive).toHaveBeenCalledWith("p");
 });
+
+it.each(["keyboard", "pointer"])(
+  "allows small %s steps within a legacy overlap but prevents re-entry",
+  (input) => {
+    const nodes = sections.map(({ id }, i) => ({
+      id,
+      position: { x: 80 + i * 160, y: 80 },
+      size: { width: 200, height: 120 },
+      data: {},
+    }));
+    render(
+      <DraftEditor
+        plan={{ ...plan, layoutJson: { nodes } }}
+        sections={sections}
+      />,
+    );
+    const front = button("Arrange Front");
+    Object.defineProperty(front.parentElement, "clientWidth", { value: 772 });
+    front.setPointerCapture = vi.fn();
+    const pointer = {
+      pointerId: 1,
+      isPrimary: true,
+      clientX: 100,
+      clientY: 80,
+    };
+    function steps(resize: boolean, deltas: number[]) {
+      let x = pointer.clientX;
+      if (input === "pointer") {
+        const target = resize ? front.querySelector("[data-resize]")! : front;
+        fireEvent.pointerDown(target, pointer);
+      }
+      for (const dx of deltas) {
+        if (input === "pointer") {
+          x += dx;
+          fireEvent.pointerMove(front, { ...pointer, clientX: x });
+        } else {
+          fireEvent.keyDown(front, {
+            key: dx < 0 ? "ArrowLeft" : "ArrowRight",
+            shiftKey: resize,
+          });
+        }
+      }
+    }
+    const pixels = (value: string) =>
+      Math.round((parseFloat(value) * 772) / 100);
+    // The first step goes deeper into the overlap. Reversing must still work.
+    steps(false, [8]);
+    expect(pixels(front.style.left)).toBe(88);
+    steps(true, [-8, -8]);
+    expect(pixels(front.style.width)).toBe(184);
+    // Four steps reach the edge. Even the same drag cannot cross it again.
+    steps(false, [-8, -8, -8, -8, 8]);
+    expect(pixels(front.style.left)).toBe(56);
+    expect(screen.getByText(/cannot overlap/)).toBeVisible();
+    steps(true, [8]);
+    expect(pixels(front.style.width)).toBe(184);
+  },
+);

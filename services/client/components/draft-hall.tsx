@@ -5,6 +5,7 @@ import { Button } from "@/components/ui/button";
 import {
   capacity,
   fits,
+  overlaps,
   validPrice,
   type Box,
   type Zone,
@@ -79,12 +80,15 @@ export function DraftHall({
       next.y + next.height > height + top
     )
       return setNotice("Keep the zone inside the hall.");
-    if (
-      !fits(
-        next,
-        zones.filter((_, j) => i !== j).map((z) => z.box),
-      )
-    )
+    // Legacy overlaps may take several steps to escape in either direction.
+    // Compare with the last accepted box, not the pointer's drag origin, so
+    // each cleared neighbour immediately becomes a boundary again.
+    const current = zones[i].box;
+    const growing = next.width > current.width || next.height > current.height;
+    const obstacles = zones
+      .filter((z, j) => j !== i && (growing || !overlaps(current, z.box)))
+      .map((z) => z.box);
+    if (!fits(next, obstacles))
       return setNotice("Zones cannot overlap. Move into an open space.");
     setNotice("");
     move(i, next);

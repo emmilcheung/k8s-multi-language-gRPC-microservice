@@ -17,18 +17,20 @@ export const capacity = (z: Zone) =>
   z.columnCount * (z.type === "ga" ? 1 : z.rowCount);
 export const validPrice = (price: string) =>
   /^\d{1,10}(\.\d{1,2})?$/.test(price);
+export function overlaps(a: Box, b: Box) {
+  return (
+    b.x < a.x + a.width &&
+    a.x < b.x + b.width &&
+    b.y < a.y + a.height &&
+    a.y < b.y + b.height
+  );
+}
 export function fits(b: Box, others: Box[]) {
   return (
     Object.values(b).every(Number.isFinite) &&
     b.width >= 150 &&
     b.height >= 74 &&
-    !others.some(
-      (a) =>
-        b.x < a.x + a.width &&
-        a.x < b.x + b.width &&
-        b.y < a.y + a.height &&
-        a.y < b.y + b.height,
-    )
+    !others.some((a) => overlaps(a, b))
   );
 }
 export function place(others: Box[], size = { width: 360, height: 162 }): Box {
