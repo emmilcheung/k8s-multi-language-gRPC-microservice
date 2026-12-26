@@ -6,10 +6,12 @@ import (
 	"fmt"
 	"net/http"
 
+	"github.com/99designs/gqlgen/graphql"
 	"github.com/acme/venue-service/internal/authz"
 	"github.com/acme/venue-service/internal/repository"
 	"github.com/acme/venue-service/internal/security"
 	"github.com/acme/venue-service/internal/service"
+	"github.com/vektah/gqlparser/v2/gqlerror"
 	"go.uber.org/zap"
 )
 
@@ -82,4 +84,15 @@ func (r *Resolver) authorizePlanEdit(ctx context.Context, organizerID string, pl
 		return caller, "", accessError(r.org(), err, legacyMsg)
 	}
 	return caller, account, nil
+}
+
+// unpricedError lists the zones without a price in extensions.unpricedSections,
+// the same shape the REST activation answer has. The path keeps gqlgen from
+// reporting the refusal twice.
+func unpricedError(ctx context.Context, e *repository.UnpricedZonesError) error {
+	return &gqlerror.Error{
+		Message:    "unprocessable: " + e.Error(),
+		Path:       graphql.GetPath(ctx),
+		Extensions: map[string]any{"unpricedSections": e.Zones},
+	}
 }

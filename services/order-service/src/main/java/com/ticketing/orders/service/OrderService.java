@@ -109,6 +109,9 @@ public class OrderService {
      */
     static final Duration RESERVATION_SAFETY_MARGIN = Duration.ofSeconds(15);
 
+    private static final String SECTION_SOLD_OUT_MESSAGE =
+            "Not enough seats are available in this section";
+
     private static final long MAX_PAYMENT_GRACE_SECONDS =
             RESERVATION_BUFFER.minus(RESERVATION_SAFETY_MARGIN).toSeconds();
 
@@ -365,7 +368,27 @@ public class OrderService {
             throw new IdempotencyKeyExhaustedException();
         }
 
+        if (!assignResponse.getSuccess()) {
+            // Nothing was reserved for this request, so there is nothing to release. A
+            // duplicate with the same key may still have committed an order meanwhile.
+            if (idempotencyKey != null) {
+                Optional<CreateOrderResult> winner = keyedWinner(userId, resId, fp);
+                if (winner.isPresent()) {
+                    return winner.get();
+                }
+            }
+            throw new ConflictException(SECTION_SOLD_OUT_MESSAGE);
+        }
+
         try {
+            // Checked inside the try: a reservation exists, so the rules below for
+            // releasing it (or, for a keyed request, not releasing it) apply.
+            if (assignResponse.getSeatsCount() != quantity) {
+                log.error("AutoAssignAndReserve returned {} seats for a quantity of {} "
+                        + "reservationId={} ticketId={}",
+                        assignResponse.getSeatsCount(), quantity, resId, ticketId);
+                throw new ConflictException(SECTION_SOLD_OUT_MESSAGE);
+            }
             return new CreateOrderResult(seatedOrderTransactionService.createSeatedOrderTransactional(
                     userId, ticketId, UUID.fromString(planId),
                     resId, quantity, assignResponse.getSeatsList(),
@@ -398,7 +421,16 @@ public class OrderService {
             if (!fingerprint.equals(order.getRequestFingerprint())) {
                 throw new IdempotencyKeyReusedException();
             }
-            return OrderResponse.from(order, orderSeatRepository.findAllByOrderId(order.getId()));
+            List<OrderSeat> seats = orderSeatRepository.findAllByOrderId(order.getId());
+            // Such an order was written without its seats (a refusal taken for success).
+            // Answering with it would report a purchase that has no reservation behind it.
+            if (order.getOrderType() == OrderType.AUTO_ASSIGN_SEATED && seats.size() != order.getQuantity()) {
+                log.error("Order {} has {} seats for a quantity of {} — not replaying it",
+                        order.getId(), seats.size(), order.getQuantity());
+                throw new ConflictException("Order " + order.getId() + " for this Idempotency-Key has no "
+                        + "valid seat assignment. Cancel it if it is still open and retry with a new key.");
+            }
+            return OrderResponse.from(order, seats);
         });
     }
 
@@ -421,8 +453,8 @@ public class OrderService {
             if (winner.isPresent()) {
                 return Optional.of(new CreateOrderResult(winner.get(), true));
             }
-        } catch (IdempotencyKeyReusedException reused) {
-            throw reused;
+        } catch (IdempotencyKeyReusedException | ConflictException refused) {
+            throw refused;
         } catch (RuntimeException lookupFailure) {
             log.warn("Winner lookup failed after keyed create failure — surfacing original error "
                     + "reservationId={} lookupError={}", reservationId, lookupFailure.toString());

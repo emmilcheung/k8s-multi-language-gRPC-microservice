@@ -39,6 +39,11 @@ public class GlobalExceptionHandler {
         return error(HttpStatus.CONFLICT, "CONFLICT", ex.getMessage(), List.of());
     }
 
+    @ExceptionHandler(SeatContentionException.class)
+    public ResponseEntity<Map<String, Object>> handleSeatContention(SeatContentionException ex) {
+        return error(HttpStatus.CONFLICT, "SEATS_CONTENDED", ex.getMessage(), List.of());
+    }
+
     @ExceptionHandler(ValidationFailedException.class)
     public ResponseEntity<Map<String, Object>> handleValidationFailed(ValidationFailedException ex) {
         return error(HttpStatus.BAD_REQUEST, "VALIDATION_FAILED", ex.getMessage(), List.of());

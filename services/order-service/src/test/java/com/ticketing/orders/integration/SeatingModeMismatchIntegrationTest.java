@@ -1,6 +1,7 @@
 package com.ticketing.orders.integration;
 
 import com.google.protobuf.InvalidProtocolBufferException;
+import com.ticketing.orders.grpc.AutoAssignAndReserveResponse;
 import com.ticketing.orders.grpc.GetSeatingPlanResponse;
 import com.ticketing.orders.grpc.VenueServiceClient;
 import com.ticketing.orders.repository.OrderRepository;
@@ -26,12 +27,15 @@ import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
+import java.time.Instant;
 import java.util.HexFormat;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.when;
 
@@ -171,5 +175,28 @@ class SeatingModeMismatchIntegrationTest {
 
         assertRejectedOverRest(sectionOnly(), MANUAL_PLAN_MESSAGE);
         assertRejectedOverGraphQl(sectionOnly(), MANUAL_PLAN_MESSAGE);
+    }
+
+    @Test
+    void refusedAutomaticAssignmentIsAConflictOverRestAndGraphQl() throws Exception {
+        when(venueServiceClient.getSeatingPlan(anyString())).thenReturn(autoPlan());
+        when(venueServiceClient.autoAssignAndReserve(anyString(), anyString(), anyString(),
+                any(UUID.class), any(UUID.class), anyInt(), any(Instant.class)))
+                .thenReturn(AutoAssignAndReserveResponse.newBuilder().setSuccess(false).build());
+        String message = "Not enough seats are available in this section";
+
+        var rest = post("/api/orders/seated", sectionOnly());
+        assertThat(rest.statusCode()).isEqualTo(409);
+        JsonNode restError = mapper.readTree(rest.body()).path("error");
+        assertThat(restError.path("code").asString()).isEqualTo("CONFLICT");
+        assertThat(restError.path("message").asString()).isEqualTo(message);
+
+        var graphql = post("/graphql",
+                Map.of("query", MUTATION, "variables", Map.of("input", sectionOnly())));
+        JsonNode errors = mapper.readTree(graphql.body()).path("errors");
+        assertThat(errors.size()).as("errors in %s", errors).isEqualTo(1);
+        assertThat(errors.path(0).path("message").asString()).isEqualTo(message);
+        assertThat(errors.path(0).path("extensions").path("code").asString()).isEqualTo("CONFLICT");
+        assertThat(orderRepository.count()).isZero();
     }
 }

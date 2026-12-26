@@ -274,11 +274,16 @@ func (h *PlanHandler) Get(c echo.Context) error {
 	// Compute total capacity: sum of (rowCount * columnCount) for all sections.
 	totalCapacity := 0
 	for _, section := range sections {
-		totalCapacity += section.RowCount * section.ColumnCount
+		totalCapacity += section.Capacity()
 	}
 	p.TotalCapacity = totalCapacity
 
 	return c.JSON(http.StatusOK, p)
+}
+
+// unpricedResponse names the zones that still need a price.
+func unpricedResponse(e *repository.UnpricedZonesError) map[string]any {
+	return map[string]any{"error": e.Error(), "unpricedSections": e.Zones}
 }
 
 // Update handles PUT /api/seating-plans/:id.
@@ -296,7 +301,7 @@ func (h *PlanHandler) Update(c echo.Context) error {
 	id := c.Param("id")
 
 	var req updatePlanRequest
-	if err := c.Bind(&req); err != nil {
+	if err := bindBody(c, &req); err != nil {
 		return c.JSON(http.StatusBadRequest, errorResponse("invalid request body"))
 	}
 	if req.Name == "" {
@@ -332,6 +337,10 @@ func (h *PlanHandler) Update(c echo.Context) error {
 		return err
 	})
 	if err != nil {
+		var unpriced *repository.UnpricedZonesError
+		if errors.As(err, &unpriced) {
+			return c.JSON(http.StatusUnprocessableEntity, unpricedResponse(unpriced))
+		}
 		if errors.Is(err, repository.ErrPlanNotFound) {
 			return c.JSON(http.StatusNotFound, errorResponse("seating plan not found"))
 		}
@@ -376,42 +385,26 @@ func (h *PlanHandler) Activate(c echo.Context) error {
 		return err
 	}
 
-	// Validate that plan has at least one seat: compute total capacity.
-	sections, err := h.sectionRepo.ListSectionsByPlan(c.Request().Context(), id)
-	if err != nil {
-		h.log.Error("plan activate sections lookup failed", zap.Error(err), zap.String("planId", id))
-		return c.JSON(http.StatusInternalServerError, errorResponse("internal error"))
-	}
-
-	// Validate that GA sections only exist in single-price plans.
-	if existing.PricingMode != "single" {
-		for _, section := range sections {
-			if section.Type == repository.SectionTypeGA {
-				return c.JSON(http.StatusBadRequest, errorResponse("GA sections are not allowed in section/seat pricing plans. Create a separate GA ticket instead."))
-			}
-		}
-	}
-
-	totalCapacity := 0
-	for _, section := range sections {
-		totalCapacity += section.RowCount * section.ColumnCount
-	}
-	if totalCapacity == 0 {
-		return c.JSON(http.StatusUnprocessableEntity, errorResponse("plan must have at least one seat before activation"))
-	}
-
 	version := req.ExpectedVersion
 	if version == 0 {
 		version = existing.Version
 	}
 
+	// The repository applies the activation rule, the same one GraphQL gets.
 	ctx := c.Request().Context()
 	err = h.access.org.Audited(ctx, func() audit.Entry {
 		return service.ChangeEntry(ctx, actorUser, actorAccount, service.ActionPlanActivate, "seating_plan:"+id,
 			map[string]any{"status": string(existing.Status)}, map[string]any{"status": string(repository.PlanStatusActive)})
 	}, func(ctx context.Context) error { return h.planRepo.Activate(ctx, id, version) })
 	if err != nil {
+		var unpriced *repository.UnpricedZonesError
 		switch {
+		case errors.As(err, &unpriced):
+			return c.JSON(http.StatusUnprocessableEntity, unpricedResponse(unpriced))
+		case errors.Is(err, repository.ErrGAInZonePricing):
+			return c.JSON(http.StatusBadRequest, errorResponse(err.Error()))
+		case errors.Is(err, repository.ErrPlanHasNoSeats):
+			return c.JSON(http.StatusUnprocessableEntity, errorResponse(err.Error()))
 		case errors.Is(err, repository.ErrPlanNotFound):
 			return c.JSON(http.StatusNotFound, errorResponse("seating plan not found"))
 		case errors.Is(err, repository.ErrPlanAlreadyActive):
@@ -503,7 +496,7 @@ func (h *PlanHandler) SaveLayout(c echo.Context) error {
 	id := c.Param("id")
 
 	var req saveLayoutRequest
-	if err := c.Bind(&req); err != nil {
+	if err := bindBody(c, &req); err != nil {
 		return c.JSON(http.StatusBadRequest, errorResponse("invalid request body"))
 	}
 	if len(req.LayoutJSON) == 0 {
