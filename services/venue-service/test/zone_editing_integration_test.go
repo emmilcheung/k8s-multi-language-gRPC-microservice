@@ -577,9 +577,14 @@ func TestZoneEditing(t *testing.T) {
 		f := newZoneFixture(t, pool)
 		reservations := pgrepo.NewReservationRepo(pool)
 		set := func(price string) repository.PriceChange { return repository.PriceChange{Set: true, Price: &price} }
-		for name, tc := range map[string]struct{ create, edit, want string }{
-			"rewritten tier": {`,"price":"30"`, "5", "5.00"},
-			"new tier":       {``, "7", "7.00"},
+		for name, tc := range map[string]struct {
+			create, edit, want string
+			auto               bool
+		}{
+			"rewritten tier":                 {`,"price":"30"`, "5", "5.00", false},
+			"new tier":                       {``, "7", "7.00", false},
+			"automatic, with rewritten tier": {`,"price":"30"`, "5", "5.00", true},
+			"automatic, with new tier":       {``, "7", "7.00", true},
 		} {
 			plan := f.plan("single")
 			z := f.zone(plan, `{"name":"A","type":"seated","rowCount":1,"columnCount":1`+tc.create+`}`)
@@ -591,7 +596,14 @@ func TestZoneEditing(t *testing.T) {
 			require.NoError(t, pgrepo.NewTxRunner(pool).InTx(ctx, func(txCtx context.Context, _ pgx.Tx) error {
 				_, _, err := f.sections.UpdateZone(txCtx, plan, z, repository.ZoneChanges{Price: set(tc.edit)})
 				require.NoError(t, err)
-				go func() { done <- reservations.AtomicReserveAndCreate(ctx, []string{seat}, res, "10.00", 0) }()
+				go func() {
+					if tc.auto {
+						done <- reservations.AutoAssignAndCreate(ctx, res, "10.00", 0,
+							func([]*repository.Seat) ([]string, error) { return []string{seat}, nil })
+						return
+					}
+					done <- reservations.AtomicReserveAndCreate(ctx, []string{seat}, res, "10.00", 0)
+				}()
 				require.Eventually(t, func() bool {
 					return f.count(`SELECT count(*) FROM pg_stat_activity WHERE wait_event_type = 'Lock'`) > 0
 				}, 5*time.Second, 20*time.Millisecond, "the reservation waits for the edit")
