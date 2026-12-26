@@ -5,6 +5,7 @@ import io.github.resilience4j.circuitbreaker.CallNotPermittedException;
 import io.github.resilience4j.circuitbreaker.annotation.CircuitBreaker;
 import io.grpc.Status;
 import io.grpc.StatusRuntimeException;
+import com.ticketing.orders.exception.SeatContentionException;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.http.HttpStatus;
@@ -217,6 +218,8 @@ public class VenueServiceClient {
             case INVALID_ARGUMENT ->
                 new ResponseStatusException(HttpStatus.BAD_REQUEST,
                         "Invalid request: " + description);
+            // venue-service's auto-assign lost every attempt to other buyers while seats remain.
+            case ABORTED -> new SeatContentionException();
             case RESOURCE_EXHAUSTED ->
                 new ResponseStatusException(HttpStatus.CONFLICT,
                         "Seats are no longer available");
@@ -282,6 +285,13 @@ public class VenueServiceClient {
         log.warn("Circuit breaker OPEN for venue-service — rejecting autoAssignAndReserve planId={}", planId);
         throw new ResponseStatusException(HttpStatus.SERVICE_UNAVAILABLE,
                 "Venue service is temporarily unavailable. Please try again shortly.");
+    }
+
+    @SuppressWarnings("unused")
+    private AutoAssignAndReserveResponse autoAssignAndReserveFallback(
+            String planId, String ticketId, String sectionId, UUID reservationId,
+            UUID userId, int quantity, Instant expiresAt, SeatContentionException ex) {
+        throw ex;
     }
 
     @SuppressWarnings("unused")

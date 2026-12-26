@@ -306,7 +306,7 @@ func main() {
 	planHandler := handler.NewPlanHandler(planRepo, sectionRepo, sigValidator, log).WithAccess(access, venueRepo)
 	planHandler.RegisterRoutes(api.Group("/seating-plans"))
 
-	sectionHandler := handler.NewSectionHandler(planRepo, sectionRepo, priceTierRepo, sigValidator, log).WithAccess(access)
+	sectionHandler := handler.NewSectionHandler(planRepo, sectionRepo, priceTierRepo, sigValidator, log).WithAccess(access).WithZones(sectionRepo)
 	sectionHandler.RegisterRoutes(api.Group("/seating-plans/:planId"))
 
 	seatHoldHandler := handler.NewSeatHoldHandler(holdMgr, sigValidator, log)
