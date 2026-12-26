@@ -472,7 +472,14 @@ func removeZoneNodes(ctx context.Context, tx pgx.Tx, planID, zoneID string) erro
 	if err := tx.QueryRow(ctx, `SELECT layout_json FROM seating_plans WHERE id = $1`, planID).Scan(&layout); err != nil {
 		return err
 	}
-	pruned, changed, err := pruneLayout(layout, func(id string) bool { return id == zoneID })
+	return pruneStoredLayout(ctx, tx, planID, layout, func(id string) bool { return id == zoneID })
+}
+
+// pruneStoredLayout removes the zone nodes that drop selects from the plan's
+// layout. stored must be what PostgreSQL returned for that layout: re-encoding a
+// request body could repair or lose content that PostgreSQL would refuse.
+func pruneStoredLayout(ctx context.Context, tx pgx.Tx, planID string, stored json.RawMessage, drop func(zoneID string) bool) error {
+	pruned, changed, err := pruneLayout(stored, drop)
 	if err != nil || !changed {
 		return err
 	}

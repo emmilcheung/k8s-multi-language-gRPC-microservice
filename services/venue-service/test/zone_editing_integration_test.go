@@ -796,6 +796,30 @@ func TestZoneEditing(t *testing.T) {
 		}
 	})
 
+	t.Run("a layout the database refuses is refused with or without a node to remove", func(t *testing.T) {
+		f := newZoneFixture(t, pool)
+		plan := f.plan("single")
+		code, out := f.do(http.MethodPatch, plan+"/layout", `{"layoutJson":{"meta":"before","nodes":[]}}`)
+		require.Equal(t, http.StatusOK, code, out)
+		stored := func() (layout string) {
+			require.NoError(t, pool.QueryRow(ctx, `SELECT layout_json::text FROM seating_plans WHERE id = $1`, plan).Scan(&layout))
+			return layout
+		}
+		stale := `{"id":"` + uuid.NewString() + `","position":{"x":1,"y":2},"data":{}}`
+		for _, refused := range []string{
+			`"\ud800":"stage"`,
+			`"meta":"\u0000","meta":"valid"`,
+		} {
+			for _, nodes := range []string{``, stale} {
+				before := stored()
+				code, out := f.do(http.MethodPatch, plan+"/layout",
+					`{"layoutJson":{`+refused+`,"nodes":[`+nodes+`]}}`)
+				assert.Equal(t, http.StatusInternalServerError, code, "%s %q: %v", refused, nodes, out)
+				assert.Equal(t, before, stored(), "%s %q", refused, nodes)
+			}
+		}
+	})
+
 	t.Run("a body with content after the JSON changes nothing", func(t *testing.T) {
 		f := newZoneFixture(t, pool)
 		plan := f.plan("single")

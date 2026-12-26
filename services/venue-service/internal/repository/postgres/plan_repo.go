@@ -342,6 +342,9 @@ func (r *PlanRepo) Update(ctx context.Context, planID, organizerID string, c rep
 // A zone node (see zoneNodeID) that names no zone of this plan is left out, so
 // an editor holding an older copy cannot bring a deleted zone back. Every other
 // node, such as a stage, is stored as sent.
+//
+// The layout is stored as sent first, so PostgreSQL accepts or refuses exactly
+// what arrived, and only the stored value is pruned.
 func (r *PlanRepo) SaveLayout(ctx context.Context, planID, organizerID string, layoutJSON json.RawMessage) error {
 	if len(layoutJSON) == 0 {
 		layoutJSON = json.RawMessage("{}")
@@ -350,13 +353,16 @@ func (r *PlanRepo) SaveLayout(ctx context.Context, planID, organizerID string, l
 		UPDATE seating_plans
 		SET layout_json = $1, updated_at = now()
 		WHERE id = $2 AND organizer_id = $3 AND status = 'draft'
-		RETURNING id`
+		RETURNING layout_json`
 
-	var id string
 	err := inTx(ctx, r.pool, func(ctx context.Context, tx pgx.Tx) error {
 		// Locked in its own statement, so the zones read below include a delete
 		// that committed while this waited.
 		if _, err := lockPlan(ctx, tx, planID); err != nil {
+			return err
+		}
+		var stored json.RawMessage
+		if err := tx.QueryRow(ctx, q, layoutJSON, planID, organizerID).Scan(&stored); err != nil {
 			return err
 		}
 		zones, err := listSections(ctx, tx, planID)
@@ -367,11 +373,7 @@ func (r *PlanRepo) SaveLayout(ctx context.Context, planID, organizerID string, l
 		for _, z := range zones {
 			kept[z.ID] = true
 		}
-		layout, _, err := pruneLayout(layoutJSON, func(zoneID string) bool { return !kept[zoneID] })
-		if err != nil {
-			return err
-		}
-		return tx.QueryRow(ctx, q, layout, planID, organizerID).Scan(&id)
+		return pruneStoredLayout(ctx, tx, planID, stored, func(zoneID string) bool { return !kept[zoneID] })
 	})
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
