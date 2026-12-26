@@ -1,0 +1,125 @@
+import { randomUUID } from "node:crypto";
+import { test, expect, type Page } from "@playwright/test";
+async function fillInputAndTriggerChange(
+  page: Page,
+  selector: string,
+  value: string,
+) {
+  const input = page.locator(selector);
+  await input.evaluate((el: HTMLInputElement, val: string) => {
+    const nativeSetter = Object.getOwnPropertyDescriptor(
+      window.HTMLInputElement.prototype,
+      "value",
+    )?.set;
+    if (nativeSetter) {
+      nativeSetter.call(el, val);
+    } else {
+      el.value = val;
+    }
+    el.dispatchEvent(new Event("input", { bubbles: true }));
+  }, value);
+}
+
+test("draft layout survives reload and missing prices lead to the right zone", async ({
+  page,
+}) => {
+  test.setTimeout(180_000);
+  await page.goto("/auth/signup");
+  await page.getByLabel("Email").fill("draft-" + randomUUID() + "@test.com");
+  await page.getByLabel("Password").fill("Password123!");
+  await page.getByRole("button", { name: /sign up/i }).click();
+  await page.waitForURL("/");
+  // 1. Create a venue
+  await page.goto("/venues/new");
+  await page.getByLabel(/venue name/i).fill("Draft editor venue");
+  await page.getByLabel(/total capacity/i).fill("200");
+  await page.getByLabel(/timezone/i).fill("America/New_York");
+  await page.getByRole("button", { name: /create venue/i }).click();
+  await page.waitForURL(/\/venues\/[0-9a-f-]+$/);
+
+  // 2. Add a venue layout section (template)
+  await page.getByLabel(/section name/i).fill("Floor A");
+  await page.locator("#vs-rows").fill("5");
+  await page.locator("#vs-cols").fill("10");
+  await page.getByRole("button", { name: /add section/i }).click();
+  await page.waitForURL(/\/venues\/[0-9a-f-]+$/);
+  await expect(page.getByText("Floor A")).toBeVisible();
+
+  // 3. Create a manual seated ticket
+  await page.goto("/tickets/new");
+  await page.getByRole("button", { name: /manual assigned seating/i }).click();
+  await page.locator("#title").waitFor({ state: "visible", timeout: 5000 });
+
+  const ticketTitle = `Draft seating ${Date.now()}`;
+  await fillInputAndTriggerChange(page, "#title", ticketTitle);
+  await fillInputAndTriggerChange(page, "#price", "29.99");
+  await fillInputAndTriggerChange(page, "#startsAt", "2032-12-01T19:00");
+
+  const venueCombobox = page.getByRole("combobox").first();
+  await venueCombobox.waitFor({ state: "visible", timeout: 5000 });
+  await venueCombobox.click();
+  await page.getByRole("option", { name: "Draft editor venue" }).click();
+
+  await page.getByRole("button", { name: /create ticket/i }).click();
+  await page.waitForURL(/\/tickets\/[0-9a-f-]+$/, { timeout: 15000 });
+  const ticketId = page.url().split("/").at(-1);
+  await expect(page.getByRole("heading", { name: ticketTitle })).toBeVisible();
+
+  // 4. Manage plan is now on the organizer edit page (SeatingPlanPreview component).
+  await page.goto(`/organizer/events/${ticketId}/edit`);
+  // Organizer edit page loads plan + tiers + availability + attendance policy — heavier; allow time.
+  await page
+    .getByRole("link", { name: /manage plan/i })
+    .waitFor({ state: "visible", timeout: 20000 });
+  await page.getByRole("link", { name: /manage plan/i }).click();
+  await page.waitForURL(/\/tickets\/[0-9a-f-]+\/plans\/[0-9a-f-]+$/, {
+    timeout: 20000,
+  });
+  await expect(
+    page.getByRole("link", { name: /back to ticket/i }),
+  ).toBeVisible();
+
+  const button = (name: string) =>
+    page.getByRole("button", { name, exact: true });
+  async function save() {
+    await button("Save changes").click();
+    await expect(page.getByText("Saved", { exact: true })).toBeVisible({
+      timeout: 20000,
+    });
+  }
+  await page.getByLabel("Pricing", { exact: true }).selectOption("section");
+  await page.getByLabel("Zone name").fill("Front");
+  await page.getByLabel("Rows", { exact: true }).fill("4");
+  await page.getByLabel("Zone price").fill("42.50");
+  await button("Duplicate").click();
+  await page.getByLabel("Zone name").fill("Rear");
+  await page.getByLabel("Zone price").fill("");
+  await button("Add zone").click();
+  await save();
+  page.once("dialog", (d) => d.accept());
+  await button("Delete").click();
+  const front = button("Arrange Front");
+  await front.press("ArrowDown");
+  await front.press("Shift+ArrowLeft");
+  const geometry = () =>
+    front.evaluate((el) => [
+      el.style.left,
+      el.style.top,
+      el.style.width,
+      el.style.height,
+    ]);
+  const bounds = await geometry();
+  await save();
+  await page.reload();
+  await expect(front).toBeVisible();
+  await expect.poll(geometry).toEqual(bounds);
+  await expect(front).toContainText("$42.50");
+  await expect(button("Arrange Zone 3")).toHaveCount(0);
+  await button("Activate Plan").click();
+  await button("Rear").click();
+  await expect(page.getByLabel("Zone price")).toBeFocused();
+  await page.getByLabel("Zone price").fill("0");
+  await save();
+  await button("Activate Plan").click();
+  await expect(button("Deactivate Plan")).toBeVisible({ timeout: 20000 });
+});

@@ -12,18 +12,20 @@ const conflict =
 // IDs available for retry, especially when the final layout request fails.
 export async function saveDraft(
   saved: Snapshot,
-  zones: Zone[],
+  draft: Zone[],
   mode: Mode,
   activate: boolean,
 ) {
+  // React may reuse input references in action responses. Return a fresh array
+  // so assigned section IDs always reach the next save.
+  const zones = [...draft];
   const base = "/api/seating-plans/" + encodeURIComponent(saved.plan.id);
   const list = base + "/sections";
   const sections = [...saved.sections];
   let plan = saved.plan;
   let target = "";
-  let opening = false;
   function result(error = "", missing: Missing[] = []) {
-    return { saved: { plan, sections }, zones, error, missing, opening };
+    return { saved: { plan, sections }, zones, error, missing };
   }
   try {
     const [current, data] = await Promise.all([
@@ -48,6 +50,10 @@ export async function saveDraft(
       return result(conflict);
     if (mode !== "single" && zones.some((z) => z.type === "ga"))
       return result("Choose one event price for standing zones.");
+    if (activate) {
+      await serverApi(base + "/activate", { method: "POST" });
+      return result();
+    }
     const reorder =
       zones.map((z) => z.id).join() !==
       sections
@@ -62,7 +68,12 @@ export async function saveDraft(
       const fields = {
         name: z.name.trim(),
         type: z.type,
-        rowCount: z.type === "ga" ? 0 : z.rowCount,
+        rowCount:
+          z.type === "ga"
+            ? old?.type === "ga"
+              ? old.rowCount
+              : 0
+            : z.rowCount,
         columnCount: z.columnCount,
         price: z.price || null,
         ...(reorder ? { displayOrder: index } : {}),
@@ -131,10 +142,6 @@ export async function saveDraft(
         zones.findIndex((z) => z.id === a.id) -
         zones.findIndex((z) => z.id === b.id),
     );
-    if (activate) {
-      opening = true;
-      await serverApi(base + "/activate", { method: "POST" });
-    }
     return result();
   } catch (e) {
     const prefix = target ? target + ": " : "";

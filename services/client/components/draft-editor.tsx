@@ -38,6 +38,7 @@ export function DraftEditor(initial: Snapshot) {
   const price = useRef<HTMLInputElement>(null);
   const z = zones[index];
   const ga = zones.some((s) => s.type === "ga");
+  const pricedStanding = zones.find((s) => s.type === "ga" && s.price);
   const unpriced = zones.filter((s) => !s.price);
   useEffect(() => {
     if (!dirty) return;
@@ -121,7 +122,7 @@ export function DraftEditor(initial: Snapshot) {
       const result = await saveDraft(saved, zones, mode, activate);
       setSaved(result.saved);
       setZones(result.zones);
-      setDirty(!!result.error && !result.opening);
+      setDirty(!activate && !!result.error);
       setError(result.error);
       setMissing(result.missing);
       if (!result.error && activate) {
@@ -147,7 +148,7 @@ export function DraftEditor(initial: Snapshot) {
       </Link>
       <fieldset disabled={busy} className="min-w-0 space-y-4">
         <div className="flex flex-wrap items-center justify-between gap-3">
-          <div>
+          <div className="min-w-0">
             <div className="text-xs font-semibold tracking-widest text-accent mb-1">
               DRAFT SEATING PLAN
             </div>
@@ -199,13 +200,17 @@ export function DraftEditor(initial: Snapshot) {
             )}
           </select>
           <p className="text-sm text-mute">
-            {ga
-              ? "Standing zones require one event price."
-              : mode === "single"
-                ? "Zones without a price use the event price."
-                : mode === "seat"
-                  ? "Existing seat pricing is preserved."
-                  : "Every zone needs a price. Enter 0 for free admission."}
+            {pricedStanding
+              ? "Clear the price override on " +
+                pricedStanding.name +
+                " before activating."
+              : ga
+                ? "Standing zones require one event price."
+                : mode === "single"
+                  ? "Zones without a price use the event price."
+                  : mode === "seat"
+                    ? "Existing seat pricing is preserved."
+                    : "Every zone needs a price. Enter 0 for free admission."}
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-3 sm:gap-6 rounded-2xl bg-slate-950 px-4 sm:px-6 py-4 text-white text-sm">
@@ -221,25 +226,31 @@ export function DraftEditor(initial: Snapshot) {
           </span>
           {mode === "section" && !!unpriced.length && (
             <span className="text-amber-200">
-              {unpriced.length} missing prices
+              {unpriced.length} missing{" "}
+              {unpriced.length === 1 ? "price" : "prices"}
             </span>
           )}
           <Button
             size="lg"
             className="sm:ml-auto bg-lime-200 text-slate-950 hover:bg-lime-100 disabled:opacity-60"
-            disabled={!zones.length || dirty || (ga && mode !== "single")}
+            disabled={
+              !zones.length ||
+              dirty ||
+              !!pricedStanding ||
+              (ga && mode !== "single")
+            }
             onClick={() => save(true)}
           >
             Activate Plan
           </Button>
           {dirty && <span className="text-xs">Save before activating</span>}
         </div>
-        {error && (
+        {(error || missing.length > 0) && (
           <div
             role="alert"
             className="rounded-xl border border-bad/30 bg-bad/5 p-3 text-sm text-bad"
           >
-            {error}
+            {error || "Still missing a price:"}
             {missing.map((item) => (
               <button
                 key={item.id}

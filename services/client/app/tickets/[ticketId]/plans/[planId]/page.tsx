@@ -35,11 +35,11 @@ async function loadTicketAndPlan(ticketId: string, planId: string) {
 
   for (let attempt = 0; attempt <= TICKET_PLAN_LOAD_RETRY_DELAYS_MS.length; attempt += 1) {
     try {
-      const [plan, sectionsData, tiers] = await Promise.all([
+      const [plan, sectionsData] = await Promise.all([
         serverApi<SeatingPlan>(`/api/seating-plans/${planId}`),
         serverApi<{ sections: Section[] }>(`/api/seating-plans/${planId}/sections`),
-        fetchPriceTiers(planId),
       ]);
+      const tiers = plan.status === "draft" ? [] : await fetchPriceTiers(planId);
       return { plan, sectionsData, tiers };
     } catch (error) {
       lastError = error;
