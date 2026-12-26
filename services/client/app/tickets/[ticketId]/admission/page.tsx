@@ -184,7 +184,15 @@ export default async function AdmissionPage({ params, searchParams }: Props) {
             </li>
           ))}
         </ul>
-        {stillIssuing > 0 && order ? <AutoRefresh orderId={order.id} /> : null}
+        {stillIssuing > 0 && order ? (
+          <>
+            <p className="text-sm text-ink">
+              Payment received — {stillIssuing} more {stillIssuing === 1 ? "ticket is" : "tickets are"} being
+              prepared.
+            </p>
+            <AutoRefresh orderId={order.id} />
+          </>
+        ) : null}
       </PassNotice>
     );
   }

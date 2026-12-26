@@ -257,6 +257,17 @@ describe("a link to one pass", () => {
     );
   });
 
+  it("should say more are coming when the linked pass is gone from a partly issued order", async () => {
+    vi.useFakeTimers();
+    lookup(passes([held(2)], { issuedCount: 1 }));
+    await admission({ orderId: "order-1", pass: "cred-1" });
+
+    expect(screen.getByRole("heading", { name: /that pass is no longer in your account/i })).toBeInTheDocument();
+    expect(screen.getByText(/1 more ticket is being prepared/i)).toBeInTheDocument();
+    await act(() => vi.advanceTimersByTimeAsync(3000));
+    expect(refreshMock).toHaveBeenCalledTimes(1);
+  });
+
   it("should say a received pass is gone rather than that the page does not exist", async () => {
     lookup(passes([]));
     await admission({ pass: "cred-1" });
