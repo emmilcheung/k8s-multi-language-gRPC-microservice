@@ -20,7 +20,7 @@ describe.skipIf(!TOKEN)("real .NET token interop", () => {
   // A claim token is an admission link, redeemed for a pass; it is not a pass itself.
   it("gateDecision accepts the token as an admission link for a logged-in visitor", async () => {
     const d = await gateDecision({
-      armed: true, eventId: EVENT, secret: SECRET, queueUrl: "http://q:4100",
+      armed: true, eventId: EVENT, secret: SECRET, queueUrl: "http://q:4100", ticketId: "1",
       fullUrl: "http://app:4000/tickets/1?qpass=" + TOKEN!,
       pathWithQuery: "/tickets/1?qpass=" + TOKEN!, qpass: TOKEN!, passCookie: null, admitCookie: null,
       nowSec: Math.floor(Date.now() / 1000), loggedIn: true,

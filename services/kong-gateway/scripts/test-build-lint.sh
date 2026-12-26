@@ -54,8 +54,8 @@ echo "PASS: build.sh rejects a route whose OAuth guard is not the first entry"
 # gate in the temp staging values, and use a runtime-generated secret so no
 # secret literal lives in this script.
 cp "${GATEWAY_DIR}/config/kong.base.yml" "${WORK}/config/kong.base.yml"
-printf '\nQUEUE_GATE_ARMED: "true"\nQUEUE_EVENT_ID: "evt-1"\n' >> "${WORK}/values/staging.yml"
-printf '\nQUEUE_GATE_ARMED: "true"\nQUEUE_EVENT_ID: "evt-1"\n' >> "${WORK}/values/local.yml"
+printf '\nQUEUE_GATE_ARMED: "true"\nQUEUE_EVENT_ID: "evt-1"\nQUEUE_TICKET_ID: "aaaaaaaa-0000-4000-8000-000000000001"\nQUEUE_PLAN_IDS: "none"\n' >> "${WORK}/values/staging.yml"
+printf '\nQUEUE_GATE_ARMED: "true"\nQUEUE_EVENT_ID: "evt-1"\nQUEUE_TICKET_ID: "aaaaaaaa-0000-4000-8000-000000000001"\nQUEUE_PLAN_IDS: "none"\n' >> "${WORK}/values/local.yml"
 DEFAULT_SECRET="$(sed -n 's/^QUEUE_HMAC_SECRET:[[:space:]]*"\(.*\)"[[:space:]]*$/\1/p' "${WORK}/values/_defaults.yml")"
 if [[ -z "${DEFAULT_SECRET}" ]]; then
   echo "FAIL: fixture setup: could not read the QUEUE_HMAC_SECRET default" >&2
@@ -156,6 +156,25 @@ if "${WORK}/scripts/build.sh" local "${WORK}/out.yml" >/dev/null 2>&1; then
 fi
 sed -i.bak '/^QUEUE_EVENT_ID:/d' "${WORK}/values/local.yml" && rm -f "${WORK}/values/local.yml.bak"
 echo "PASS: build.sh refuses an armed gate without a plain QUEUE_EVENT_ID"
+
+# armed without saying what is queued -> fail: the queued event would be open
+printf '\nQUEUE_EVENT_ID: "evt-1"\n' >> "${WORK}/values/local.yml"
+for bad in 'QUEUE_TICKET_ID: ""' 'QUEUE_TICKET_ID: "t-1"' 'QUEUE_PLAN_IDS: ""' 'QUEUE_PLAN_IDS: "p-1"'; do
+  cp "${WORK}/values/local.yml" "${WORK}/local.keep"
+  printf '%s\n' "${bad}" >> "${WORK}/values/local.yml"
+  if out="$("${WORK}/scripts/build.sh" local "${WORK}/out.yml" 2>&1)"; then
+    echo "FAIL: build.sh accepted an armed gate with ${bad}" >&2
+    exit 1
+  fi
+  if ! grep -q "${bad%%:*} is" <<<"${out}"; then
+    echo "FAIL: build.sh failed, but not with the ${bad%%:*} error:" >&2
+    echo "${out}" >&2
+    exit 1
+  fi
+  cp "${WORK}/local.keep" "${WORK}/values/local.yml"
+done
+sed -i.bak '/^QUEUE_EVENT_ID:/d' "${WORK}/values/local.yml" && rm -f "${WORK}/values/local.yml.bak"
+echo "PASS: build.sh refuses an armed gate that does not say what is queued"
 
 # armed without the user-id signing key -> fail: queue-service would refuse every redeem
 printf '\nQUEUE_EVENT_ID: "evt-1"\n' >> "${WORK}/values/local.yml"

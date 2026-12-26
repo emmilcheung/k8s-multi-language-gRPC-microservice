@@ -435,7 +435,7 @@ services:
                 - |
                   {{SCOPE_CHECK_LUA:orders:create}}
                 - |
-                  {{QUEUE_GATE_LUA:always}}
+                  {{QUEUE_GATE_LUA:rest-purchase}}
                 - |
                   {{JWT_SUB_LUA}}
 
@@ -742,7 +742,7 @@ services:
                 - |
                   {{OAUTH_DENY_LUA}}
                 - |
-                  {{QUEUE_GATE_LUA:always}}
+                  {{QUEUE_GATE_LUA:rest-purchase}}
                 - |
                   {{JWT_SUB_LUA}}
 

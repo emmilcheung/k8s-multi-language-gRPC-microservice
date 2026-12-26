@@ -42,6 +42,7 @@ describe("verifyAdmission", () => {
 describe("gateDecision", () => {
   const base = {
     armed: true, eventId: "E1", secret: SECRET, queueUrl: "http://q:4100",
+    ticketId: "123",
     fullUrl: "http://app:4000/tickets/123",
     pathWithQuery: "/tickets/123", qpass: null as string | null,
     passCookie: null as string | null, nowSec: 2000, loggedIn: true,
@@ -87,7 +88,7 @@ describe("gateDecision", () => {
   it("redeems the kept admission token once the visitor has signed in", async () => {
     const t = await sign(payload());
     const d = await gateDecision({ ...base, admitCookie: t });
-    expect(d).toEqual({ kind: "accept", cleanUrl: "/tickets/123", token: t });
+    expect(d).toEqual({ kind: "accept", cleanUrl: "/tickets/123", token: t, required: true });
   });
   it("ignores a kept admission token until the visitor has signed in", async () => {
     const t = await sign(payload());
@@ -109,13 +110,12 @@ describe("gateDecision", () => {
       expect(d.location).toContain(encodeURIComponent("http://app:4000/tickets/123?x=1"));
     }
   });
-  // Every page is gated while armed; if sign-in were too, the visitor sent
-  // there above would be bounced straight back to the queue.
+  // If sign-in waited too, the visitor sent there above would be bounced
+  // straight back to the queue.
   it("does not gate the sign-in and sign-up pages", async () => {
     for (const path of ["/auth/signin", "/auth/signup", "/auth/signin?next=%2Ftickets%2F123"]) {
       expect((await gateDecision({ ...base, pathWithQuery: path, loggedIn: false })).kind).toBe("pass");
     }
-    expect((await gateDecision({ ...base, pathWithQuery: "/auth/signin-elsewhere" })).kind).toBe("redirect-queue");
   });
   // Kong never gates payment, so a buyer whose pass expires while paying (or
   // returning from Stripe) must not be bounced back into the queue mid-purchase.
@@ -124,12 +124,32 @@ describe("gateDecision", () => {
       expect((await gateDecision({ ...base, pathWithQuery: path })).kind).toBe("pass");
     }
   });
-  // The exemption is for the payment path only; a lookalike prefix or any other
-  // page would otherwise let buyers skip the queue.
-  it("still gates lookalike paths and other pages without a pass", async () => {
-    for (const path of ["/ordersx", "/orders-evil", "/checkout-evil", "/checkoutx/1", "/tickets/123", "/"]) {
-      expect((await gateDecision({ ...base, pathWithQuery: path })).kind).toBe("redirect-queue");
+  it("makes the queued ticket's buying pages wait", async () => {
+    for (const path of ["/tickets/123", "/tickets/123/", "/tickets/123?a=1", "/tickets/123/seats", "/tickets/%31%323/seats"]) {
+      expect((await gateDecision({ ...base, pathWithQuery: path })).kind, path).toBe("redirect-queue");
     }
+  });
+  // One event's sale must not shut out other events, people already holding
+  // tickets, or the staff at the door.
+  it("leaves everything else open without a pass", async () => {
+    for (const path of [
+      "/", "/tickets/456", "/tickets/456/seats", "/tickets/1234", "/tickets/new",
+      "/tickets/123/admission", "/tickets/123/attendance", "/tickets/123/plans/p1",
+      "/scan", "/orders", "/settings", "/organizer/events/123/edit",
+    ]) {
+      expect((await gateDecision({ ...base, pathWithQuery: path })).kind, path).toBe("pass");
+    }
+  });
+  it("compares the ticket id without regard to case", async () => {
+    const d = await gateDecision({ ...base, ticketId: "AbC", pathWithQuery: "/tickets/abc" });
+    expect(d.kind).toBe("redirect-queue");
+  });
+  // Better to queue too much than to leave the queued sale open.
+  it("makes every ticket's buying pages wait when the queued ticket is not configured", async () => {
+    const unset = { ...base, ticketId: "" };
+    expect((await gateDecision({ ...unset, pathWithQuery: "/tickets/456" })).kind).toBe("redirect-queue");
+    expect((await gateDecision({ ...unset, pathWithQuery: "/tickets/new" })).kind).toBe("pass");
+    expect((await gateDecision({ ...unset, pathWithQuery: "/scan" })).kind).toBe("pass");
   });
   it("passes when a valid pass cookie is present", async () => {
     const t = await sign(bound());
