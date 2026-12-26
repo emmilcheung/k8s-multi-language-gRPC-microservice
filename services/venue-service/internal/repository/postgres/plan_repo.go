@@ -206,48 +206,39 @@ func (r *PlanRepo) ListByTicket(ctx context.Context, ticketID, organizerID strin
 	return plans, rows.Err()
 }
 
-// Activate transitions a seating plan from draft or inactive to active.
-// Validates that at least one section exists.
-// Returns ErrPlanHasNoSections if no sections exist.
-// Returns ErrPlanAlreadyActive if already active.
-// Returns ErrVersionConflict on optimistic concurrency failure.
+// Activate puts a draft or inactive plan on sale. The plan row stays locked
+// from the check to the status change, so no zone edit can slip between them.
+// The refusals are the errors of repository.CheckActivation.
 func (r *PlanRepo) Activate(ctx context.Context, planID string, expectedVersion int) error {
-	// First validate activation preconditions.
-	p, err := r.FindByID(ctx, planID)
-	if err != nil {
-		return err
-	}
+	return inTx(ctx, r.pool, func(ctx context.Context, tx pgx.Tx) error {
+		p, err := lockPlan(ctx, tx, planID)
+		if err != nil {
+			return err
+		}
+		if p.status == repository.PlanStatusActive {
+			return repository.ErrPlanAlreadyActive
+		}
+		zones, err := listSections(ctx, tx, planID)
+		if err != nil {
+			return err
+		}
+		if err := repository.CheckActivation(p.status, p.pricingMode, zones); err != nil {
+			return err
+		}
 
-	if p.Status == repository.PlanStatusActive {
-		return repository.ErrPlanAlreadyActive
-	}
-
-	// Check at least one section exists.
-	var sectionCount int
-	const countQ = `SELECT COUNT(*) FROM sections WHERE plan_id = $1`
-	if err := conn(ctx, r.pool).QueryRow(ctx, countQ, planID).Scan(&sectionCount); err != nil {
-		return err
-	}
-	if sectionCount == 0 {
-		return repository.ErrPlanHasNoSections
-	}
-
-	// Attempt activation with optimistic concurrency check.
-	const q = `
-		UPDATE seating_plans
-		SET status = 'active', updated_at = now()
-		WHERE id = $1 AND version = $2 AND status IN ('draft', 'inactive')
-		RETURNING id`
-
-	var id string
-	err = conn(ctx, r.pool).QueryRow(ctx, q, planID, expectedVersion).Scan(&id)
-	if err != nil {
+		// Attempt activation with optimistic concurrency check.
+		const q = `
+			UPDATE seating_plans
+			SET status = 'active', updated_at = now()
+			WHERE id = $1 AND version = $2 AND status IN ('draft', 'inactive')
+			RETURNING id`
+		var id string
+		err = tx.QueryRow(ctx, q, planID, expectedVersion).Scan(&id)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return repository.ErrVersionConflict
 		}
 		return err
-	}
-	return nil
+	})
 }
 
 // Deactivate transitions an active seating plan to inactive status.
@@ -286,6 +277,11 @@ func (r *PlanRepo) Deactivate(ctx context.Context, planID, organizerID string) e
 // Update writes the supplied changes in one statement. The row lock taken by
 // "old" makes a concurrent writer finish first, so both the values kept and the
 // values reported as previous are the ones stored at write time.
+//
+// Changing a plan that is no longer a draft to per-zone pricing while a zone has
+// no price would sidestep the check made at activation, directly or through a
+// pause and resume. It is refused with the same UnpricedZonesError and nothing
+// is written.
 func (r *PlanRepo) Update(ctx context.Context, planID, organizerID string, c repository.PlanChanges) (*repository.SeatingPlan, *repository.SeatingPlan, error) {
 	const q = `
 		WITH old AS (
@@ -309,12 +305,25 @@ func (r *PlanRepo) Update(ctx context.Context, planID, organizerID string, c rep
 
 	after := &repository.SeatingPlan{}
 	var previous repository.SeatingPlan
-	err := conn(ctx, r.pool).QueryRow(ctx, q, c.Name, c.MaxSeatsPerOrder, c.AssignmentMode, c.PricingMode, planID, organizerID).Scan(
-		&after.ID, &after.VenueID, &after.TicketID, &after.OrganizerID, &after.Name,
-		&after.Status, &after.MaxSeatsPerOrder, &after.LayoutJSON, &after.Version, &after.AssignmentMode, &after.PricingMode,
-		&after.CreatedAt, &after.UpdatedAt,
-		&previous.Name, &previous.MaxSeatsPerOrder, &previous.AssignmentMode, &previous.PricingMode,
-	)
+	err := inTx(ctx, r.pool, func(ctx context.Context, tx pgx.Tx) error {
+		err := tx.QueryRow(ctx, q, c.Name, c.MaxSeatsPerOrder, c.AssignmentMode, c.PricingMode, planID, organizerID).Scan(
+			&after.ID, &after.VenueID, &after.TicketID, &after.OrganizerID, &after.Name,
+			&after.Status, &after.MaxSeatsPerOrder, &after.LayoutJSON, &after.Version, &after.AssignmentMode, &after.PricingMode,
+			&after.CreatedAt, &after.UpdatedAt,
+			&previous.Name, &previous.MaxSeatsPerOrder, &previous.AssignmentMode, &previous.PricingMode,
+		)
+		if err != nil {
+			return err
+		}
+		if after.Status == repository.PlanStatusDraft || after.PricingMode != "section" || previous.PricingMode == "section" {
+			return nil
+		}
+		zones, err := listSections(ctx, tx, planID)
+		if err != nil {
+			return err
+		}
+		return repository.CheckZonePrices(zones)
+	})
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return nil, nil, repository.ErrPlanNotFound
@@ -329,6 +338,13 @@ func (r *PlanRepo) Update(ctx context.Context, planID, organizerID string, c rep
 
 // SaveLayout persists a free-form layout_json blob for the given draft plan.
 // Only the owner may save the layout, and the plan must still be in 'draft' status.
+//
+// A zone node (see zoneNodeID) that names no zone of this plan is left out, so
+// an editor holding an older copy cannot bring a deleted zone back. Every other
+// node, such as a stage, is stored as sent.
+//
+// The layout is stored as sent first, so PostgreSQL accepts or refuses exactly
+// what arrived, and only the stored value is pruned.
 func (r *PlanRepo) SaveLayout(ctx context.Context, planID, organizerID string, layoutJSON json.RawMessage) error {
 	if len(layoutJSON) == 0 {
 		layoutJSON = json.RawMessage("{}")
@@ -337,10 +353,28 @@ func (r *PlanRepo) SaveLayout(ctx context.Context, planID, organizerID string, l
 		UPDATE seating_plans
 		SET layout_json = $1, updated_at = now()
 		WHERE id = $2 AND organizer_id = $3 AND status = 'draft'
-		RETURNING id`
+		RETURNING layout_json`
 
-	var id string
-	err := conn(ctx, r.pool).QueryRow(ctx, q, layoutJSON, planID, organizerID).Scan(&id)
+	err := inTx(ctx, r.pool, func(ctx context.Context, tx pgx.Tx) error {
+		// Locked in its own statement, so the zones read below include a delete
+		// that committed while this waited.
+		if _, err := lockPlan(ctx, tx, planID); err != nil {
+			return err
+		}
+		var stored json.RawMessage
+		if err := tx.QueryRow(ctx, q, layoutJSON, planID, organizerID).Scan(&stored); err != nil {
+			return err
+		}
+		zones, err := listSections(ctx, tx, planID)
+		if err != nil {
+			return err
+		}
+		kept := make(map[string]bool, len(zones))
+		for _, z := range zones {
+			kept[z.ID] = true
+		}
+		return pruneStoredLayout(ctx, tx, planID, stored, func(zoneID string) bool { return !kept[zoneID] })
+	})
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			// Could be not found, wrong organizer, or not in draft.

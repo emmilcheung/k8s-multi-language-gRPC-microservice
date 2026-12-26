@@ -304,6 +304,10 @@ func (r *mutationResolver) UpdateSeatingPlan(ctx context.Context, id string, inp
 		return err
 	})
 	if err != nil {
+		var unpriced *repository.UnpricedZonesError
+		if errors.As(err, &unpriced) {
+			return nil, unpricedError(ctx, unpriced)
+		}
 		if errors.Is(err, repository.ErrPlanNotFound) {
 			return nil, fmt.Errorf("not found: seating plan not found")
 		}
@@ -338,7 +342,12 @@ func (r *mutationResolver) ActivateSeatingPlan(ctx context.Context, id string) (
 			map[string]any{"status": string(existing.Status)}, map[string]any{"status": string(repository.PlanStatusActive)})
 	}, func(ctx context.Context) error { return r.PlanRepo.Activate(ctx, id, existing.Version) })
 	if err != nil {
+		var unpriced *repository.UnpricedZonesError
 		switch {
+		case errors.As(err, &unpriced):
+			return nil, unpricedError(ctx, unpriced)
+		case errors.Is(err, repository.ErrGAInZonePricing), errors.Is(err, repository.ErrPlanHasNoSeats):
+			return nil, fmt.Errorf("unprocessable: %s", err.Error())
 		case errors.Is(err, repository.ErrPlanAlreadyActive):
 			return nil, fmt.Errorf("conflict: plan is already active")
 		case errors.Is(err, repository.ErrPlanHasNoSections):

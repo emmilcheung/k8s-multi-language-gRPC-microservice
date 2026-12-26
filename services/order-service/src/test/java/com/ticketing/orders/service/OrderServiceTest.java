@@ -6,6 +6,7 @@ import com.ticketing.orders.dto.OrderResponse;
 import com.ticketing.orders.dto.RefundEligibilityResponse;
 import com.ticketing.orders.entity.CancelReason;
 import com.ticketing.orders.entity.Order;
+import com.ticketing.orders.entity.OrderSeat;
 import com.ticketing.orders.entity.OrderStatus;
 import com.ticketing.orders.entity.OrderTicket;
 import com.ticketing.orders.entity.OrderType;
@@ -1188,6 +1189,7 @@ class OrderServiceTest {
                 eq(planId.toString()), eq(ticketId.toString()), eq(sectionId.toString()),
                 any(UUID.class), eq(userId), eq(1), any(Instant.class)))
                 .thenReturn(AutoAssignAndReserveResponse.newBuilder()
+                        .setSuccess(true)
                         .addSeats(buildSeatDetail(UUID.randomUUID(), sectionId, "A1")).build());
         when(orderTicketRepository.findById(ticketId)).thenReturn(Optional.of(ticket));
         when(orderRepository.save(any(Order.class))).thenThrow(new RuntimeException("db exploded"));
@@ -1214,5 +1216,181 @@ class OrderServiceTest {
 
         verify(orderRepository, never()).save(any());
         verify(ticketServiceClient, never()).releaseReservation(any(UUID.class), anyString());
+    }
+
+    // ── Auto-assign: an order only ever holds the seats that were asked for ──
+
+    private CreateOrderRequest autoRequest(int quantity, AutoAssignAndReserveResponse... responses) {
+        UUID planId = UUID.randomUUID();
+        UUID sectionId = UUID.randomUUID();
+        CreateOrderRequest req = new CreateOrderRequest();
+        req.setTicketId(ticketId.toString());
+        req.setPlanId(planId.toString());
+        req.setSectionId(sectionId.toString());
+        req.setQuantity(quantity);
+        when(venueServiceClient.getSeatingPlan(planId.toString()))
+                .thenReturn(GetSeatingPlanResponse.newBuilder().setAssignmentMode("auto").build());
+        var stubbing = when(venueServiceClient.autoAssignAndReserve(
+                eq(planId.toString()), eq(ticketId.toString()), eq(sectionId.toString()),
+                any(UUID.class), eq(userId), eq(quantity), any(Instant.class)));
+        for (AutoAssignAndReserveResponse response : responses) {
+            stubbing = stubbing.thenReturn(response);
+        }
+        // Lets an order be written if the service gets that far.
+        org.mockito.Mockito.lenient().when(orderTicketRepository.findById(ticketId))
+                .thenReturn(Optional.of(ticket));
+        org.mockito.Mockito.lenient().when(orderRepository.save(any(Order.class)))
+                .thenAnswer(inv -> inv.getArgument(0));
+        org.mockito.Mockito.lenient().when(orderSeatRepository.saveAll(anyList()))
+                .thenAnswer(inv -> inv.getArgument(0));
+        return req;
+    }
+
+    private static AutoAssignAndReserveResponse refusal() {
+        return AutoAssignAndReserveResponse.newBuilder().setSuccess(false).build();
+    }
+
+    private AutoAssignAndReserveResponse assigned(int seats) {
+        var response = AutoAssignAndReserveResponse.newBuilder().setSuccess(true);
+        for (int i = 1; i <= seats; i++) {
+            response.addSeats(buildSeatDetail(UUID.randomUUID(), UUID.randomUUID(), "A" + i));
+        }
+        return response.build();
+    }
+
+    private void assertNothingWritten() {
+        verify(orderRepository, never()).save(any());
+        verify(orderSeatRepository, never()).saveAll(anyList());
+        verify(outboxRepository, never()).save(any());
+    }
+
+    @Test
+    void autoAssign_refused_is_a_conflict_and_leaves_nothing_behind() {
+        CreateOrderRequest req = autoRequest(2, refusal());
+
+        assertThatThrownBy(() -> orderService.createSeatedOrder(userId, req))
+                .isInstanceOf(ConflictException.class)
+                .hasMessage("Not enough seats are available in this section");
+
+        assertNothingWritten();
+        verify(venueServiceClient, never()).releaseSeatReservation(any(), anyString());
+    }
+
+    @Test
+    void autoAssign_refused_keyed_request_tries_again_on_retry() {
+        CreateOrderRequest req = autoRequest(1, refusal(), assigned(1));
+
+        assertThatThrownBy(() -> orderService.createSeatedOrder(userId, req, KEY))
+                .isInstanceOf(ConflictException.class);
+        assertNothingWritten();
+
+        // The refusal reserved nothing, so seats freed since then can be had with the same key.
+        assertThat(orderService.createSeatedOrder(userId, req, KEY).order().getSeats()).hasSize(1);
+        verify(venueServiceClient, never()).releaseSeatReservation(any(), anyString());
+    }
+
+    /** Commits one keyed order for {@code req} and returns it with the seats stored for it. */
+    private Order commitKeyedOrder(CreateOrderRequest req, java.util.List<OrderSeat> storedSeats) {
+        var committed = new java.util.concurrent.atomic.AtomicReference<Order>();
+        when(orderRepository.save(any(Order.class))).thenAnswer(inv -> {
+            committed.set(inv.getArgument(0));
+            return committed.get();
+        });
+        when(orderSeatRepository.saveAll(anyList())).thenAnswer(inv -> {
+            storedSeats.addAll(inv.getArgument(0));
+            return inv.getArgument(0);
+        });
+        orderService.createSeatedOrder(userId, req, KEY);
+        return committed.get();
+    }
+
+    @Test
+    void autoAssign_refused_keyed_request_replays_the_order_a_duplicate_just_committed() {
+        CreateOrderRequest req = autoRequest(1, assigned(1), refusal());
+        var seats = new java.util.ArrayList<OrderSeat>();
+        Order committed = commitKeyedOrder(req, seats);
+        when(orderSeatRepository.findAllByOrderId(any())).thenReturn(seats);
+        // The duplicate missed the order on its first look and was then refused.
+        when(orderRepository.findByReservationIdAndUserId(any(UUID.class), eq(userId)))
+                .thenReturn(Optional.empty())
+                .thenReturn(Optional.of(committed));
+
+        var result = orderService.createSeatedOrder(userId, req, KEY);
+
+        assertThat(result.replayed()).isTrue();
+        assertThat(result.order().getSeats()).hasSize(1);
+        verify(orderRepository).save(any());
+        verify(outboxRepository).save(any());
+    }
+
+    @Test
+    void autoAssign_never_replays_an_order_that_is_missing_seats() {
+        CreateOrderRequest req = autoRequest(1, assigned(1), refusal());
+        // Stored without its seats, as an instance without the seat checks would write it.
+        Order seatless = commitKeyedOrder(req, new java.util.ArrayList<>());
+        when(orderSeatRepository.findAllByOrderId(any())).thenReturn(Collections.emptyList());
+
+        // Found on the first look.
+        when(orderRepository.findByReservationIdAndUserId(any(UUID.class), eq(userId)))
+                .thenReturn(Optional.of(seatless));
+        assertThatThrownBy(() -> orderService.createSeatedOrder(userId, req, KEY))
+                .isInstanceOf(ConflictException.class)
+                .hasMessageContaining("no valid seat assignment");
+
+        // Found only after venue-service refused: the duplicate that lost.
+        when(orderRepository.findByReservationIdAndUserId(any(UUID.class), eq(userId)))
+                .thenReturn(Optional.empty())
+                .thenReturn(Optional.of(seatless));
+        assertThatThrownBy(() -> orderService.createSeatedOrder(userId, req, KEY))
+                .isInstanceOf(ConflictException.class)
+                .hasMessageContaining("no valid seat assignment");
+
+        verify(orderRepository).save(any());
+        verify(venueServiceClient, never()).releaseSeatReservation(any(), anyString());
+    }
+
+    @Test
+    void autoAssign_never_replays_a_seatless_winner_after_a_failed_write() {
+        CreateOrderRequest req = autoRequest(1, assigned(1), assigned(1));
+        Order seatless = commitKeyedOrder(req, new java.util.ArrayList<>());
+        when(orderSeatRepository.findAllByOrderId(any())).thenReturn(Collections.emptyList());
+        when(orderRepository.save(any(Order.class))).thenThrow(new RuntimeException("duplicate key"));
+        when(orderRepository.findByReservationIdAndUserId(any(UUID.class), eq(userId)))
+                .thenReturn(Optional.empty())
+                .thenReturn(Optional.of(seatless));
+
+        assertThatThrownBy(() -> orderService.createSeatedOrder(userId, req, KEY))
+                .isInstanceOf(ConflictException.class)
+                .hasMessageContaining("no valid seat assignment");
+
+        verify(venueServiceClient, never()).releaseSeatReservation(any(), anyString());
+    }
+
+    @Test
+    void autoAssign_with_the_wrong_seat_count_releases_and_conflicts() {
+        for (int seats : new int[] {0, 1, 3}) {
+            CreateOrderRequest req = autoRequest(2, assigned(seats));
+
+            assertThatThrownBy(() -> orderService.createSeatedOrder(userId, req))
+                    .as("%d seats for a quantity of 2", seats)
+                    .isInstanceOf(ConflictException.class);
+        }
+
+        assertNothingWritten();
+        verify(venueServiceClient, org.mockito.Mockito.times(3))
+                .releaseSeatReservation(any(UUID.class), eq("COMPENSATION"));
+    }
+
+    @Test
+    void autoAssign_with_the_wrong_seat_count_never_releases_for_a_keyed_request() {
+        CreateOrderRequest req = autoRequest(2, assigned(1));
+
+        assertThatThrownBy(() -> orderService.createSeatedOrder(userId, req, KEY))
+                .isInstanceOf(ConflictException.class);
+
+        assertNothingWritten();
+        verify(venueServiceClient, never()).releaseSeatReservation(any(), anyString());
+        assertThat(meterRegistry.counter("order.keyed.uncompensated", "flow", "seated_auto").count())
+                .isEqualTo(1.0);
     }
 }

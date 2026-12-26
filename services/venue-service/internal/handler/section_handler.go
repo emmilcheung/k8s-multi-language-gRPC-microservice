@@ -18,6 +18,7 @@ type SectionHandler struct {
 	planRepo      repository.PlanRepository
 	sectionRepo   repository.SectionRepository
 	priceTierRepo PriceTierRepository
+	zones         repository.ZoneRepository
 	validator     *security.UserIDSignatureValidator
 	access        *Access
 	log           *zap.Logger
@@ -53,6 +54,12 @@ func (h *SectionHandler) WithAccess(a *Access) *SectionHandler {
 	return h
 }
 
+// WithZones sets the repository that adds, changes and removes sections.
+func (h *SectionHandler) WithZones(z repository.ZoneRepository) *SectionHandler {
+	h.zones = z
+	return h
+}
+
 // authorizePlan loads the plan and checks the caller may change it. When
 // handled is true the response has been written.
 func (h *SectionHandler) authorizePlan(c echo.Context, organizerID, planID string) (plan *repository.SeatingPlan, actorUser, actorAccount string, handled bool, err error) {
@@ -81,6 +88,9 @@ func (h *SectionHandler) authorizePlan(c echo.Context, organizerID, planID strin
 func (h *SectionHandler) RegisterRoutes(g *echo.Group) {
 	g.POST("/sections", h.CreateSection)
 	g.GET("/sections", h.ListSections)
+	g.PATCH("/sections/:sectionId", h.UpdateSection)
+	g.DELETE("/sections/:sectionId", h.DeleteSection)
+	g.POST("/sections/:sectionId/duplicate", h.DuplicateSection)
 	g.POST("/price-tiers", h.CreatePriceTier)
 	g.GET("/price-tiers", h.ListPriceTiers)
 }
@@ -92,6 +102,9 @@ type createSectionRequest struct {
 	RowCount    int    `json:"rowCount"`
 	ColumnCount int    `json:"columnCount"`
 	PriceTierID string `json:"priceTierId"` // optional; "" = use ticket default price
+	// Price sets the section's own price; omit or null to leave it to priceTierId.
+	Price        *string `json:"price"`
+	DisplayOrder *int    `json:"displayOrder"` // omitted = after the others
 }
 
 // createPriceTierRequest is the request body for creating a price tier.
@@ -123,7 +136,7 @@ func (h *SectionHandler) CreateSection(c echo.Context) error {
 	}
 
 	var req createSectionRequest
-	if err := c.Bind(&req); err != nil {
+	if err := bindBody(c, &req); err != nil {
 		return c.JSON(http.StatusBadRequest, errorResponse("invalid request body"))
 	}
 	if req.Name == "" {
@@ -133,32 +146,54 @@ func (h *SectionHandler) CreateSection(c echo.Context) error {
 		return c.JSON(http.StatusUnprocessableEntity, errorResponse("type must be 'seated' or 'ga'"))
 	}
 
-	s := &repository.Section{
-		PlanID:      planID,
-		Name:        req.Name,
-		Type:        repository.SectionType(req.Type),
-		RowCount:    req.RowCount,
-		ColumnCount: req.ColumnCount,
-		PriceTierID: req.PriceTierID,
+	if req.Price != nil && !priceFormat.MatchString(*req.Price) {
+		return c.JSON(http.StatusUnprocessableEntity, errorResponse(priceMessage))
+	}
+	if req.Price != nil && req.PriceTierID != "" {
+		return c.JSON(http.StatusUnprocessableEntity, errorResponse("send either price or priceTierId, not both"))
+	}
+	if !fitsInt32(&req.RowCount, &req.ColumnCount, req.DisplayOrder) || req.RowCount < 0 || req.ColumnCount < 0 {
+		return c.JSON(http.StatusUnprocessableEntity, errorResponse("number out of range"))
+	}
+	// A GA zone holds columnCount people and has no rows, so it may send 0 rows.
+	if req.ColumnCount < 1 || (req.Type == string(repository.SectionTypeSeated) && req.RowCount < 1) {
+		return h.zoneError(c, repository.ErrZoneSize, planID)
+	}
+
+	zone := repository.NewZone{
+		Section: repository.Section{
+			PlanID:      planID,
+			Name:        req.Name,
+			Type:        repository.SectionType(req.Type),
+			RowCount:    req.RowCount,
+			ColumnCount: req.ColumnCount,
+			PriceTierID: req.PriceTierID,
+		},
+		Price:        req.Price,
+		DisplayOrder: req.DisplayOrder,
 	}
 
 	ctx := c.Request().Context()
+	var created *repository.Section
 	err = h.access.org.Audited(ctx, func() audit.Entry {
-		return service.ChangeEntry(ctx, actorUser, actorAccount, service.ActionSectionCreate, "seating_plan:"+planID, nil,
-			map[string]any{"sectionId": s.ID, "name": s.Name, "type": req.Type, "rowCount": s.RowCount, "columnCount": s.ColumnCount})
-	}, func(ctx context.Context) error {
-		if err := h.sectionRepo.CreateSection(ctx, s); err != nil {
-			return err
+		after := map[string]any{"sectionId": created.ID, "name": created.Name, "type": req.Type, "rowCount": created.RowCount, "columnCount": created.ColumnCount}
+		if req.Price != nil {
+			after["price"] = *req.Price
 		}
-		// Auto-generate seat rows for the new section.
-		return h.sectionRepo.BulkInsertSeats(ctx, s.ID, planID, req.Type, req.PriceTierID, req.RowCount, req.ColumnCount)
+		return service.ChangeEntry(ctx, actorUser, actorAccount, service.ActionSectionCreate, "seating_plan:"+planID, nil, after)
+	}, func(ctx context.Context) error {
+		var err error
+		created, err = h.zones.CreateZone(ctx, zone)
+		return err
 	})
+	if errors.Is(err, repository.ErrPlanNotDraft) {
+		return c.JSON(http.StatusConflict, errorResponse("cannot add sections to an active or inactive plan"))
+	}
 	if err != nil {
-		h.log.Error("section create failed", zap.Error(err), zap.String("planId", planID))
-		return c.JSON(http.StatusInternalServerError, errorResponse("internal error"))
+		return h.zoneError(c, err, planID)
 	}
 
-	return c.JSON(http.StatusCreated, s)
+	return c.JSON(http.StatusCreated, created)
 }
 
 // ListSections handles GET /api/seating-plans/:planId/sections.
