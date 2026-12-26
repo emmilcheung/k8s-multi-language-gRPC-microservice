@@ -23,9 +23,9 @@ it("distinguishes free, missing and priced zones and focuses a refused price", a
     zones,
     error: "Price needed",
     missing: [{ id: "b", name: "Rear" }],
-    opening: true,
   }));
   render(<DraftEditor plan={plan} sections={sections} />);
+  expect(screen.getByText(/^draft$/i)).toBeVisible();
   expect(button("Arrange Front")).toHaveTextContent("Free");
   expect(button("Arrange Rear")).toHaveTextContent("Needs price");
   fireEvent.click(button("Activate Plan"));
@@ -44,7 +44,6 @@ it("retains failed edits including a reordered copy and refuses overlap", async 
     zones,
     error: "Retry",
     missing: [],
-    opening: false,
   }));
   render(<DraftEditor plan={plan} sections={sections} />);
   const front = button("Arrange Front");

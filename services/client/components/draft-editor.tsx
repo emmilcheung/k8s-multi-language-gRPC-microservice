@@ -150,7 +150,7 @@ export function DraftEditor(initial: Snapshot) {
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div className="min-w-0">
             <div className="text-xs font-semibold tracking-widest text-accent mb-1">
-              DRAFT SEATING PLAN
+              <span>DRAFT</span> SEATING PLAN
             </div>
             <h1 className="font-bold tracking-tight text-2xl sm:text-3xl break-words">
               {initial.plan.name}
