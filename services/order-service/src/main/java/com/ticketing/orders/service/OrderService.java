@@ -421,7 +421,16 @@ public class OrderService {
             if (!fingerprint.equals(order.getRequestFingerprint())) {
                 throw new IdempotencyKeyReusedException();
             }
-            return OrderResponse.from(order, orderSeatRepository.findAllByOrderId(order.getId()));
+            List<OrderSeat> seats = orderSeatRepository.findAllByOrderId(order.getId());
+            // Such an order was written without its seats (a refusal taken for success).
+            // Answering with it would report a purchase that has no reservation behind it.
+            if (order.getOrderType() == OrderType.AUTO_ASSIGN_SEATED && seats.size() != order.getQuantity()) {
+                log.error("Order {} has {} seats for a quantity of {} — not replaying it",
+                        order.getId(), seats.size(), order.getQuantity());
+                throw new ConflictException("Order " + order.getId() + " for this Idempotency-Key has no "
+                        + "valid seat assignment. Cancel it if it is still open and retry with a new key.");
+            }
+            return OrderResponse.from(order, seats);
         });
     }
 
@@ -444,8 +453,8 @@ public class OrderService {
             if (winner.isPresent()) {
                 return Optional.of(new CreateOrderResult(winner.get(), true));
             }
-        } catch (IdempotencyKeyReusedException reused) {
-            throw reused;
+        } catch (IdempotencyKeyReusedException | ConflictException refused) {
+            throw refused;
         } catch (RuntimeException lookupFailure) {
             log.warn("Winner lookup failed after keyed create failure — surfacing original error "
                     + "reservationId={} lookupError={}", reservationId, lookupFailure.toString());

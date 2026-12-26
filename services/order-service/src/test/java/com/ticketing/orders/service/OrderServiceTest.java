@@ -6,6 +6,7 @@ import com.ticketing.orders.dto.OrderResponse;
 import com.ticketing.orders.dto.RefundEligibilityResponse;
 import com.ticketing.orders.entity.CancelReason;
 import com.ticketing.orders.entity.Order;
+import com.ticketing.orders.entity.OrderSeat;
 import com.ticketing.orders.entity.OrderStatus;
 import com.ticketing.orders.entity.OrderTicket;
 import com.ticketing.orders.entity.OrderType;
@@ -1288,25 +1289,81 @@ class OrderServiceTest {
         verify(venueServiceClient, never()).releaseSeatReservation(any(), anyString());
     }
 
-    @Test
-    void autoAssign_refused_keyed_request_replays_the_order_a_duplicate_just_committed() {
-        CreateOrderRequest req = autoRequest(1, assigned(1), refusal());
-        java.util.concurrent.atomic.AtomicReference<Order> committed =
-                new java.util.concurrent.atomic.AtomicReference<>();
+    /** Commits one keyed order for {@code req} and returns it with the seats stored for it. */
+    private Order commitKeyedOrder(CreateOrderRequest req, java.util.List<OrderSeat> storedSeats) {
+        var committed = new java.util.concurrent.atomic.AtomicReference<Order>();
         when(orderRepository.save(any(Order.class))).thenAnswer(inv -> {
             committed.set(inv.getArgument(0));
             return committed.get();
         });
+        when(orderSeatRepository.saveAll(anyList())).thenAnswer(inv -> {
+            storedSeats.addAll(inv.getArgument(0));
+            return inv.getArgument(0);
+        });
         orderService.createSeatedOrder(userId, req, KEY);
+        return committed.get();
+    }
+
+    @Test
+    void autoAssign_refused_keyed_request_replays_the_order_a_duplicate_just_committed() {
+        CreateOrderRequest req = autoRequest(1, assigned(1), refusal());
+        var seats = new java.util.ArrayList<OrderSeat>();
+        Order committed = commitKeyedOrder(req, seats);
+        when(orderSeatRepository.findAllByOrderId(any())).thenReturn(seats);
         // The duplicate missed the order on its first look and was then refused.
         when(orderRepository.findByReservationIdAndUserId(any(UUID.class), eq(userId)))
                 .thenReturn(Optional.empty())
-                .thenReturn(Optional.of(committed.get()));
+                .thenReturn(Optional.of(committed));
 
-        assertThat(orderService.createSeatedOrder(userId, req, KEY).order().getSeats()).isEmpty();
+        var result = orderService.createSeatedOrder(userId, req, KEY);
 
+        assertThat(result.replayed()).isTrue();
+        assertThat(result.order().getSeats()).hasSize(1);
         verify(orderRepository).save(any());
         verify(outboxRepository).save(any());
+    }
+
+    @Test
+    void autoAssign_never_replays_an_order_that_is_missing_seats() {
+        CreateOrderRequest req = autoRequest(1, assigned(1), refusal());
+        // Stored without its seats, as an instance without the seat checks would write it.
+        Order seatless = commitKeyedOrder(req, new java.util.ArrayList<>());
+        when(orderSeatRepository.findAllByOrderId(any())).thenReturn(Collections.emptyList());
+
+        // Found on the first look.
+        when(orderRepository.findByReservationIdAndUserId(any(UUID.class), eq(userId)))
+                .thenReturn(Optional.of(seatless));
+        assertThatThrownBy(() -> orderService.createSeatedOrder(userId, req, KEY))
+                .isInstanceOf(ConflictException.class)
+                .hasMessageContaining("no valid seat assignment");
+
+        // Found only after venue-service refused: the duplicate that lost.
+        when(orderRepository.findByReservationIdAndUserId(any(UUID.class), eq(userId)))
+                .thenReturn(Optional.empty())
+                .thenReturn(Optional.of(seatless));
+        assertThatThrownBy(() -> orderService.createSeatedOrder(userId, req, KEY))
+                .isInstanceOf(ConflictException.class)
+                .hasMessageContaining("no valid seat assignment");
+
+        verify(orderRepository).save(any());
+        verify(venueServiceClient, never()).releaseSeatReservation(any(), anyString());
+    }
+
+    @Test
+    void autoAssign_never_replays_a_seatless_winner_after_a_failed_write() {
+        CreateOrderRequest req = autoRequest(1, assigned(1), assigned(1));
+        Order seatless = commitKeyedOrder(req, new java.util.ArrayList<>());
+        when(orderSeatRepository.findAllByOrderId(any())).thenReturn(Collections.emptyList());
+        when(orderRepository.save(any(Order.class))).thenThrow(new RuntimeException("duplicate key"));
+        when(orderRepository.findByReservationIdAndUserId(any(UUID.class), eq(userId)))
+                .thenReturn(Optional.empty())
+                .thenReturn(Optional.of(seatless));
+
+        assertThatThrownBy(() -> orderService.createSeatedOrder(userId, req, KEY))
+                .isInstanceOf(ConflictException.class)
+                .hasMessageContaining("no valid seat assignment");
+
+        verify(venueServiceClient, never()).releaseSeatReservation(any(), anyString());
     }
 
     @Test

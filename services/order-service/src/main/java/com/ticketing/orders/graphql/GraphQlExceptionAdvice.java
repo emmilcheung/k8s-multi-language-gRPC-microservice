@@ -2,6 +2,7 @@ package com.ticketing.orders.graphql;
 
 import com.ticketing.orders.exception.BadRequestException;
 import com.ticketing.orders.exception.ConflictException;
+import com.ticketing.orders.exception.SeatContentionException;
 import graphql.GraphQLError;
 import graphql.GraphqlErrorBuilder;
 import graphql.schema.DataFetchingEnvironment;
@@ -37,6 +38,15 @@ public class GraphQlExceptionAdvice {
                 .errorType(ErrorType.BAD_REQUEST)
                 .message(ex.getMessage())
                 .extensions(Map.of("code", "CONFLICT"))
+                .build();
+    }
+
+    @GraphQlExceptionHandler
+    public GraphQLError handleSeatContention(SeatContentionException ex, DataFetchingEnvironment env) {
+        return GraphqlErrorBuilder.newError(env)
+                .errorType(ErrorType.BAD_REQUEST)
+                .message(ex.getMessage())
+                .extensions(Map.of("code", "SEATS_CONTENDED"))
                 .build();
     }
 }
