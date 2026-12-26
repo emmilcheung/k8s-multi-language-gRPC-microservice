@@ -19,11 +19,17 @@ type ReservationRepo struct {
 	// auto-assign per section and process holds a pool connection; the rest
 	// wait here instead of draining the pool while they queue for the lock.
 	sectionTurns sync.Map
+
+	// autoAssignSlots caps the auto-assigns holding a connection across all
+	// sections at half the pool. One waiting for a section lock keeps its
+	// connection, so without a cap a few busy sections could take them all.
+	autoAssignSlots chan struct{}
 }
 
 // NewReservationRepo creates a new ReservationRepo backed by the given pool.
 func NewReservationRepo(pool *pgxpool.Pool) *ReservationRepo {
-	return &ReservationRepo{pool: pool}
+	slots := max(1, int(pool.Config().MaxConns)/2)
+	return &ReservationRepo{pool: pool, autoAssignSlots: make(chan struct{}, slots)}
 }
 
 // CreateReservation writes the reservation header and items atomically.
@@ -483,6 +489,15 @@ func (r *ReservationRepo) AutoAssignAndCreate(ctx context.Context, res *reposito
 		return err
 	}
 	defer done()
+
+	// Taken after the section's turn, so requests queued on one section do not
+	// use up slots the other sections need.
+	select {
+	case r.autoAssignSlots <- struct{}{}:
+		defer func() { <-r.autoAssignSlots }()
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 
 	tx, err := r.pool.Begin(ctx)
 	if err != nil {

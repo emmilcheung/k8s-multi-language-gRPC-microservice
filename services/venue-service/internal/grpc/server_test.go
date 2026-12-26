@@ -676,7 +676,7 @@ func TestAutoAssignAndReserve_ShouldReturnSuccessFalse_WhenNotEnoughSeats(t *tes
 	assert.False(t, resp.Success)
 }
 
-func TestAutoAssignAndReserve_ShouldReturnSuccessFalse_WhenRaceConditionOnReserve(t *testing.T) {
+func TestAutoAssignAndReserve_ShouldAskToRetry_WhenEveryAttemptCollidesButSeatsRemain(t *testing.T) {
 	seats := []*repository.Seat{
 		{ID: "s1", RowLabel: "A", ColumnNumber: 1, Status: repository.SeatStatusAvailable, SeatLabel: "A1"},
 		{ID: "s2", RowLabel: "A", ColumnNumber: 2, Status: repository.SeatStatusAvailable, SeatLabel: "A2"},
@@ -687,6 +687,44 @@ func TestAutoAssignAndReserve_ShouldReturnSuccessFalse_WhenRaceConditionOnReserv
 		},
 	}
 	attempts := 0
+	stub := &stubReservationRepo{
+		findByIDFn: func(_ context.Context, _ string) (*repository.SeatReservation, error) {
+			return nil, repository.ErrReservationNotFound
+		},
+		atomicReserveAndFn: func(_ context.Context, _ []string, _ *repository.SeatReservation, _ string) error {
+			attempts++
+			return repository.ErrSeatNotAvailable // concurrent reservation took the seats
+		},
+	}
+
+	srv := newTestServerWithSection(stub, secRepo)
+	resp, err := srv.AutoAssignAndReserve(context.Background(), &venuev1.AutoAssignAndReserveRequest{
+		PlanId:        "plan-1",
+		TicketId:      "ticket-1",
+		SectionId:     "section-1",
+		ReservationId: "res-race",
+		UserId:        "user-1",
+		Quantity:      2,
+	})
+	assert.Equal(t, codes.Aborted, status.Code(err), "both seats still read as free: not sold out")
+	assert.Nil(t, resp)
+	assert.Equal(t, 3, attempts, "retries after a collision are bounded")
+}
+
+func TestAutoAssignAndReserve_ShouldReturnSuccessFalse_WhenCollisionsLeaveTheSectionShort(t *testing.T) {
+	seats := []*repository.Seat{
+		{ID: "s1", RowLabel: "A", ColumnNumber: 1, Status: repository.SeatStatusAvailable, SeatLabel: "A1"},
+		{ID: "s2", RowLabel: "A", ColumnNumber: 2, Status: repository.SeatStatusAvailable, SeatLabel: "A2"},
+	}
+	attempts := 0
+	secRepo := &nopSectionRepo{
+		getAvailableFn: func(_ context.Context, _ string) ([]*repository.Seat, error) {
+			if attempts == 3 {
+				return seats[:1], nil // the others are really gone now
+			}
+			return seats, nil
+		},
+	}
 	stub := &stubReservationRepo{
 		findByIDFn: func(_ context.Context, _ string) (*repository.SeatReservation, error) {
 			return nil, repository.ErrReservationNotFound

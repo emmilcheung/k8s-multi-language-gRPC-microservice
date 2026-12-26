@@ -25,20 +25,44 @@ const (
 // order's seats stay blocked until the old hold's timer runs out, and a sold
 // seat stops being blocked in Redis once that timer has run out.
 type RedisSyncedReservations struct {
-	repository.ReservationRepository
-	mgr *Manager
+	// Named, not embedded: a method added to the interface must be written
+	// here, or the build fails, instead of skipping the Redis update unnoticed.
+	inner repository.ReservationRepository
+	mgr   *Manager
 }
+
+var _ repository.ReservationRepository = (*RedisSyncedReservations)(nil)
 
 // NewRedisSyncedReservations wraps inner so that reserve, release and finalize
 // also update the Manager's Redis seat state.
 func NewRedisSyncedReservations(inner repository.ReservationRepository, mgr *Manager) *RedisSyncedReservations {
-	return &RedisSyncedReservations{ReservationRepository: inner, mgr: mgr}
+	return &RedisSyncedReservations{inner: inner, mgr: mgr}
+}
+
+// CreateReservation passes through: the caller has already reserved the seats.
+func (r *RedisSyncedReservations) CreateReservation(ctx context.Context, res *repository.SeatReservation) error {
+	return r.inner.CreateReservation(ctx, res)
+}
+
+// FindReservationByID passes through.
+func (r *RedisSyncedReservations) FindReservationByID(ctx context.Context, id string) (*repository.SeatReservation, error) {
+	return r.inner.FindReservationByID(ctx, id)
+}
+
+// AutoAssignAndCreate marks the chosen seats reserved in Redis, as
+// AtomicReserveAndCreate does for seats the buyer chose.
+func (r *RedisSyncedReservations) AutoAssignAndCreate(ctx context.Context, res *repository.SeatReservation, ticketBasePrice string, maxPerUser int, choose repository.SeatChooser) error {
+	if err := r.inner.AutoAssignAndCreate(ctx, res, ticketBasePrice, maxPerUser, choose); err != nil {
+		return err
+	}
+	r.mgr.markReserved(ctx, res.PlanID, res.ID, itemSeatIDs(res), res.ExpiresAt)
+	return nil
 }
 
 // AtomicReserveAndCreate marks the seats reserved in Redis until the
 // reservation expires, so lapsed reservations become free lazily, like holds.
 func (r *RedisSyncedReservations) AtomicReserveAndCreate(ctx context.Context, seatIDs []string, res *repository.SeatReservation, ticketBasePrice string, maxPerUser int) error {
-	if err := r.ReservationRepository.AtomicReserveAndCreate(ctx, seatIDs, res, ticketBasePrice, maxPerUser); err != nil {
+	if err := r.inner.AtomicReserveAndCreate(ctx, seatIDs, res, ticketBasePrice, maxPerUser); err != nil {
 		return err
 	}
 	r.mgr.markReserved(ctx, res.PlanID, res.ID, seatIDs, res.ExpiresAt)
@@ -50,7 +74,7 @@ func (r *RedisSyncedReservations) AtomicReserveAndCreate(ctx context.Context, se
 // not wipe a newer hold on the same seats.
 func (r *RedisSyncedReservations) ReleaseReservation(ctx context.Context, reservationID, reason string) error {
 	before, findErr := r.FindReservationByID(ctx, reservationID)
-	if err := r.ReservationRepository.ReleaseReservation(ctx, reservationID, reason); err != nil {
+	if err := r.inner.ReleaseReservation(ctx, reservationID, reason); err != nil {
 		return err
 	}
 	if findErr == nil && before.Status == repository.ReservationStatusReserved {
@@ -61,7 +85,7 @@ func (r *RedisSyncedReservations) ReleaseReservation(ctx context.Context, reserv
 
 // FinalizeReservation marks the seats sold in Redis.
 func (r *RedisSyncedReservations) FinalizeReservation(ctx context.Context, reservationID, orderID string) error {
-	if err := r.ReservationRepository.FinalizeReservation(ctx, reservationID, orderID); err != nil {
+	if err := r.inner.FinalizeReservation(ctx, reservationID, orderID); err != nil {
 		return err
 	}
 	res, err := r.FindReservationByID(ctx, reservationID)

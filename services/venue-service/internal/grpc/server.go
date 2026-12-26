@@ -280,8 +280,10 @@ func (s *VenueGrpcServer) AutoAssignAndReserve(ctx context.Context, req *venuev1
 	}
 	if err != nil {
 		switch {
-		case errors.Is(err, autoassign.ErrNotEnoughSeats), errors.Is(err, repository.ErrSeatNotAvailable):
+		case errors.Is(err, autoassign.ErrNotEnoughSeats):
 			return s.refuseAutoAssign(ctx, req.ReservationId)
+		case errors.Is(err, repository.ErrSeatNotAvailable):
+			return s.contendedAutoAssign(ctx, req, choose)
 		case errors.Is(err, repository.ErrSeatLimitExceeded):
 			return nil, status.Error(codes.FailedPrecondition, SeatLimitExceededMessage)
 		case errors.Is(err, repository.ErrReservationAlreadyDone):
@@ -345,6 +347,25 @@ func (s *VenueGrpcServer) existingAutoAssignment(ctx context.Context, reservatio
 		ReservationId: existing.ID,
 		Seats:         toSeatDetails(existing.Items),
 	}, nil
+}
+
+// contendedAutoAssign answers a request whose every attempt lost its seats to
+// another buyer. It says the section is short only if it is short now;
+// otherwise the caller gets Aborted, meaning try again.
+func (s *VenueGrpcServer) contendedAutoAssign(ctx context.Context, req *venuev1.AutoAssignAndReserveRequest, choose repository.SeatChooser) (*venuev1.AutoAssignAndReserveResponse, error) {
+	seats, err := s.sectionRepo.GetAvailableSeatsInSection(ctx, req.SectionId)
+	if err != nil {
+		s.log.Error("AutoAssignAndReserve: GetAvailableSeatsInSection failed", zap.Error(err),
+			zap.String("sectionId", req.SectionId))
+		return nil, status.Error(codes.Internal, "internal error")
+	}
+	if _, err := choose(seats); errors.Is(err, autoassign.ErrNotEnoughSeats) {
+		return s.refuseAutoAssign(ctx, req.ReservationId)
+	}
+	if resp, err := s.existingAutoAssignment(ctx, req.ReservationId); resp != nil || err != nil {
+		return resp, err
+	}
+	return nil, status.Error(codes.Aborted, "seats are being taken by other buyers, try again")
 }
 
 // refuseAutoAssign reports that the section cannot supply the seats, unless a

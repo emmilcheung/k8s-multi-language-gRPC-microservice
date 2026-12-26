@@ -85,7 +85,8 @@ See [`docs/plan/venue-seating-plan-design.md`](../../docs/plan/venue-seating-pla
 - Proto source of truth: [`/proto/venue/v1/`](../../proto/venue/v1/).
 - Generated stubs in [`/libs/grpc-stubs/go/venue/v1/`](../../libs/grpc-stubs/go/venue/v1/) — do NOT hand-edit.
 - The seated reservation lifecycle RPCs and `AutoAssignAndReserve` are implemented in `internal/grpc/server.go`.
-- `AutoAssignAndReserve` picks and reserves seats one request at a time per section (advisory lock in `ReservationRepo.AutoAssignAndCreate`), so buyers do not collide on the same block. It retries at most 3 times when a chosen seat is held or taken by another path.
+- `AutoAssignAndReserve` picks and reserves seats one request at a time per section (advisory lock in `ReservationRepo.AutoAssignAndCreate`), so buyers do not collide on the same block. It makes at most 3 attempts when a chosen seat is held or taken by another path, then answers `success=false` if the section is short and `ABORTED` (try again) if it is not. Auto-assigns across all sections use at most half of `DB_POOL_MAX`.
+- `hold.RedisSyncedReservations` implements `ReservationRepository` method by method (no embedding): a new method that reserves or frees seats must update Redis there.
 
 ---
 
