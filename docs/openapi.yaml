@@ -405,6 +405,7 @@ components:
                 {
                   "id": "<sectionId>",
                   "position": { "x": 100, "y": 50 },
+                  "size": { "width": 240, "height": 120 },
                   "data": { "rowOffsets": { "0": 10, "1": 5 } }
                 }
               ]
@@ -449,6 +450,18 @@ components:
           type: integer
           description: Seats per row for seated sections; capacity for GA sections
           example: 30
+        priceTierId:
+          type: string
+          format: uuid
+          description: Absent when the section has no price of its own
+        price:
+          type: string
+          nullable: true
+          description: Price of the section's tier. null is unpriced, "0.00" is a free section.
+          example: "49.90"
+        displayOrder:
+          type: integer
+          description: Sections are listed by this, then by creation time
         createdAt:
           type: string
           format: date-time
@@ -474,6 +487,38 @@ components:
           type: integer
           minimum: 1
           description: Required for both types (capacity for GA)
+        priceTierId:
+          type: string
+          format: uuid
+          description: Use an existing price tier. Not together with price.
+        price:
+          type: string
+          pattern: '^[0-9]{1,10}(\.[0-9]{1,2})?$'
+          description: The section's own price; "0" is free. Omit to leave it unpriced.
+        displayOrder:
+          type: integer
+          description: Defaults to after the existing sections
+
+    UpdateSectionRequest:
+      type: object
+      description: Omitted fields keep their value
+      properties:
+        name:
+          type: string
+        type:
+          type: string
+          enum: [seated, ga]
+        rowCount:
+          type: integer
+        columnCount:
+          type: integer
+          description: Seats per row; headcount for GA
+        price:
+          type: string
+          nullable: true
+          description: A decimal string sets the section's own price; null removes its price
+        displayOrder:
+          type: integer
 
     # ── Price Tier ────────────────────────────────────────────────────────────
     PriceTier:
@@ -1423,8 +1468,12 @@ paths:
         Transitions the plan from `draft` → `active`.
         **Pre-conditions:**
         - Plan must have a `ticketId` set (via attach-ticket)
-        - Plan must have at least one section
-        - Plan must be in `draft` status
+        - Plan must have at least one section and one seat
+        - GA sections are only allowed with the `single` pricing mode
+        - With the `section` pricing mode every section must have a price
+        - Plan must be in `draft` or `inactive` status
+
+        GraphQL `activateSeatingPlan` applies the same section, seat and price rules.
 
         Once activated, the layout is locked and seats become purchasable.
       security:
@@ -1447,8 +1496,27 @@ paths:
                 $ref: "#/components/schemas/SeatingPlan"
         "409":
           description: Plan already active, no sections, not attached to ticket, or version conflict
+        "400":
+          description: GA section in a plan priced per section or per seat
         "422":
-          description: Precondition not met
+          description: Precondition not met. Unpriced sections are all listed.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  error:
+                    type: string
+                  unpricedSections:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        id:
+                          type: string
+                          format: uuid
+                        name:
+                          type: string
 
   /api/seating-plans/{id}/deactivate:
     parameters:
@@ -1532,6 +1600,108 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/Section"
+        "409":
+          description: Plan is not in draft status
+
+  /api/seating-plans/{planId}/sections/{sectionId}:
+    parameters:
+      - name: planId
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+      - name: sectionId
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+
+    patch:
+      tags: [seating-plans]
+      summary: Change a section of a draft plan (owner only)
+      description: Changing the type or size regenerates the section's seats.
+      security:
+        - cookieAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/UpdateSectionRequest"
+      responses:
+        "200":
+          description: The changed section
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/Section"
+        "403":
+          description: Not the plan owner
+        "404":
+          description: No such plan, or no such section in it
+        "409":
+          description: Plan is not in draft status, or the section's seats are held, reserved, sold or have reservations
+        "422":
+          description: Invalid field, price or size
+
+    delete:
+      tags: [seating-plans]
+      summary: Delete a section of a draft plan (owner only)
+      description: Also removes its seats and its node in the saved layout.
+      security:
+        - cookieAuth: []
+      responses:
+        "204":
+          description: Deleted
+        "403":
+          description: Not the plan owner
+        "404":
+          description: No such plan, or no such section in it
+        "409":
+          description: Plan is not in draft status, or the section is in use
+
+  /api/seating-plans/{planId}/sections/{sectionId}/duplicate:
+    parameters:
+      - name: planId
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+      - name: sectionId
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+
+    post:
+      tags: [seating-plans]
+      summary: Copy a section of a draft plan, with its own seats and price (owner only)
+      security:
+        - cookieAuth: []
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                name:
+                  type: string
+                  description: Defaults to "<source name> (copy)"
+      responses:
+        "201":
+          description: The new section, listed last. It has no layout node yet.
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/Section"
+        "403":
+          description: Not the plan owner
+        "404":
+          description: No such plan, or no such section in it
         "409":
           description: Plan is not in draft status
 
