@@ -53,4 +53,19 @@ describe("PurchasePanel", () => {
     expect(screen.getByText(/transferable/i)).toBeInTheDocument();
     expect(screen.getByText(/refund-protected/i)).toBeInTheDocument();
   });
+
+  it("gives each of the two quantity fields its own id and label", () => {
+    render(
+      <PurchasePanel
+        ticket={makeTicket({ ticketType: "GA" })}
+        isSeated={false}
+        gaMaxQuantity={6}
+        purchaseGate={null}
+      />
+    );
+
+    const fields = screen.getAllByRole("spinbutton", { name: "Quantity" });
+    expect(fields).toHaveLength(2);
+    expect(new Set(fields.map((f) => f.id)).size).toBe(2);
+  });
 });

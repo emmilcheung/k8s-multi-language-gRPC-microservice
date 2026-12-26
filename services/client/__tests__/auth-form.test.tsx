@@ -68,4 +68,13 @@ describe("AuthForm", () => {
     expect(screen.getByRole("link", { name: /create account/i })).toHaveAttribute("href", "/auth/signup");
     expect(screen.getByRole("link", { name: /sign in/i })).toHaveAttribute("href", "/auth/signin");
   });
+
+  it("keeps the return path when switching between sign in and sign up", () => {
+    render(<AuthForm mode="signin" action={vi.fn()} next="/tickets/t1" />);
+
+    expect(screen.getByRole("link", { name: "Create account" })).toHaveAttribute(
+      "href",
+      "/auth/signup?next=%2Ftickets%2Ft1",
+    );
+  });
 });

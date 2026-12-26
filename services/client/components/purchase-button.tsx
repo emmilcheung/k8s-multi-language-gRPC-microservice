@@ -4,10 +4,11 @@
 // Supports an optional `maxQuantity` prop for GA tickets with quota; when > 1,
 // shows a quantity stepper so the buyer can purchase multiple units at once.
 
-import { useActionState } from "react";
+import { useActionState, useId } from "react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
+import { cn } from "@/lib/utils";
 import { ShoppingCart, Loader2, AlertCircle } from "lucide-react";
 import { createOrder } from "@/app/actions/orders";
 import type { OrderState } from "@/app/actions/orders";
@@ -19,34 +20,43 @@ interface PurchaseButtonProps {
    * When > 1, a quantity stepper is shown above the CTA.
    */
   maxQuantity?: number;
+  /** One-row layout for the mobile action bar. */
+  compact?: boolean;
 }
 
 const initialState: OrderState = {};
 
-export function PurchaseButton({ ticketId, maxQuantity = 1 }: PurchaseButtonProps) {
+export function PurchaseButton({ ticketId, maxQuantity = 1, compact = false }: PurchaseButtonProps) {
+  // The page renders this twice (side panel and mobile bar); ids must not clash.
+  const quantityId = useId();
+  const limitId = useId();
   const boundAction = createOrder.bind(null, ticketId);
   const [state, formAction, pending] = useActionState(boundAction, initialState);
 
   return (
-    <form action={formAction} className="w-full flex flex-col gap-3">
+    <form
+      action={formAction}
+      className={cn("w-full flex gap-3", compact ? "flex-row flex-wrap items-end" : "flex-col")}
+    >
       {state?.error && (
         <div
           role="alert"
-          className="flex items-start gap-2 text-sm text-destructive bg-destructive/10 border border-destructive/20 rounded-xl px-3 py-2.5"
+          className="flex w-full items-start gap-2 text-sm text-destructive bg-destructive/10 border border-destructive/20 rounded-xl px-3 py-2.5"
         >
           <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
-          <span>{state.error}</span>
+          <span className="min-w-0 wrap-anywhere">{state.error}</span>
         </div>
       )}
 
       {/* Quantity stepper — only shown when quota > 1 */}
       {maxQuantity > 1 && (
-        <div className="flex flex-col gap-1.5">
-          <Label htmlFor="quantity" className="text-xs font-medium text-mute uppercase tracking-wider">
+        <div className={cn("flex flex-col gap-1.5", compact && "w-min min-w-16 shrink-0 gap-0.5")}>
+          <Label htmlFor={quantityId} className="text-xs font-medium text-mute uppercase tracking-wider">
             Quantity
           </Label>
           <Input
-            id="quantity"
+            id={quantityId}
+            aria-describedby={limitId}
             name="quantity"
             type="number"
             min={1}
@@ -54,7 +64,7 @@ export function PurchaseButton({ ticketId, maxQuantity = 1 }: PurchaseButtonProp
             defaultValue={1}
             className="w-full"
           />
-          <p className="text-xs text-mute">
+          <p id={limitId} className={cn("text-xs text-mute", compact && "sr-only")}>
             Up to {maxQuantity} per order
           </p>
         </div>
@@ -67,7 +77,11 @@ export function PurchaseButton({ ticketId, maxQuantity = 1 }: PurchaseButtonProp
 
       <Button
         type="submit"
-        className="w-full gap-2 bg-accent hover:bg-accent/90 text-on-accent"
+        className={cn(
+          "gap-2 bg-accent hover:bg-accent/90 text-on-accent",
+          // No min-w-0 here: the button keeps its label width and takes a new row.
+          compact ? "flex-1" : "w-full",
+        )}
         disabled={pending}
       >
         {pending ? (

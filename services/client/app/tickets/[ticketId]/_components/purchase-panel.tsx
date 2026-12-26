@@ -5,6 +5,7 @@ import Link from "next/link";
 import { Card } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
+import { MobileActionBar } from "@/components/mobile-action-bar";
 import { PurchaseButton } from "@/components/purchase-button";
 import { EventCountdown } from "./event-countdown";
 import { Check, MapPin } from "lucide-react";
@@ -30,7 +31,7 @@ export function PurchasePanel({
 }: PurchasePanelProps) {
 
   const priceCents = Math.round(parseFloat(ticket.price) * 100);
-  const renderPrimaryAction = () => {
+  const renderPrimaryAction = (compact = false) => {
     if (purchaseGate) {
       if (purchaseGate.label === "Already Reserved") {
         return (
@@ -58,7 +59,9 @@ export function PurchasePanel({
       );
     }
 
-    return <PurchaseButton ticketId={ticket.id} maxQuantity={gaMaxQuantity} />;
+    return (
+      <PurchaseButton ticketId={ticket.id} maxQuantity={gaMaxQuantity} compact={compact} />
+    );
   };
 
   return (
@@ -125,17 +128,18 @@ export function PurchasePanel({
       </Card>
       </aside>
 
-      <div className="fixed inset-x-0 bottom-0 z-40 border-t border-line bg-card/95 px-4 py-3 backdrop-blur lg:hidden">
-        <div className="mx-auto flex max-w-6xl items-center gap-3">
+      <MobileActionBar>
+        {/* Wraps, so with large text the action drops below the price instead of being squeezed. */}
+        <div className="mx-auto flex max-w-6xl flex-wrap items-end gap-3">
           <div className="shrink-0">
             <div className="text-[11px] uppercase tracking-wider text-mute">From</div>
             <div className="font-mono text-lg font-semibold text-ink tabular-nums">
               ${(priceCents / 100).toFixed(2)}
             </div>
           </div>
-          <div className="min-w-0 flex-1">{renderPrimaryAction()}</div>
+          <div className="flex-1">{renderPrimaryAction(true)}</div>
         </div>
-      </div>
+      </MobileActionBar>
     </>
   );
 }

@@ -6,10 +6,16 @@ import { signup } from "@/app/actions/auth";
 
 export const metadata = { title: "Sign Up — Ticketing" };
 
-export default function SignupPage() {
+interface Props {
+  searchParams: Promise<{ next?: string }>;
+}
+
+export default async function SignupPage({ searchParams }: Props) {
+  const { next } = await searchParams;
+
   return (
     <AuthShell>
-      <AuthForm mode="signup" action={signup} />
+      <AuthForm mode="signup" action={signup} next={next} />
     </AuthShell>
   );
 }

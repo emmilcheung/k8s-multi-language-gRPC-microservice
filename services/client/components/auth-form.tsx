@@ -13,7 +13,7 @@ import type { AuthState } from "@/app/actions/auth";
 interface AuthFormProps {
   mode: "signup" | "signin";
   action: (_prev: AuthState, formData: FormData) => Promise<AuthState>;
-  /** After successful signin, redirect to this URL (passed as a hidden field). */
+  /** After signing in or up, redirect to this URL (passed as a hidden field). */
   next?: string;
 }
 
@@ -28,9 +28,11 @@ export function AuthForm({ mode, action, next }: AuthFormProps) {
     ? "Create your Stagepass account with email and password to unlock faster checkout and mobile passes."
     : "Sign in to find tickets, pay faster, and access your passes.";
   const submitLabel = isSignup ? "Sign Up" : "Sign In";
+  // Switching between the two forms must not lose where the buyer was going.
+  const query = next ? `?next=${encodeURIComponent(next)}` : "";
   const tabs = [
-    { href: "/auth/signin", label: "Sign in", active: !isSignup },
-    { href: "/auth/signup", label: "Create account", active: isSignup },
+    { href: `/auth/signin${query}`, label: "Sign in", active: !isSignup },
+    { href: `/auth/signup${query}`, label: "Create account", active: isSignup },
   ];
 
   return (
