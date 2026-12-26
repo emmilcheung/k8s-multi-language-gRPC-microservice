@@ -261,7 +261,7 @@ func (r *CredentialRepo) ConsumeIssued(
 	ctx context.Context,
 	id string,
 	usedAt time.Time,
-	scannerUserID, deviceID string,
+	scannerUserID, deviceID, heldBy string,
 ) (*repository.AdmissionCredential, bool, error) {
 	tx, err := r.db.BeginTx(ctx, pgx.TxOptions{})
 	if err != nil {
@@ -283,6 +283,11 @@ func (r *CredentialRepo) ConsumeIssued(
 			return nil, false, repository.ErrNotFound
 		}
 		return nil, false, fmt.Errorf("credential_repo: lock credential: %w", err)
+	}
+
+	// Read under the lock, so an accept that got there first is seen.
+	if heldBy != "" && (cred.BuyerUserID == nil || *cred.BuyerUserID != heldBy) {
+		return nil, false, repository.ErrNotHolder
 	}
 
 	if cred.Status != repository.CredentialStatusIssued {

@@ -158,7 +158,7 @@ func (r *credRepoDouble) ConsumeIssued(
 	_ context.Context,
 	_ string,
 	_ time.Time,
-	_, _ string,
+	_, _, _ string,
 ) (*repository.AdmissionCredential, bool, error) {
 	return nil, false, repository.ErrNotFound
 }

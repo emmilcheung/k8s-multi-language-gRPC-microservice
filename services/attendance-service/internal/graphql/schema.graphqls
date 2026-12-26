@@ -95,6 +95,8 @@ enum ScanCheckInOutcome {
   POLICY_BLOCK
   # The caller may not check people in for the station's event.
   FORBIDDEN
+  # The person named no longer holds the pass; nothing was used.
+  PASS_MOVED
 }
 
 # credentialId is set only when the token names a pass of the station's event.

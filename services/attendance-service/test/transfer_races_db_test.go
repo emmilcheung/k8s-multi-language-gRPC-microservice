@@ -70,7 +70,7 @@ func TestTransferRaces_Postgres(t *testing.T) {
 		return status, holder, pending
 	}
 	checkIn := func(credentialID string) {
-		_, _, err := credRepo.ConsumeIssued(ctx, credentialID, time.Now().UTC(), uuid.NewString(), "gate-1")
+		_, _, err := credRepo.ConsumeIssued(ctx, credentialID, time.Now().UTC(), uuid.NewString(), "gate-1", "")
 		require.NoError(t, err)
 	}
 	// A transfer as an older version could leave it: nothing stopped a second

@@ -53,7 +53,7 @@ func (d *scanCredRepoDouble) ConsumeIssued(
 	_ context.Context,
 	_ string,
 	usedAt time.Time,
-	scannerUserID, deviceID string,
+	scannerUserID, deviceID, _ string,
 ) (*repository.AdmissionCredential, bool, error) {
 	target := d.cred
 	if target == nil {

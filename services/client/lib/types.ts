@@ -283,7 +283,8 @@ export type ScannerResultClass =
   | "wrong_event"
   | "not_found"
   | "policy_block"
-  | "forbidden";
+  | "forbidden"
+  | "pass_moved";
 
 export interface ScannerRequest {
   token: string;

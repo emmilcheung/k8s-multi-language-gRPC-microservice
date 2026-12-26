@@ -102,6 +102,7 @@ func mapScanCheckIn(outcome *service.ScanOutcome) (*ScanCheckInResult, error) {
 		service.ScanResultWrongEvent:       ScanCheckInOutcomeWrongEvent,
 		service.ScanResultNotFound:         ScanCheckInOutcomeNotFound,
 		service.ScanResultPolicyBlock:      ScanCheckInOutcomePolicyBlock,
+		service.ScanResultPassMoved:        ScanCheckInOutcomePassMoved,
 	}
 	mapped, ok := outcomes[outcome.Result]
 	if !ok {

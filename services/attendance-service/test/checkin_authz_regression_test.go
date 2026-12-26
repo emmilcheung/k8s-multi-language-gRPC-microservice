@@ -84,7 +84,7 @@ func (c *checkInCreds) FindByID(_ context.Context, id string) (*repository.Admis
 	return nil, repository.ErrNotFound
 }
 
-func (c *checkInCreds) ConsumeIssued(_ context.Context, id string, usedAt time.Time, scanner, device string) (*repository.AdmissionCredential, bool, error) {
+func (c *checkInCreds) ConsumeIssued(_ context.Context, id string, usedAt time.Time, scanner, device, _ string) (*repository.AdmissionCredential, bool, error) {
 	cr, ok := c.creds[id]
 	if !ok {
 		return nil, false, repository.ErrNotFound

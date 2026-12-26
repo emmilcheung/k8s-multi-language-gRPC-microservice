@@ -41,6 +41,7 @@ describe("scanCheckIn", () => {
     ["WRONG_EVENT", "wrong_event"],
     ["NOT_FOUND", "not_found"],
     ["POLICY_BLOCK", "policy_block"],
+    ["PASS_MOVED", "pass_moved"],
   ])("reports %s as %s", async (outcome, expected) => {
     executeMutationMock.mockResolvedValueOnce({ checkInScan: { outcome, credentialId: null } });
 

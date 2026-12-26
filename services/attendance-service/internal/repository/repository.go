@@ -173,11 +173,13 @@ type CredentialRepository interface {
 	Create(ctx context.Context, cred *AdmissionCredential) error
 	// ConsumeIssued marks an ISSUED credential as USED atomically.
 	// Returns consumed=false with the current credential if status was not ISSUED.
+	// A heldBy that is not empty names the person being checked in: if the pass
+	// is no longer theirs it is left as it is and ErrNotHolder is returned.
 	ConsumeIssued(
 		ctx context.Context,
 		id string,
 		usedAt time.Time,
-		scannerUserID, deviceID string,
+		scannerUserID, deviceID, heldBy string,
 	) (*AdmissionCredential, bool, error)
 	UpdateStatus(ctx context.Context, id string, status CredentialStatus) error
 	// MarkEventPublished records the time at which the attendance.qr.issued CloudEvent

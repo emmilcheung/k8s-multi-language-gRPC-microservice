@@ -272,7 +272,7 @@ func (s *spyCredentialRepo) ConsumeIssued(
 	_ context.Context,
 	_ string,
 	_ time.Time,
-	_, _ string,
+	_, _, _ string,
 ) (*repository.AdmissionCredential, bool, error) {
 	return s.credential, false, s.err
 }

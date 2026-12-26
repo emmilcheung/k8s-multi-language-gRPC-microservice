@@ -27,6 +27,9 @@ const (
 	ScanResultWrongEvent       ScanResultClass = "wrong_event"
 	ScanResultNotFound         ScanResultClass = "not_found"
 	ScanResultPolicyBlock      ScanResultClass = "policy_block"
+	// ScanResultPassMoved: the person named at a manual check-in stopped holding
+	// the pass before it could be used.
+	ScanResultPassMoved ScanResultClass = "pass_moved"
 )
 
 type ScanOutcome struct {
@@ -160,7 +163,22 @@ func (s *scanService) CheckInByBuyer(
 		return outcome, nil
 	}
 
-	consumedCred, consumed, err := s.credRepo.ConsumeIssued(ctx, cred.ID, time.Now().UTC(), scannerUserID, deviceID)
+	consumedCred, consumed, err := s.credRepo.ConsumeIssued(ctx, cred.ID, time.Now().UTC(), scannerUserID, deviceID, buyerUserID)
+	if errors.Is(err, repository.ErrNotHolder) {
+		// Another of their passes is not used in its place: whoever is at the
+		// door asks again, and that check-in looks up what they hold then.
+		outcome := &ScanOutcome{Result: ScanResultPassMoved, EventID: cred.EventID}
+		observeScanByMode(true, outcome.Result)
+		_ = s.recordManualScan(ctx, cred.ID, cred.EventID, scannerUserID, deviceID, gateID, repository.ScanResultDenied)
+		s.log.Info("attendance scan result",
+			zap.String("result", string(outcome.Result)),
+			zap.String("eventId", cred.EventID),
+			zap.String("scannerUserId", scannerUserID),
+			zap.String("deviceId", deviceID),
+			zap.String("traceId", traceID),
+		)
+		return outcome, nil
+	}
 	if err != nil {
 		return nil, fmt.Errorf("scan: consume credential by buyer: %w", err)
 	}
@@ -336,7 +354,7 @@ func (s *scanService) evaluate(
 		return outcome, nil
 	}
 
-	consumedCred, consumed, err := s.credRepo.ConsumeIssued(ctx, cred.ID, time.Now().UTC(), scannerUserID, deviceID)
+	consumedCred, consumed, err := s.credRepo.ConsumeIssued(ctx, cred.ID, time.Now().UTC(), scannerUserID, deviceID, "")
 	if err != nil {
 		return nil, fmt.Errorf("scan: consume credential: %w", err)
 	}

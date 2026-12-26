@@ -247,6 +247,7 @@ const (
 	ScanCheckInOutcomeNotFound         ScanCheckInOutcome = "NOT_FOUND"
 	ScanCheckInOutcomePolicyBlock      ScanCheckInOutcome = "POLICY_BLOCK"
 	ScanCheckInOutcomeForbidden        ScanCheckInOutcome = "FORBIDDEN"
+	ScanCheckInOutcomePassMoved        ScanCheckInOutcome = "PASS_MOVED"
 )
 
 var AllScanCheckInOutcome = []ScanCheckInOutcome{
@@ -258,11 +259,12 @@ var AllScanCheckInOutcome = []ScanCheckInOutcome{
 	ScanCheckInOutcomeNotFound,
 	ScanCheckInOutcomePolicyBlock,
 	ScanCheckInOutcomeForbidden,
+	ScanCheckInOutcomePassMoved,
 }
 
 func (e ScanCheckInOutcome) IsValid() bool {
 	switch e {
-	case ScanCheckInOutcomeValid, ScanCheckInOutcomeAlreadyUsed, ScanCheckInOutcomeRevoked, ScanCheckInOutcomeInvalidSignature, ScanCheckInOutcomeWrongEvent, ScanCheckInOutcomeNotFound, ScanCheckInOutcomePolicyBlock, ScanCheckInOutcomeForbidden:
+	case ScanCheckInOutcomeValid, ScanCheckInOutcomeAlreadyUsed, ScanCheckInOutcomeRevoked, ScanCheckInOutcomeInvalidSignature, ScanCheckInOutcomeWrongEvent, ScanCheckInOutcomeNotFound, ScanCheckInOutcomePolicyBlock, ScanCheckInOutcomeForbidden, ScanCheckInOutcomePassMoved:
 		return true
 	}
 	return false
