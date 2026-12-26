@@ -1,11 +1,14 @@
 import type { LayoutNode, SeatingPlan, Section } from "./types";
 
+// A save whose result is unknown. When the whole reply went missing every write
+// is uncertain; when only one API reply did, `write` names that write.
+export type Attempt = { zones: Zone[]; mode: Mode; write?: string };
 export type Snapshot = {
   plan: SeatingPlan;
   sections: Section[];
-  // A missing action reply leaves the entire batch uncertain. When only an
-  // API reply was lost, restrict reconciliation to that specific write.
-  pending?: { zones: Zone[]; mode: Mode; write?: string };
+  // Every unconfirmed save since plan and sections were last read, oldest first.
+  // The server may hold the result of any of them, so none replaces another.
+  pending?: Attempt[];
 };
 export type Box = { x: number; y: number; width: number; height: number };
 export type Zone = Pick<

@@ -134,7 +134,13 @@ export function DraftEditor(initial: Snapshot) {
         window.location.reload();
         return;
       }
-      if (!activate) setSaved({ ...saved, pending: { zones, mode } });
+      // Retrying the same values again adds nothing to explain.
+      const pending = saved.pending ?? [];
+      const known = pending.some(
+        (a) => !a.write && a.zones === zones && a.mode === mode,
+      );
+      if (!activate && !known)
+        setSaved({ ...saved, pending: [...pending, { zones, mode }] });
       setError(
         activate
           ? "Activation could not be confirmed. Retry to check whether the plan is active."

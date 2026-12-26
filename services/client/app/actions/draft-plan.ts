@@ -2,7 +2,7 @@
 import { isDeepStrictEqual } from "node:util";
 import { fieldsFor, layout, reconcile, reordered } from "@/lib/draft-recovery";
 import { ApiError, serverApi } from "@/lib/api";
-import { nodes, type Snapshot, type Zone, type Mode } from "@/lib/draft-plan";
+import type { Snapshot, Zone, Mode } from "@/lib/draft-plan";
 import type { SeatingPlan, Section } from "@/lib/types";
 
 type Missing = { id: string; name: string };
@@ -105,7 +105,7 @@ export async function saveDraft(
           ...plan,
           layoutJson: {
             ...plan.layoutJson,
-            nodes: nodes(plan).filter((n) => n.id !== s.id),
+            nodes: plan.layoutJson.nodes.filter((n) => n?.id !== s.id),
           },
         };
     }
@@ -165,7 +165,7 @@ export async function saveDraft(
         "Activation could not be confirmed. Retry to check whether the plan is active.",
       );
     }
-    if (write) pending = { zones, mode, write };
+    if (write) pending = [{ zones, mode, write }];
     return result(
       prefix +
         "Check your connection and try again. Some changes may already be saved.",

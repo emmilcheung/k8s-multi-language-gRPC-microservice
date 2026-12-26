@@ -150,8 +150,33 @@ it("numbers duplicate names and retains the attempted values after a lost server
   fireEvent.click(button("Save changes"));
   await screen.findByText("retry");
   const call = vi.mocked(saveDraft).mock.calls.at(-1)!;
-  expect(call[0].pending?.zones[1].price).toBe("12");
+  expect(call[0].pending?.map((p) => p.zones[1].price)).toEqual(["12"]);
   expect(call[1][1].price).toBe("13");
+});
+it("remembers every save whose reply was lost, each once", async () => {
+  vi.mocked(saveDraft).mockReset().mockRejectedValue(new Error());
+  render(<DraftEditor plan={plan} sections={sections} />);
+  const calls = vi.mocked(saveDraft).mock.calls;
+  async function save() {
+    const next = calls.length + 1;
+    fireEvent.click(button("Save changes"));
+    await waitFor(() => expect(calls).toHaveLength(next));
+    await waitFor(() => expect(button("Save changes")).toBeEnabled());
+  }
+  for (const name of ["One", "Two", "Three"]) {
+    change("Zone name", name);
+    await save();
+    await save();
+  }
+  change("Zone name", "Four");
+  await save();
+  const [snapshot, zones] = calls.at(-1)!;
+  expect(snapshot.pending?.map((p) => p.zones[0].name)).toEqual([
+    "One",
+    "Two",
+    "Three",
+  ]);
+  expect(zones[0].name).toBe("Four");
 });
 it("guards in-app links and history traversal when dirty", () => {
   const confirm = vi.spyOn(window, "confirm").mockReturnValue(false);

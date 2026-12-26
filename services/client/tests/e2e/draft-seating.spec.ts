@@ -20,10 +20,9 @@ async function fillInputAndTriggerChange(
   }, value);
 }
 
-test("draft layout survives reload and missing prices lead to the right zone", async ({
-  page,
-}) => {
-  test.setTimeout(180_000);
+// Signs up an organizer and opens the plan of a new manual seated ticket, by the
+// link an organizer would follow, so the router has pages to go back to.
+async function openDraftPlan(page: Page) {
   await page.goto("/auth/signup");
   await page.getByLabel("Email").fill("draft-" + randomUUID() + "@test.com");
   await page.getByLabel("Password").fill("Password123!");
@@ -63,7 +62,9 @@ test("draft layout survives reload and missing prices lead to the right zone", a
   await page.getByRole("button", { name: /create ticket/i }).click();
   await page.waitForURL(/\/tickets\/[0-9a-f-]+$/, { timeout: 15000 });
   const ticketId = page.url().split("/").at(-1);
-  await expect(page.getByRole("heading", { name: ticketTitle })).toBeVisible();
+  await expect(
+    page.getByRole("heading", { level: 1, name: ticketTitle }),
+  ).toBeVisible();
 
   // 4. Manage plan is now on the organizer edit page (SeatingPlanPreview component).
   await page.goto(`/organizer/events/${ticketId}/edit`);
@@ -78,27 +79,35 @@ test("draft layout survives reload and missing prices lead to the right zone", a
   await expect(
     page.getByRole("link", { name: /back to ticket/i }),
   ).toBeVisible();
+  return ticketId;
+}
+const button = (page: Page, name: string) =>
+  page.getByRole("button", { name, exact: true });
+async function save(page: Page) {
+  await button(page, "Save changes").click();
+  await expect(page.getByText("Saved", { exact: true })).toBeVisible({
+    timeout: 20000,
+  });
+}
 
-  const button = (name: string) =>
-    page.getByRole("button", { name, exact: true });
-  async function save() {
-    await button("Save changes").click();
-    await expect(page.getByText("Saved", { exact: true })).toBeVisible({
-      timeout: 20000,
-    });
-  }
+test.beforeEach(() => test.setTimeout(180_000));
+
+test("draft layout survives reload and missing prices lead to the right zone", async ({
+  page,
+}) => {
+  await openDraftPlan(page);
   await page.getByLabel("Pricing", { exact: true }).selectOption("section");
   await page.getByLabel("Zone name").fill("Front");
   await page.getByLabel("Rows", { exact: true }).fill("4");
   await page.getByLabel("Zone price").fill("42.50");
-  await button("Duplicate").click();
+  await button(page, "Duplicate").click();
   await page.getByLabel("Zone name").fill("Rear");
   await page.getByLabel("Zone price").fill("");
-  await button("Add zone").click();
-  await save();
+  await button(page, "Add zone").click();
+  await save(page);
   page.once("dialog", (d) => d.accept());
-  await button("Delete").click();
-  const front = button("Arrange Front");
+  await button(page, "Delete").click();
+  const front = button(page, "Arrange Front");
   await front.press("ArrowDown");
   await front.press("Shift+ArrowLeft");
   const geometry = () =>
@@ -109,17 +118,53 @@ test("draft layout survives reload and missing prices lead to the right zone", a
       el.style.height,
     ]);
   const bounds = await geometry();
-  await save();
+  await save(page);
   await page.reload();
   await expect(front).toBeVisible();
   await expect.poll(geometry).toEqual(bounds);
   await expect(front).toContainText("$42.50");
-  await expect(button("Arrange Zone 3")).toHaveCount(0);
-  await button("Activate Plan").click();
-  await button("2 · Rear").click();
+  await expect(button(page, "Arrange Zone 3")).toHaveCount(0);
+  await button(page, "Activate Plan").click();
+  await button(page, "2 · Rear").click();
   await expect(page.getByLabel("Zone price")).toBeFocused();
   await page.getByLabel("Zone price").fill("0");
-  await save();
-  await button("Activate Plan").click();
-  await expect(button("Deactivate Plan")).toBeVisible({ timeout: 20000 });
+  await save(page);
+  await button(page, "Activate Plan").click();
+  await expect(button(page, "Deactivate Plan")).toBeVisible({ timeout: 20000 });
+});
+
+// Everything below needs the real router: a production build and a browser.
+test("a save can be retried after its reply is lost and more edits were made", async ({
+  page,
+}) => {
+  await openDraftPlan(page);
+  const plan = page.url();
+  // The first save reaches the server but its reply is lost; the second never
+  // leaves the browser.
+  const outcomes = ["reply lost", "not sent"];
+  await page.route(plan, async (route) => {
+    const request = route.request();
+    if (request.method() !== "POST" || !request.headers()["next-action"])
+      return route.fallback();
+    const outcome = outcomes.shift();
+    if (!outcome) return route.continue();
+    if (outcome === "reply lost") await route.fetch();
+    await route.abort();
+  });
+  const unconfirmed = page.getByText(/could not be confirmed/);
+  const name = page.getByLabel("Zone name");
+  await button(page, "Add zone").click();
+  await name.fill("Balcony");
+  await button(page, "Save changes").click();
+  await expect(unconfirmed).toBeVisible({ timeout: 20000 });
+  await name.fill("Upper balcony");
+  await button(page, "Save changes").click();
+  await expect(unconfirmed).toBeVisible({ timeout: 20000 });
+  await expect.poll(() => outcomes).toEqual([]);
+  await expect(button(page, "Save changes")).toBeEnabled();
+  await name.fill("Gallery");
+  await save(page);
+  await page.reload();
+  await expect(button(page, "Arrange Gallery")).toBeVisible();
+  await expect(page.getByRole("button", { name: /^Arrange / })).toHaveCount(2);
 });
