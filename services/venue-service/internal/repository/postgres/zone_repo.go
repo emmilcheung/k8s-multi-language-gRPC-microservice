@@ -100,10 +100,9 @@ func findZone(ctx context.Context, tx pgx.Tx, planID, sectionID string) (*reposi
 }
 
 // refuseIfInUse locks the zone's seats and fails when any of them is held,
-// reserved or sold, or when a reservation record of any status points at the
-// zone. Reservation paths do not check plan status, so a draft plan can have
-// these.
-func refuseIfInUse(ctx context.Context, tx pgx.Tx, planID, sectionID string) error {
+// reserved or sold. Reservation paths do not check plan status, so a draft plan
+// can have these.
+func refuseIfInUse(ctx context.Context, tx pgx.Tx, sectionID string) error {
 	if _, err := tx.Exec(ctx, `SELECT id FROM seats WHERE section_id = $1 ORDER BY id FOR UPDATE`, sectionID); err != nil {
 		return err
 	}
@@ -111,19 +110,37 @@ func refuseIfInUse(ctx context.Context, tx pgx.Tx, planID, sectionID string) err
 	const q = `
 		SELECT EXISTS (
 			SELECT 1 FROM seats
-			WHERE section_id = $2
-			  AND (status IN ('RESERVED', 'SOLD', 'BLOCKED') OR (status = 'HELD' AND held_until > now()))
+			WHERE section_id = $1
+			  AND (status IN ('RESERVED', 'SOLD') OR (status = 'HELD' AND held_until > now()))
+		)`
+	var used bool
+	if err := tx.QueryRow(ctx, q, sectionID).Scan(&used); err != nil {
+		return err
+	}
+	if used {
+		return repository.ErrZoneInUse
+	}
+	return nil
+}
+
+// refuseIfRecorded fails when the zone's seats must not be removed: one is
+// blocked, or a reservation record of any status still points at the zone.
+// Call it after refuseIfInUse, which holds the seat locks.
+func refuseIfRecorded(ctx context.Context, tx pgx.Tx, planID, sectionID string) error {
+	const q = `
+		SELECT EXISTS (
+			SELECT 1 FROM seats WHERE section_id = $2 AND status = 'BLOCKED'
 		) OR EXISTS (
 			SELECT 1 FROM seat_reservations WHERE plan_id = $1 AND section_id = $2
 		) OR EXISTS (
 			SELECT 1 FROM seats s JOIN seat_reservation_items i ON i.seat_id = s.id WHERE s.section_id = $2
 		)`
-	var used bool
-	if err := tx.QueryRow(ctx, q, planID, sectionID).Scan(&used); err != nil {
+	var recorded bool
+	if err := tx.QueryRow(ctx, q, planID, sectionID).Scan(&recorded); err != nil {
 		return err
 	}
-	if used {
-		return repository.ErrZoneInUse
+	if recorded {
+		return repository.ErrZoneHasRecords
 	}
 	return nil
 }
@@ -219,6 +236,18 @@ func (r *SectionRepo) CreateZone(ctx context.Context, z repository.NewZone) (*re
 		if err := lockDraftPlan(ctx, tx, s.PlanID); err != nil {
 			return err
 		}
+		if s.PriceTierID != "" {
+			// Comparing as text makes a malformed id "not in the plan" instead of a query error.
+			err := tx.QueryRow(ctx,
+				`SELECT id FROM price_tiers WHERE plan_id = $1 AND id::text = lower($2)`,
+				s.PlanID, s.PriceTierID).Scan(&s.PriceTierID)
+			if errors.Is(err, pgx.ErrNoRows) {
+				return repository.ErrPriceTierNotInPlan
+			}
+			if err != nil {
+				return err
+			}
+		}
 		if z.DisplayOrder != nil {
 			s.DisplayOrder = *z.DisplayOrder
 		} else {
@@ -266,7 +295,7 @@ func (r *SectionRepo) UpdateZone(ctx context.Context, planID, sectionID string, 
 		if err != nil {
 			return err
 		}
-		if err := refuseIfInUse(ctx, tx, planID, old.ID); err != nil {
+		if err := refuseIfInUse(ctx, tx, old.ID); err != nil {
 			return err
 		}
 
@@ -287,6 +316,13 @@ func (r *SectionRepo) UpdateZone(ctx context.Context, planID, sectionID string, 
 			next.DisplayOrder = *c.DisplayOrder
 		}
 
+		// A GA zone has no rows of its own, so a row count below 1 is refused
+		// rather than dropped. Turning a seated zone into a GA one may send 0,
+		// as creating a GA zone may.
+		if next.Type == repository.SectionTypeGA && c.RowCount != nil && *c.RowCount < 1 &&
+			(*c.RowCount < 0 || old.Type == repository.SectionTypeGA) {
+			return repository.ErrZoneSize
+		}
 		// A GA zone has one row: only its headcount (columnCount) means anything.
 		if next.Type == repository.SectionTypeGA {
 			if old.Type != next.Type || old.ColumnCount != next.ColumnCount {
@@ -298,6 +334,11 @@ func (r *SectionRepo) UpdateZone(ctx context.Context, planID, sectionID string, 
 		resize := next.Type != old.Type || next.RowCount != old.RowCount || next.ColumnCount != old.ColumnCount
 		if resize && (next.ColumnCount < 1 || next.RowCount < 1) {
 			return repository.ErrZoneSize
+		}
+		if resize {
+			if err := refuseIfRecorded(ctx, tx, planID, old.ID); err != nil {
+				return err
+			}
 		}
 
 		if _, err := tx.Exec(ctx, `
@@ -399,7 +440,10 @@ func (r *SectionRepo) DeleteZone(ctx context.Context, planID, sectionID string) 
 		if err != nil {
 			return err
 		}
-		if err := refuseIfInUse(ctx, tx, planID, old.ID); err != nil {
+		if err := refuseIfInUse(ctx, tx, old.ID); err != nil {
+			return err
+		}
+		if err := refuseIfRecorded(ctx, tx, planID, old.ID); err != nil {
 			return err
 		}
 		if err := setZonePrice(ctx, tx, old, nil); err != nil {

@@ -106,9 +106,9 @@ func (h *SectionHandler) zoneError(c echo.Context, err error, planID string) err
 		return c.JSON(http.StatusNotFound, errorResponse("seating plan not found"))
 	case errors.Is(err, repository.ErrSectionNotFound):
 		return c.JSON(http.StatusNotFound, errorResponse("section not found"))
-	case errors.Is(err, repository.ErrPlanNotDraft), errors.Is(err, repository.ErrZoneInUse):
+	case errors.Is(err, repository.ErrPlanNotDraft), errors.Is(err, repository.ErrZoneInUse), errors.Is(err, repository.ErrZoneHasRecords):
 		return c.JSON(http.StatusConflict, errorResponse(err.Error()))
-	case errors.Is(err, repository.ErrZoneSize):
+	case errors.Is(err, repository.ErrZoneSize), errors.Is(err, repository.ErrPriceTierNotInPlan):
 		return c.JSON(http.StatusUnprocessableEntity, errorResponse(err.Error()))
 	default:
 		h.log.Error("zone change failed", zap.Error(err), zap.String("planId", planID))

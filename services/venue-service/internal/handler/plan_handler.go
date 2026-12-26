@@ -281,6 +281,11 @@ func (h *PlanHandler) Get(c echo.Context) error {
 	return c.JSON(http.StatusOK, p)
 }
 
+// unpricedResponse names the zones that still need a price.
+func unpricedResponse(e *repository.UnpricedZonesError) map[string]any {
+	return map[string]any{"error": e.Error(), "unpricedSections": e.Zones}
+}
+
 // Update handles PUT /api/seating-plans/:id.
 func (h *PlanHandler) Update(c echo.Context) error {
 	organizerID := c.Request().Header.Get("X-User-Id")
@@ -332,6 +337,10 @@ func (h *PlanHandler) Update(c echo.Context) error {
 		return err
 	})
 	if err != nil {
+		var unpriced *repository.UnpricedZonesError
+		if errors.As(err, &unpriced) {
+			return c.JSON(http.StatusUnprocessableEntity, unpricedResponse(unpriced))
+		}
 		if errors.Is(err, repository.ErrPlanNotFound) {
 			return c.JSON(http.StatusNotFound, errorResponse("seating plan not found"))
 		}
@@ -391,7 +400,7 @@ func (h *PlanHandler) Activate(c echo.Context) error {
 		var unpriced *repository.UnpricedZonesError
 		switch {
 		case errors.As(err, &unpriced):
-			return c.JSON(http.StatusUnprocessableEntity, map[string]any{"error": unpriced.Error(), "unpricedSections": unpriced.Zones})
+			return c.JSON(http.StatusUnprocessableEntity, unpricedResponse(unpriced))
 		case errors.Is(err, repository.ErrGAInZonePricing):
 			return c.JSON(http.StatusBadRequest, errorResponse(err.Error()))
 		case errors.Is(err, repository.ErrPlanHasNoSeats):
