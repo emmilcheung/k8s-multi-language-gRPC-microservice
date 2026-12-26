@@ -206,48 +206,39 @@ func (r *PlanRepo) ListByTicket(ctx context.Context, ticketID, organizerID strin
 	return plans, rows.Err()
 }
 
-// Activate transitions a seating plan from draft or inactive to active.
-// Validates that at least one section exists.
-// Returns ErrPlanHasNoSections if no sections exist.
-// Returns ErrPlanAlreadyActive if already active.
-// Returns ErrVersionConflict on optimistic concurrency failure.
+// Activate puts a draft or inactive plan on sale. The plan row stays locked
+// from the check to the status change, so no zone edit can slip between them.
+// The refusals are the errors of repository.CheckActivation.
 func (r *PlanRepo) Activate(ctx context.Context, planID string, expectedVersion int) error {
-	// First validate activation preconditions.
-	p, err := r.FindByID(ctx, planID)
-	if err != nil {
-		return err
-	}
+	return inTx(ctx, r.pool, func(ctx context.Context, tx pgx.Tx) error {
+		p, err := lockPlan(ctx, tx, planID)
+		if err != nil {
+			return err
+		}
+		if p.status == repository.PlanStatusActive {
+			return repository.ErrPlanAlreadyActive
+		}
+		zones, err := listSections(ctx, tx, planID)
+		if err != nil {
+			return err
+		}
+		if err := repository.CheckActivation(p.pricingMode, zones); err != nil {
+			return err
+		}
 
-	if p.Status == repository.PlanStatusActive {
-		return repository.ErrPlanAlreadyActive
-	}
-
-	// Check at least one section exists.
-	var sectionCount int
-	const countQ = `SELECT COUNT(*) FROM sections WHERE plan_id = $1`
-	if err := conn(ctx, r.pool).QueryRow(ctx, countQ, planID).Scan(&sectionCount); err != nil {
-		return err
-	}
-	if sectionCount == 0 {
-		return repository.ErrPlanHasNoSections
-	}
-
-	// Attempt activation with optimistic concurrency check.
-	const q = `
-		UPDATE seating_plans
-		SET status = 'active', updated_at = now()
-		WHERE id = $1 AND version = $2 AND status IN ('draft', 'inactive')
-		RETURNING id`
-
-	var id string
-	err = conn(ctx, r.pool).QueryRow(ctx, q, planID, expectedVersion).Scan(&id)
-	if err != nil {
+		// Attempt activation with optimistic concurrency check.
+		const q = `
+			UPDATE seating_plans
+			SET status = 'active', updated_at = now()
+			WHERE id = $1 AND version = $2 AND status IN ('draft', 'inactive')
+			RETURNING id`
+		var id string
+		err = tx.QueryRow(ctx, q, planID, expectedVersion).Scan(&id)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return repository.ErrVersionConflict
 		}
 		return err
-	}
-	return nil
+	})
 }
 
 // Deactivate transitions an active seating plan to inactive status.
