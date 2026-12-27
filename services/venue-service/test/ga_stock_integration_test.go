@@ -65,3 +65,63 @@ func TestGAAssignment(t *testing.T) {
 	require.NoError(t, err)
 	require.ElementsMatch(t, rest.Seats, buy.Seats)
 }
+
+func TestGAPricedZones(t *testing.T) {
+	f := newZoneFixture(t, startBackfillPool(t))
+	ctx := context.Background()
+	p := autoPlan(f, "section")
+	sizes := []int{13, 27, 41}
+	zones := make([]string, len(sizes))
+	for i, n := range sizes {
+		zones[i] = f.zone(p.ID, fmt.Sprintf(standing, fmt.Sprintf("Floor %d", i), n, 21+i))
+	}
+	f.expect(200, "POST", p.ID+"/activate", "")
+	servers := []*grpcserver.VenueGrpcServer{}
+	for range 2 {
+		servers = append(servers, grpcserver.NewVenueGrpcServer(pgrepo.NewReservationRepo(f.pool), f.sections, f.plans, &stubTicketClient{}, zap.NewNop()))
+	}
+	type result struct {
+		z   int
+		res *venuev1.AutoAssignAndReserveResponse
+		err error
+	}
+	out := make(chan result, len(zones)*60)
+	start := make(chan struct{})
+	for z := range zones {
+		for i := range 60 {
+			go func() {
+				<-start
+				res, err := servers[i%2].AutoAssignAndReserve(ctx, gaRequest(p, zones[z], 1))
+				out <- result{z, res, err}
+			}()
+		}
+	}
+	close(start)
+	sold := make([]int, len(zones))
+	seen := map[string]bool{}
+	for range len(zones) * 60 {
+		r := <-out
+		require.NoError(t, r.err)
+		if !r.res.Success {
+			continue
+		}
+		require.Len(t, r.res.Seats, 1)
+		s := r.res.Seats[0]
+		require.Equal(t, zones[r.z], s.SectionId)
+		require.Equal(t, fmt.Sprintf("%d.00", 21+r.z), s.Price)
+		require.False(t, seen[s.SeatId])
+		seen[s.SeatId] = true
+		sold[r.z]++
+	}
+	require.Equal(t, sizes, sold)
+	mixed := autoPlan(f, "section")
+	f.zone(mixed.ID, fmt.Sprintf(standing, "Floor", 2, 10))
+	z := f.zone(mixed.ID, fmt.Sprintf(seated, "Balcony", 1, 8))
+	f.expect(422, "POST", mixed.ID+"/activate", "")
+	f.expect(200, "PATCH", mixed.ID+"/sections/"+z, `{"price":"33"}`)
+	require.Empty(t, f.activateGraphQL(mixed.ID)["errors"])
+	res, err := servers[0].AutoAssignAndReserve(ctx, gaRequest(mixed, z, 2))
+	require.NoError(t, err)
+	require.Len(t, res.Seats, 2)
+	require.ElementsMatch(t, []string{"R1S4", "R1S5"}, []string{res.Seats[0].SeatLabel, res.Seats[1].SeatLabel})
+}

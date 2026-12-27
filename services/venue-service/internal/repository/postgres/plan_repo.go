@@ -210,7 +210,7 @@ func (r *PlanRepo) ListByTicket(ctx context.Context, ticketID, organizerID strin
 
 // Activate puts a draft or inactive plan on sale. The plan row stays locked
 // from the check to the status change, so no zone edit can slip between them.
-// The refusals are the errors of repository.CheckActivation.
+// The refusals are the errors of repository.CheckPlanActivation.
 func (r *PlanRepo) Activate(ctx context.Context, planID string, expectedVersion int) error {
 	return inTx(ctx, r.pool, func(ctx context.Context, tx pgx.Tx) error {
 		p, err := lockPlan(ctx, tx, planID)
@@ -233,7 +233,7 @@ func (r *PlanRepo) Activate(ctx context.Context, planID string, expectedVersion 
 		if err != nil {
 			return err
 		}
-		if err := repository.CheckActivation(p.status, p.pricingMode, zones); err != nil {
+		if err := repository.CheckPlanActivation(p.status, p.pricingMode, p.assignmentMode, zones); err != nil {
 			return err
 		}
 
