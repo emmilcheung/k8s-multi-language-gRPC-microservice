@@ -70,18 +70,7 @@ export function passesStillIssuing(
   return Math.max(orderedPassCount(order) - held.issuedCount, 0);
 }
 
-export function seatLabelFor(order: Order | null, held: HeldPass): string | undefined {
-  return order?.seats?.find((seat) => seat.seatId.toLowerCase() === held.seatId?.toLowerCase())?.seatLabel;
-}
-
-/** Row and seat for the pass card. Venue seats are labelled like "R1S5". */
-export function seatParts(label: string | undefined): [row: string, seat: string] {
-  if (!label) return ["—", "—"];
-  const venue = /^R(\d+)S(\d+)$/.exec(label);
-  if (venue) return [venue[1]!, venue[2]!];
-  const [row = "—", seat = "—"] = label.split("-");
-  return [row, seat];
-}
+export { seatParts } from "@/lib/seat-label";
 
 export function passName(held: HeldPass): string {
   return `Pass ${String(held.number).padStart(2, "0")}`;

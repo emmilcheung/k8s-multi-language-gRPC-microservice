@@ -1,3 +1,4 @@
+import { loadSeatNames } from "@/lib/seat-names";
 import { cookies } from "next/headers";
 import { notFound, redirect } from "next/navigation";
 import Link from "next/link";
@@ -10,7 +11,6 @@ import {
   passesStillIssuing,
   passName,
   sameId,
-  seatLabelFor,
   type HeldPass,
 } from "@/lib/admission-passes";
 import { buttonVariants } from "@/components/ui/button-variants";
@@ -128,7 +128,10 @@ export default async function TransferPage({ params, searchParams }: Props) {
       ? held.passes[0]
       : undefined;
   const requestedGone = Boolean(requestedPassId) && !requested;
-  const selectedSeat = selected ? seatLabelFor(order, selected) : undefined;
+  const nameFor = order.seats?.length
+    ? await loadSeatNames(order.ticket.id, order.seats, cookieStore.toString())
+    : null;
+  const selectedSeat = nameFor?.(selected?.seatId);
 
   return (
     <div className="mx-auto flex max-w-6xl flex-col gap-6">
@@ -164,7 +167,7 @@ export default async function TransferPage({ params, searchParams }: Props) {
             <ul className="flex flex-col gap-2 px-5 py-4">
               {held.passes.map((entry) => {
                 const isSelected = entry.pass.id === selected?.pass.id;
-                const seat = seatLabelFor(order, entry);
+                const seat = nameFor?.(entry.seatId);
                 return (
                   <li key={entry.pass.id}>
                     <Link
@@ -181,7 +184,7 @@ export default async function TransferPage({ params, searchParams }: Props) {
                       <span className="min-w-0 flex-1">
                         <span className="block text-sm font-medium text-ink">
                           {passName(entry)}
-                          {seat ? ` · Seat ${seat}` : ""}
+                          {seat ? ` · ${seat.name}` : ""}
                         </span>
                         <span className="block text-xs text-mute">
                           Code ending {entry.pass.id.slice(-4)}
@@ -218,7 +221,7 @@ export default async function TransferPage({ params, searchParams }: Props) {
             <p className="text-sm font-medium text-ink">{order.ticket.title}</p>
             <p className="mt-1 text-xs text-mute">
               {selected
-                ? `${passName(selected)}${selectedSeat ? ` · Seat ${selectedSeat}` : ""} · 1 admission`
+                ? `${passName(selected)}${selectedSeat ? ` · ${selectedSeat.name}` : ""} · 1 admission`
                 : "1 admission"}
             </p>
           </div>

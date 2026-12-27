@@ -101,3 +101,25 @@ describe("Order admission entry point", () => {
     expect(serverApiMock).not.toHaveBeenCalled();
   });
 });
+
+it("lists purchased seats in numeric order with the matching section", async () => {
+  cookieStoreMock.get.mockReturnValue({ value: "buyer" });
+  orderQueryMock.mockResolvedValueOnce({
+    data: {
+      order: {
+        id: "order-3", status: "COMPLETE", quantity: 2,
+        ticket: { id: "ticket-1", title: "Show", price: "10.00" },
+        seats: ["R10S1", "R2S1"].map((label) => ({
+          seatId: label, seatLabel: label, sectionId: "floor", price: "10.00",
+        })),
+      },
+    },
+  }).mockResolvedValueOnce({
+    data: { ticket: { seatingPlan: { sections: [{ id: "floor", name: "Floor" }] } } },
+  });
+
+  const { default: OrderDetailPage } = await import("@/app/orders/[orderId]/page");
+  render(await OrderDetailPage({ params: Promise.resolve({ orderId: "order-3" }) }));
+  expect(screen.getAllByText(/^R\d+S1$/).map((node) => node.textContent)).toEqual(["R2S1", "R10S1"]);
+  expect(screen.getByText("Floor · Row 2 · Seat 1")).toBeInTheDocument();
+});

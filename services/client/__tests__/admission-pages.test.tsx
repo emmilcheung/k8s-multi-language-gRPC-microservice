@@ -34,7 +34,7 @@ function order(overrides: Record<string, unknown> = {}) {
 function held(number: number, overrides: Record<string, unknown> = {}) {
   return {
     number,
-    seatId: null,
+    seatId: null as string | null,
     pass: {
       id: `cred-${number}`,
       ticketId: "ticket-1",
@@ -381,4 +381,45 @@ describe("an address typed in capitals", () => {
     expect(screen.queryByRole("alert")).not.toBeInTheDocument();
     expect(screen.getByRole("link", { current: true })).toHaveTextContent("Pass 02");
   });
+});
+
+it("looks up the stored ticket and links back to it from a capitalized admission URL", async () => {
+  lookup(passes([held(1)]));
+  executeQueryMock.mockImplementation(async (_, { id }) => ({
+    ticket: id === "ticket-1" ? {
+      event: { title: "Summer Show", venueName: "Concert Hall", startsAt: "2027-06-12T10:00:00Z" },
+    } : null,
+  }));
+  await admission({}, "TICKET-1");
+  expect(screen.getByRole("link", { name: "Back to ticket" })).toHaveAttribute("href", "/tickets/ticket-1");
+  expect(screen.getByRole("heading", { name: "Summer Show", level: 1 })).toBeInTheDocument();
+  expect(screen.getByText("Concert Hall")).toBeInTheDocument();
+  expect(screen.getAllByText(/Jun/).length).toBeGreaterThan(0);
+});
+
+it("uses the held seat ID to find a transferred seat without access to the order", async () => {
+  lookup(passes([{ ...held(1), seatId: "SEAT-2" }]));
+  executeQueryMock.mockResolvedValueOnce({ ticket: { title: "Concert" } }).mockResolvedValueOnce({
+    ticket: { seatingPlan: { sections: [
+      { id: "stage", name: "Stage", seats: [{ id: "seat-1", label: "R2S1" }] },
+      { id: "box", name: "Box", seats: [{ id: "seat-2", label: "R2S1" }] },
+    ] } },
+  });
+  await admission({});
+  expect(screen.getByText("Pass 01 · Box · Seat R2S1")).toBeInTheDocument();
+  expect(screen.getByText("Box")).toBeInTheDocument();
+  expect(serverApiMock).not.toHaveBeenCalled();
+});
+
+it("keeps the purchased label and code if the venue lookup fails", async () => {
+  serverApiMock.mockResolvedValue(order({
+    seats: [{ seatId: "seat-a", sectionId: "floor", seatLabel: "AA12" }],
+  }));
+  lookup(passes([{ ...held(1), seatId: "seat-a" }]));
+  executeQueryMock.mockResolvedValueOnce({ ticket: null }).mockRejectedValueOnce(new Error("venue unavailable"));
+  await admission();
+  expect(screen.getByText("Pass 01 · Seat AA12")).toBeInTheDocument();
+  expect(screen.getByText("AA")).toBeInTheDocument();
+  expect(screen.getByText("12")).toBeInTheDocument();
+  expect(qrToken()).toBe("token-1");
 });

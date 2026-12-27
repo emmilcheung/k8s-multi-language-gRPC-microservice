@@ -1,0 +1,14 @@
+query TicketSeatNames($id: ID!, $includeSeats: Boolean!) {
+  ticket(id: $id) {
+    seatingPlan {
+      sections {
+        id
+        name
+        seats @include(if: $includeSeats) {
+          id
+          label
+        }
+      }
+    }
+  }
+}
