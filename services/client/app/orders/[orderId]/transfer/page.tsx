@@ -1,4 +1,4 @@
-import { loadSeatNames } from "@/lib/seat-names";
+import { loadSeatNames, passesBySeat } from "@/lib/seat-names";
 import { cookies } from "next/headers";
 import { notFound, redirect } from "next/navigation";
 import Link from "next/link";
@@ -165,7 +165,7 @@ export default async function TransferPage({ params, searchParams }: Props) {
               <h2 className="text-sm font-semibold text-ink">Which pass are you sending?</h2>
             </div>
             <ul className="flex flex-col gap-2 px-5 py-4">
-              {held.passes.map((entry) => {
+              {passesBySeat(held.passes, nameFor).map((entry) => {
                 const isSelected = entry.pass.id === selected?.pass.id;
                 const seat = nameFor?.(entry.seatId);
                 return (

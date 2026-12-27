@@ -399,13 +399,14 @@ it("looks up the stored ticket and links back to it from a capitalized admission
 
 it("uses the held seat ID to find a transferred seat without access to the order", async () => {
   lookup(passes([{ ...held(1), seatId: "SEAT-2" }]));
-  executeQueryMock.mockResolvedValueOnce({ ticket: { title: "Concert" } }).mockResolvedValueOnce({
+  executeQueryMock.mockResolvedValueOnce({ ticket: { title: "Concert" } }).mockImplementationOnce(async (_, { includeSeats }) => ({
     ticket: { seatingPlan: { sections: [
-      { id: "stage", name: "Stage", seats: [{ id: "seat-1", label: "R2S1" }] },
-      { id: "box", name: "Box", seats: [{ id: "seat-2", label: "R2S1" }] },
+      { id: "stage", name: "Stage", seats: includeSeats ? [{ id: "seat-1", label: "R2S1" }] : undefined },
+      { id: "box", name: "Box", seats: includeSeats ? [{ id: "seat-2", label: "R2S1" }] : undefined },
     ] } },
-  });
+  }));
   await admission({});
+  expect(executeQueryMock.mock.calls[2][1]).toEqual({ id: "ticket-1", includeSeats: true });
   expect(screen.getByText("Pass 01 · Box · Seat R2S1")).toBeInTheDocument();
   expect(screen.getByText("Box")).toBeInTheDocument();
   expect(serverApiMock).not.toHaveBeenCalled();
@@ -422,4 +423,49 @@ it("keeps the purchased label and code if the venue lookup fails", async () => {
   expect(screen.getByText("AA")).toBeInTheDocument();
   expect(screen.getByText("12")).toBeInTheDocument();
   expect(qrToken()).toBe("token-1");
+});
+
+it.each(["admission", "transfer"] as const)("orders %s links by section, row and seat without changing selection", async (page) => {
+  const seats = ["R10S1", "R2S10", "R2S2", "R12S1"].map((seatLabel, i) => ({
+    seatLabel, seatId: `seat-${i}`, sectionId: i === 3 ? "a" : "b",
+  }));
+  serverApiMock.mockResolvedValue(order({ quantity: 4, seats }));
+  lookup(passes(seats.map(({ seatId }, i) => ({ ...held(i + 1), seatId }))));
+  executeQueryMock.mockResolvedValue({ ticket: { seatingPlan: { sections: [
+    { id: "a", name: "Balcony" }, { id: "b", name: "Floor" },
+  ] } } });
+  if (page === "admission") {
+    await admission();
+    expect(qrToken()).toBe("token-1");
+  } else {
+    await transfer();
+    expect(screen.queryByLabelText(/their email/i)).not.toBeInTheDocument();
+  }
+  const items = screen.getAllByText(/^Pass \d+ · /);
+  expect(items.map(item => item.textContent)).toEqual([
+    "Pass 04 · Balcony · Seat R12S1", "Pass 03 · Floor · Seat R2S2",
+    "Pass 02 · Floor · Seat R2S10", "Pass 01 · Floor · Seat R10S1",
+  ]);
+  for (const [index, number] of [4, 3, 2, 1].entries()) {
+    const target = page === "admission" ? "/tickets/ticket-1/admission?orderId=order-1&" : "/orders/order-1/transfer?";
+    expect(items[index].closest("li")?.querySelector("a")).toHaveAttribute("href", `${target}pass=cred-${number}`);
+  }
+});
+
+it("sorts purchased seats even when section names are unavailable", async () => {
+  const seats = ["R10S1", "R2S1"].map(seatLabel => ({ seatId: seatLabel, sectionId: "box", seatLabel }));
+  serverApiMock.mockResolvedValue(order({ seats }));
+  lookup(passes(seats.map(({ seatId }, i) => ({ ...held(i + 1), seatId }))));
+  executeQueryMock.mockRejectedValueOnce(new Error("venue unavailable"));
+  await transfer({ pass: "cred-1" });
+  expect(screen.getAllByRole("link", { name: /Pass 0/ })[0]).toHaveTextContent("Pass 02 · Seat R2S1");
+  expect(document.querySelector('input[name="credentialId"]')).toHaveValue("cred-1");
+});
+
+it("keeps received passes in issuance order and opens the first QR if the plan is unavailable", async () => {
+  lookup(passes([{ ...held(2), seatId: "b" }, { ...held(1), seatId: "a" }]));
+  executeQueryMock.mockResolvedValueOnce({ ticket: null }).mockRejectedValueOnce(new Error("venue unavailable"));
+  await admission({});
+  expect(screen.getAllByRole("link", { name: /^Show Pass/ })[0]).toHaveAccessibleName("Show Pass 02");
+  expect(qrToken()).toBe("token-2");
 });

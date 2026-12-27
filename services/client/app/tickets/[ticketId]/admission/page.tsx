@@ -15,7 +15,7 @@ import {
   sameId,
   seatParts,
 } from "@/lib/admission-passes";
-import { loadSeatNames } from "@/lib/seat-names";
+import { loadSeatNames, passesBySeat } from "@/lib/seat-names";
 import { PassCard } from "@/components/system";
 import { Badge } from "@/components/ui/badge";
 import { Card, CardContent } from "@/components/ui/card";
@@ -169,7 +169,11 @@ export default async function AdmissionPage({ params, searchParams }: Props) {
   // A pass named in the address is that pass or none: another code shown in its
   // place could be handed to the wrong person or used up by mistake.
   const requested = held.passes.find((entry) => sameId(entry.pass.id, requestedPassId));
+  const seatNamesFor = (id: string) => held.passes.some((entry) => entry.seatId)
+    ? loadSeatNames(id, order?.seats, cookie)
+    : null;
   if (requestedPassId && !requested) {
+    const nameFor = await seatNamesFor(held.passes[0].pass.ticketId);
     return (
       <PassNotice
         title="That pass is no longer in your account"
@@ -177,7 +181,7 @@ export default async function AdmissionPage({ params, searchParams }: Props) {
         orderId={order?.id}
       >
         <ul className="flex flex-col gap-2">
-          {held.passes.map((entry) => (
+          {passesBySeat(held.passes, nameFor).map((entry) => (
             <li key={entry.pass.id}>
               <Link href={passHref(entry.pass.id)} className={buttonVariants({ variant: "outline", size: "sm" })}>
                 Show {passName(entry)}
@@ -218,9 +222,7 @@ export default async function AdmissionPage({ params, searchParams }: Props) {
 
   const [ticketData, nameFor] = await Promise.all([
     executeQuery(TicketDetailDocument, { id: pass.ticketId }, { cookie }).catch(() => null),
-    held.passes.some((entry) => entry.seatId)
-      ? loadSeatNames(pass.ticketId, order?.seats, cookie)
-      : null,
+    seatNamesFor(pass.ticketId),
   ]);
 
   const ticket = ticketData?.ticket;
@@ -364,7 +366,7 @@ export default async function AdmissionPage({ params, searchParams }: Props) {
               ) : null}
 
               <ul className="flex flex-col gap-2">
-                {held.passes.map((entry) => {
+                {passesBySeat(held.passes, nameFor).map((entry) => {
                   const name = passName(entry);
                   const isOpen = entry.pass.id === selected.pass.id;
                   const seat = nameFor?.(entry.seatId);
