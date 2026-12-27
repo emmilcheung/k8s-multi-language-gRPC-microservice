@@ -125,3 +125,73 @@ func TestGAPricedZones(t *testing.T) {
 	require.Len(t, res.Seats, 2)
 	require.ElementsMatch(t, []string{"R1S4", "R1S5"}, []string{res.Seats[0].SeatLabel, res.Seats[1].SeatLabel})
 }
+
+func TestGALiveCapacity(t *testing.T) {
+	f := newZoneFixture(t, startBackfillPool(t))
+	ctx := context.Background()
+	p := autoPlan(f, "section")
+	main := f.zone(p.ID, fmt.Sprintf(standing, "Floor", 12, 25))
+	f.expect(200, "POST", p.ID+"/activate", "")
+	f.expect(422, "POST", p.ID+"/sections", `{"name":"No price","type":"ga","columnCount":3}`)
+	repo := pgrepo.NewReservationRepo(f.pool)
+	srv := grpcserver.NewVenueGrpcServer(repo, f.sections, f.plans, &stubTicketClient{}, zap.NewNop())
+	path := p.ID + "/sections/" + main
+	buy := func(q int32) *venuev1.AutoAssignAndReserveResponse {
+		res, err := srv.AutoAssignAndReserve(ctx, gaRequest(p, main, q))
+		require.NoError(t, err)
+		require.True(t, res.Success)
+		return res
+	}
+	sold := buy(2)
+	require.NoError(t, repo.FinalizeReservation(ctx, sold.ReservationId, uuid.NewString()))
+	pending := buy(2)
+	free, err := f.sections.GetAvailableSeatsInSection(ctx, main)
+	require.NoError(t, err)
+	require.NoError(t, f.sections.HoldSeats(ctx, p.ID, []string{free[0].ID}, uuid.NewString(), time.Now().Add(time.Hour), 0))
+	f.expect(409, "PATCH", path, `{"price":"24"}`)
+	shrink := f.expect(200, "PATCH", path, `{"columnCount":2}`)
+	require.EqualValues(t, 5, shrink["columnCount"])
+	require.Len(t, shrink["skipped"], 3)
+	require.Equal(t, 7, f.count("SELECT count(*) FROM seats WHERE section_id=$1 AND status='BLOCKED'", main))
+	require.Equal(t, 2, f.count("SELECT count(*) FROM seats WHERE section_id=$1 AND status='SOLD'", main))
+	require.NoError(t, repo.ReleaseReservation(ctx, pending.ReservationId, "CANCELLED"))
+	buy(2)
+	f.expect(200, "PATCH", path, `{"columnCount":8}`)
+	require.Equal(t, 12, f.seats(main))
+	buy(3)
+	f.expect(200, "PATCH", path, `{"columnCount":16}`)
+	require.Equal(t, 16, f.seats(main))
+	require.Equal(t, "25.00", f.price(main))
+	// Keep enough free places for this purchase whichever transaction wins.
+	for _, step := range []struct {
+		target int
+		add    bool
+	}{{16, true}, {20, false}, {14, false}} {
+		ready := make(chan struct{})
+		done := make(chan error, 1)
+		go func() {
+			close(ready)
+			res, err := srv.AutoAssignAndReserve(ctx, gaRequest(p, main, 1))
+			if err == nil && (!res.Success || len(res.Seats) != 1 || res.Seats[0].Price != "25.00") {
+				err = fmt.Errorf("unexpected purchase: %v", res)
+			}
+			done <- err
+		}()
+		<-ready
+		if step.add {
+			other := f.zone(p.ID, fmt.Sprintf(standing, "Rear", 3, 10))
+			res, err := srv.AutoAssignAndReserve(ctx, gaRequest(p, other, 3))
+			require.NoError(t, err)
+			require.Len(t, res.Seats, 3)
+			require.Equal(t, "10.00", res.Seats[0].Price)
+		} else {
+			f.expect(200, "PATCH", path, fmt.Sprintf(`{"columnCount":%d}`, step.target))
+		}
+		require.NoError(t, <-done)
+		require.Equal(t, step.target, f.count("SELECT count(*) FROM seats WHERE section_id=$1 AND status!='BLOCKED'", main))
+	}
+	buy(3)
+	empty, err := srv.AutoAssignAndReserve(ctx, gaRequest(p, main, 1))
+	require.NoError(t, err)
+	require.False(t, empty.Success)
+}

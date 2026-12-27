@@ -110,7 +110,7 @@ func (p lockedPlan) allowGrowth(z *repository.Section, hasPrice bool) error {
 	if p.status == repository.PlanStatusDraft {
 		return nil
 	}
-	if z.Type != repository.SectionTypeSeated {
+	if z.Type == repository.SectionTypeGA && (p.assignmentMode != "auto" || p.pricingMode == "seat") {
 		return repository.ErrLiveGA
 	}
 	if p.pricingMode == "section" && !hasPrice {
@@ -122,8 +122,11 @@ func (p lockedPlan) allowGrowth(z *repository.Section, hasPrice bool) error {
 // Keep the physical grid and every existing id. Include the new strip in
 // the reduction if one dimension grows while the other shrinks.
 func resizeLive(ctx context.Context, tx pgx.Tx, p lockedPlan, old, next *repository.Section) ([]repository.ZoneSeat, error) {
-	if old.Type != repository.SectionTypeSeated {
-		return nil, repository.ErrLiveGA
+	if old.Type == repository.SectionTypeGA {
+		if err := p.allowGrowth(old, old.PriceTierID != ""); err != nil {
+			return nil, err
+		}
+		return resizeStanding(ctx, tx, next)
 	}
 	rows, cols := next.RowCount, next.ColumnCount
 	next.RowCount = max(old.RowCount, rows)
@@ -153,6 +156,59 @@ func resizeLive(ctx context.Context, tx pgx.Tx, p lockedPlan, old, next *reposit
 	}
 	result, err := changeSeats(ctx, tx, old, ids, false, true)
 	return result.Skipped, err
+}
+
+// Standing capacity is a headcount. Keep the physical places and their history,
+// reopening blocked ones before adding new labels. The plan lock serializes
+// edits and purchases, and the row locks protect against concurrent releases.
+func resizeStanding(ctx context.Context, tx pgx.Tx, zone *repository.Section) ([]repository.ZoneSeat, error) {
+	rows, err := tx.Query(ctx, `SELECT id,seat_label,row_label,column_number,status FROM seats
+        WHERE section_id=$1 AND plan_id=$2 ORDER BY id FOR UPDATE`, zone.ID, zone.PlanID)
+	if err != nil {
+		return nil, err
+	}
+	places, err := pgx.CollectRows(rows, pgx.RowToStructByPos[repository.ZoneSeat])
+	if err != nil {
+		return nil, err
+	}
+	slices.SortFunc(places, func(a, b repository.ZoneSeat) int { return cmp.Compare(a.ColumnNumber, b.ColumnNumber) })
+	var free, closed []string
+	var protected []repository.ZoneSeat
+	for _, place := range places {
+		switch place.Status {
+		case repository.SeatStatusAvailable:
+			free = append(free, place.ID)
+		case repository.SeatStatusBlocked:
+			closed = append(closed, place.ID)
+		default:
+			protected = append(protected, place)
+		}
+	}
+	// A request below the protected count succeeds only as far as is safe.
+	var skipped []repository.ZoneSeat
+	if zone.ColumnCount < len(protected) {
+		skipped = protected[zone.ColumnCount:]
+		zone.ColumnCount = len(protected)
+	}
+	target := zone.ColumnCount - len(protected)
+	if target < len(free) {
+		_, err = tx.Exec(ctx, `UPDATE seats SET status='BLOCKED', version=version+1, updated_at=now() WHERE id=ANY($1)`, free[target:])
+	} else if target > len(free) {
+		reopen := min(target-len(free), len(closed))
+		if reopen > 0 {
+			if _, err = tx.Exec(ctx, `UPDATE seats SET status='AVAILABLE', version=version+1, updated_at=now() WHERE id=ANY($1)`, closed[:reopen]); err != nil {
+				return nil, err
+			}
+		}
+		if extra := target - len(free) - reopen; extra > 0 {
+			last := 0
+			if len(places) > 0 {
+				last = places[len(places)-1].ColumnNumber
+			}
+			err = extendSeats(ctx, tx, zone.ID, zone.PlanID, string(zone.Type), zone.PriceTierID, 1, last+extra, 0, last)
+		}
+	}
+	return skipped, err
 }
 
 // A live hold protects the seat itself but does not prevent a move.

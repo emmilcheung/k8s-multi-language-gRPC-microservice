@@ -80,7 +80,7 @@ func extendSeats(ctx context.Context, db querier, sectionID, planID, sectionType
 			}
 		}
 	case string(repository.SectionTypeGA):
-		for i := 1; i <= columnCount; i++ {
+		for i := existingColumns + 1; i <= columnCount; i++ {
 			label := fmt.Sprintf("GA%d", i)
 			batch.Queue(q, sectionID, planID, label, "GA", i, priceTierID, "{}")
 		}

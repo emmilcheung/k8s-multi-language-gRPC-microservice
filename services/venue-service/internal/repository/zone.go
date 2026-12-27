@@ -17,7 +17,7 @@ var (
 	ErrZonePositionLocked = errors.New("a zone with sold or reserved seats cannot be renamed or moved")
 	ErrZoneNeedsPrice     = errors.New("new zones need a price on this plan")
 	ErrSeatSelection      = errors.New("select seats from this zone only")
-	ErrLiveGA             = errors.New("only seated zones can be added or resized after sales open")
+	ErrLiveGA             = errors.New("standing zones require automatic assignment and event or zone pricing after sales open")
 	// ErrZoneInUse is returned when a zone has held, reserved or sold seats, so
 	// it must stay as it is.
 	ErrZoneInUse = errors.New("zone has held, reserved or sold seats and cannot be changed")
