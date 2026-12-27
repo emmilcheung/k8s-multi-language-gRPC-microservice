@@ -44,26 +44,15 @@ import { MobileActionBar } from "@/components/mobile-action-bar";
 import { SeatGrid } from "@/components/system/seat-grid";
 import { HoldTimerRibbon } from "@/components/system/hold-timer";
 
-// ─── helpers ──────────────────────────────────────────────────────────────────
-
-/** Parse seat label (e.g., "G12" or "G-12") into { row, number } for SeatGrid. */
-function parseSeatLabel(label: string): { row: string; number: number } {
-  // Remove hyphens and try to split row from number
-  const normalized = label.replace(/-/g, "");
-  const match = normalized.match(/^([A-Za-z]+)(\d+)$/);
-  if (match) {
-    const [, row, numberStr] = match;
-    const number = parseInt(numberStr, 10);
-    return { row, number: isNaN(number) ? 0 : number };
-  }
-  return { row: "", number: 0 };
-}
-
 // ─── types ────────────────────────────────────────────────────────────────────
+
+type SeatEntry = { status: SeatStatus; sectionId: string; label: string };
 
 interface SeatCell {
   id: string;
   label: string;
+  row: string;
+  number: number;
   status: SeatStatus;
 }
 
@@ -91,13 +80,14 @@ export function SeatMapClient({ ticketId, planId, plan, basePrice, priceTiers = 
   const loadError = availError ? "Could not load seat availability. Please refresh." : null;
 
   // Flat seatId → { status, sectionId } map built from the GraphQL response.
-  const seatMap = useMemo<Record<string, { status: SeatStatus; sectionId: string }>>(() => {
-    const map: Record<string, { status: SeatStatus; sectionId: string }> = {};
+  const seatMap = useMemo<Record<string, SeatEntry>>(() => {
+    const map: Record<string, SeatEntry> = {};
     for (const section of availData?.seatingPlan?.sections ?? []) {
       for (const seat of section.seats) {
         map[seat.id] = {
           status: seat.status.toLowerCase() as SeatStatus,
           sectionId: section.id,
+          label: seat.label,
         };
       }
     }
@@ -167,6 +157,7 @@ export function SeatMapClient({ ticketId, planId, plan, basePrice, priceTiers = 
   // ── seat selection helpers ────────────────────────────────────────────────
 
   const seatStatus = (seatId: string): SeatStatus => {
+    if (seatMap[seatId]?.status === "blocked") return "blocked";
     if (heldIds.has(seatId)) return "held"; // held by the current user
     return seatMap[seatId]?.status ?? "available";
   };
@@ -284,10 +275,12 @@ export function SeatMapClient({ ticketId, planId, plan, basePrice, priceTiers = 
       for (let s = 0; s < columnCount; s++) {
         const idx = r * columnCount + s;
         if (idx >= relevantSeats.length) break;
-        const [id, entry] = relevantSeats[idx] as [string, { status: SeatStatus; sectionId: string }];
+        const [id, entry] = relevantSeats[idx];
         row.push({
           id,
-          label: isGA ? `GA${idx + 1}` : `${String.fromCharCode(65 + r)}${s + 1}`,
+          label: entry.label,
+          row: isGA ? "GA" : String.fromCharCode(65 + r),
+          number: s + 1,
           status: entry.status,
         });
       }
@@ -298,18 +291,12 @@ export function SeatMapClient({ ticketId, planId, plan, basePrice, priceTiers = 
 
   const grid = buildGrid();
 
-  // Build a flat seatId → label map for the sidebar display.
-  const seatLabelMap = useMemo<Record<string, string>>(() => {
-    const map: Record<string, string> = {};
-    grid.forEach((row) => row.forEach((cell) => { map[cell.id] = cell.label; }));
-    return map;
-  }, [grid]);
-
   // Build sectionId → price string map from price tiers.
   const sectionPriceMap = useMemo<Record<string, string>>(() => {
     const map: Record<string, string> = {};
     for (const section of sections) {
-      if (section.priceTierId) {
+      if (section.price != null) map[section.id] = section.price;
+      else if (section.priceTierId) {
         const tier = priceTiers.find((t) => t.id === section.priceTierId);
         if (tier) map[section.id] = tier.price;
       }
@@ -409,6 +396,10 @@ export function SeatMapClient({ ticketId, planId, plan, basePrice, priceTiers = 
                 Sold
               </span>
               <span className="flex items-center gap-1.5">
+                <span className="w-3 h-3 rounded-sm bg-slate-200 text-slate-600 text-center leading-3">×</span>
+                Blocked
+              </span>
+              <span className="flex items-center gap-1.5">
                 <span className="w-3 h-3 rounded-sm bg-accent border border-accent" />
                 Selected
               </span>
@@ -460,6 +451,7 @@ export function SeatMapClient({ ticketId, planId, plan, basePrice, priceTiers = 
               <SeatGrid
                 seats={grid.flat().map((seat) => {
                   // Determine the displayed status:
+                  // Blocked seats always win over stale selections.
                   // 1. If selected by current user → "selected"
                   // 2. If held by current user (server-side) → "selected" (they own it)
                   // 3. If held by someone else or sold → "held" or "sold"
@@ -468,18 +460,22 @@ export function SeatMapClient({ ticketId, planId, plan, basePrice, priceTiers = 
                   const isHeld = heldIds.has(seat.id);
                   const serverStatus = seatStatus(seat.id);
 
-                  let displayStatus: "available" | "selected" | "held" | "sold" = "available";
-                  if (isSelected || isHeld) {
+                  let displayStatus: "available" | "selected" | "held" | "sold" | "blocked" = "available";
+                  if (serverStatus === "blocked") {
+                    displayStatus = "blocked";
+                  } else if (isSelected || isHeld) {
                     displayStatus = "selected";
                   } else if (serverStatus === "held" || serverStatus === "reserved") {
                     displayStatus = "held";
-                  } else if (serverStatus === "sold" || serverStatus === "blocked") {
+                  } else if (serverStatus === "sold") {
                     displayStatus = "sold";
                   }
 
                   return {
                     id: seat.id,
-                    ...parseSeatLabel(seat.label),
+                    row: seat.row,
+                    number: seat.number,
+                    label: seat.label,
                     status: displayStatus,
                   };
                 })}
@@ -625,7 +621,7 @@ export function SeatMapClient({ ticketId, planId, plan, basePrice, priceTiers = 
                     <ul className="flex flex-col gap-1">
                       {selectedArray.map((id) => (
                         <li key={id} className="flex items-center justify-between text-xs">
-                          <span className="font-mono tabular-nums text-mute">{seatLabelMap[id] ?? id.slice(0, 8) + "…"}</span>
+                          <span className="font-mono tabular-nums text-mute">{seatMap[id]?.label ?? id.slice(0, 8) + "…"}</span>
                           <button
                             onClick={() => toggleSeat(id)}
                             className="text-mute hover:text-bad transition-colors"
@@ -701,10 +697,11 @@ export function SeatMapClient({ ticketId, planId, plan, basePrice, priceTiers = 
                     <span className="font-mono tabular-nums text-ink">{plan.maxSeatsPerOrder}</span>
                   </div>
                   {availData && (() => {
-                    const counts = { available: 0, held: 0, sold: 0 };
+                    const counts = { available: 0, held: 0, sold: 0, blocked: 0 };
                     for (const e of Object.values(seatMap)) {
                       if (e.status === "available") counts.available += 1;
-                      else if (e.status === "held") counts.held += 1;
+                      else if (e.status === "blocked") counts.blocked += 1;
+                      else if (e.status === "held" || e.status === "reserved") counts.held += 1;
                       else if (e.status === "sold") counts.sold += 1;
                     }
                     return (
@@ -716,6 +713,10 @@ export function SeatMapClient({ ticketId, planId, plan, basePrice, priceTiers = 
                         <div className="flex justify-between">
                           <span className="text-mute">On hold</span>
                           <span className="font-mono tabular-nums text-warn">{counts.held}</span>
+                        </div>
+                        <div className="flex justify-between">
+                          <span className="text-mute">Blocked</span>
+                          <span className="font-mono tabular-nums">{counts.blocked}</span>
                         </div>
                         <div className="flex justify-between">
                           <span className="text-mute">Sold</span>
@@ -739,11 +740,7 @@ export function SeatMapClient({ ticketId, planId, plan, basePrice, priceTiers = 
                   <div className="text-sm font-mono tabular-nums text-ink bg-subtle rounded-sm p-2 text-center">
                     {(() => {
                       const singleId = selectedArray[0];
-                      const label = seatLabelMap[singleId];
-                      if (!label) return singleId.slice(0, 8);
-                      // Format as "G·12"
-                      const parsed = parseSeatLabel(label);
-                      return parsed.row ? `${parsed.row}·${parsed.number}` : label;
+                      return seatMap[singleId]?.label ?? singleId.slice(0, 8);
                     })()}
                   </div>
                 </div>

@@ -24,11 +24,20 @@ import {
   type Zone,
   type Mode,
 } from "@/lib/draft-plan";
+import { ActivatePlanButton } from "./activate-plan-button";
+import { ZoneSeats } from "./zone-seats";
 import { DraftHall } from "./draft-hall";
 
 const selectStyle =
   "block w-full rounded-lg bg-subtle border border-line h-10 px-2 font-normal text-sm";
-export function DraftEditor(initial: Snapshot) {
+export function DraftEditor({
+  lifecycle,
+  children,
+  ...initial
+}: Snapshot & { lifecycle?: React.ReactNode; children?: React.ReactNode }) {
+  const published =
+    initial.plan.status === "active" || initial.plan.status === "inactive";
+  const [notice, setNotice] = useState("");
   const [saved, setSaved] = useState(initial);
   const [zones, setZones] = useState(() => restore(initial));
   const [mode, setMode] = useState<Mode>(initial.plan.pricingMode ?? "single");
@@ -40,6 +49,7 @@ export function DraftEditor(initial: Snapshot) {
   const price = useRef<HTMLInputElement>(null);
   const settled = useMemo(() => restore(saved), [saved]);
   const z = zones[index];
+  const existing = saved.sections.find((s) => s.id === z?.id);
   const ga = zones.some((s) => s.type === "ga");
   const pricedStanding = zones.find((s) => s.type === "ga" && s.price);
   const unpriced = zones.filter((s) => !s.price);
@@ -62,6 +72,7 @@ export function DraftEditor(initial: Snapshot) {
   function edit(next: Zone[]) {
     setZones(next);
     setDirty(true);
+    setNotice("");
     setError("");
     setMissing((m) =>
       m.filter((item) => next.some((s) => s.id === item.id && !s.price)),
@@ -81,7 +92,7 @@ export function DraftEditor(initial: Snapshot) {
       type: source?.type ?? "seated",
       rowCount: source?.rowCount ?? 5,
       columnCount: source?.columnCount ?? 8,
-      price: source?.price ?? "",
+      price: published && mode !== "section" ? "" : (source?.price ?? ""),
       box,
     };
     edit([...zones, fresh]);
@@ -116,6 +127,10 @@ export function DraftEditor(initial: Snapshot) {
     const invalid = zones.findIndex(
       (s) =>
         !s.name.trim() ||
+        (published &&
+          mode === "section" &&
+          !s.price &&
+          !saved.sections.some((old) => old.id === s.id)) ||
         (s.price && !validPrice(s.price)) ||
         ![s.columnCount, ...(s.type === "ga" ? [] : [s.rowCount])].every(
           (n) => Number.isSafeInteger(n) && n > 0,
@@ -136,6 +151,7 @@ export function DraftEditor(initial: Snapshot) {
     setMissing([]);
     try {
       const result = await saveDraft(saved, zones, mode, activate);
+      setNotice(result.notice ?? "");
       setSaved(result.saved);
       setZones(result.zones);
       setDirty(!activate && !!result.error);
@@ -168,17 +184,24 @@ export function DraftEditor(initial: Snapshot) {
   return (
     <div className="space-y-4">
       <Link
-        href={"/tickets/" + initial.plan.ticketId}
+        href={
+          initial.plan.ticketId
+            ? "/tickets/" + initial.plan.ticketId
+            : "/venues/" + initial.plan.venueId
+        }
         className="inline-flex gap-2 items-center text-sm text-mute hover:text-ink"
       >
         <ArrowLeft size={15} />
-        Back to Ticket
+        {initial.plan.ticketId ? "Back to Ticket" : "Back to Venue"}
       </Link>
       <fieldset disabled={busy} className="min-w-0 space-y-4">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div className="min-w-0">
             <div className="text-xs font-semibold tracking-widest text-accent mb-1">
-              <span>DRAFT</span> SEATING PLAN
+              <span>
+                {published ? initial.plan.status.toUpperCase() : "DRAFT"}
+              </span>{" "}
+              SEATING PLAN
             </div>
             <h1 className="font-bold tracking-tight text-2xl sm:text-3xl break-words">
               {initial.plan.name}
@@ -213,6 +236,7 @@ export function DraftEditor(initial: Snapshot) {
         <div className="flex flex-wrap items-center gap-x-4 gap-y-2">
           <select
             aria-label="Pricing"
+            disabled={published}
             value={mode}
             onChange={(e) => pricing(e.target.value as Mode)}
             className={selectStyle + " max-w-48"}
@@ -228,17 +252,19 @@ export function DraftEditor(initial: Snapshot) {
             )}
           </select>
           <p className="text-sm text-mute">
-            {pricedStanding
-              ? "Clear the price override on " +
-                pricedStanding.name +
-                " before activating."
-              : ga
-                ? "Standing zones require one event price."
-                : mode === "single"
-                  ? "Zones without a price use the event price."
-                  : mode === "seat"
-                    ? "Existing seat pricing is preserved."
-                    : "Every zone needs a price. Enter 0 for free admission."}
+            {published
+              ? "Pricing and zone types are fixed. Zones with sold or reserved seats cannot be renamed or moved."
+              : pricedStanding
+                ? "Clear the price override on " +
+                  pricedStanding.name +
+                  " before activating."
+                : ga
+                  ? "Standing zones require one event price."
+                  : mode === "single"
+                    ? "Zones without a price use the event price."
+                    : mode === "seat"
+                      ? "Existing seat pricing is preserved."
+                      : "Every zone needs a price. Enter 0 for free admission."}
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-3 sm:gap-6 rounded-2xl bg-slate-950 px-4 sm:px-6 py-4 text-white text-sm">
@@ -252,33 +278,75 @@ export function DraftEditor(initial: Snapshot) {
           <span>
             {zones.length} {zones.length === 1 ? "zone" : "zones"}
           </span>
+          {published && (
+            <span>Max {initial.plan.maxSeatsPerOrder} seats per order</span>
+          )}
           {mode === "section" && !!unpriced.length && (
             <span className="text-amber-200">
               {unpriced.length} missing{" "}
               {unpriced.length === 1 ? "price" : "prices"}
             </span>
           )}
-          <Button
-            size="lg"
-            className="sm:ml-auto bg-lime-200 text-slate-950 hover:bg-lime-100 disabled:opacity-60"
-            disabled={
-              !zones.length ||
-              dirty ||
-              !!pricedStanding ||
-              (ga && mode !== "single")
-            }
-            onClick={() => save(true)}
-          >
-            Activate Plan
-          </Button>
-          {dirty && <span className="text-xs">Save before activating</span>}
+          {published ? (
+            <fieldset
+              disabled={dirty}
+              className="sm:ml-auto flex flex-wrap gap-2 text-ink"
+            >
+              {initial.plan.status === "inactive" && !!zones.length && (
+                <ActivatePlanButton
+                  planId={initial.plan.id}
+                  label="Reactivate Plan"
+                />
+              )}
+              {lifecycle}
+            </fieldset>
+          ) : (
+            <Button
+              size="lg"
+              className="sm:ml-auto bg-lime-200 text-slate-950 hover:bg-lime-100 disabled:opacity-60"
+              disabled={
+                !zones.length ||
+                dirty ||
+                !!pricedStanding ||
+                (ga && mode !== "single")
+              }
+              onClick={() => save(true)}
+            >
+              Activate Plan
+            </Button>
+          )}
+          {dirty && !published && (
+            <span className="text-xs">Save before activating</span>
+          )}
         </div>
+        {notice && (
+          <p
+            role="status"
+            className="rounded-xl bg-amber-100 text-amber-950 p-3 text-sm break-words"
+          >
+            {notice}
+          </p>
+        )}
         {(error || missing.length > 0) && (
           <div
             role="alert"
             className="rounded-xl border border-bad/30 bg-bad/5 p-3 text-sm text-bad"
           >
             {error || "Still missing a price:"}
+            {published && dirty && !saved.pending && (
+              <Button
+                variant="outline"
+                className="ml-2"
+                onClick={() => {
+                  setZones(settled);
+                  select(0);
+                  setError("");
+                  setDirty(false);
+                }}
+              >
+                Discard unsaved changes
+              </Button>
+            )}
             {missing.map((item) => (
               <button
                 key={item.id}
@@ -350,6 +418,7 @@ export function DraftEditor(initial: Snapshot) {
                   Zone type
                   <select
                     className={selectStyle}
+                    disabled={published}
                     value={z.type}
                     onChange={(e) =>
                       update({
@@ -371,6 +440,8 @@ export function DraftEditor(initial: Snapshot) {
                   <label>
                     Zone price ($)
                     <Input
+                      disabled={published && !!existing}
+                      required={published}
                       ref={price}
                       inputMode="decimal"
                       aria-invalid={missing.some((m) => m.id === z.id)}
@@ -380,7 +451,7 @@ export function DraftEditor(initial: Snapshot) {
                     />
                   </label>
                 )}
-                {mode === "single" && !!z.price && (
+                {!published && mode === "single" && !!z.price && (
                   <Button
                     variant="outline"
                     onClick={() => update({ price: "" })}
@@ -407,6 +478,7 @@ export function DraftEditor(initial: Snapshot) {
                     <Input
                       type="number"
                       min={1}
+                      disabled={published && z.type === "ga"}
                       value={z.columnCount || ""}
                       onChange={(e) =>
                         update({ columnCount: Number(e.target.value) })
@@ -415,7 +487,9 @@ export function DraftEditor(initial: Snapshot) {
                   </label>
                 </div>
                 <p className="text-xs text-mute font-normal">
-                  Changing type or capacity regenerates seats on save.
+                  {published
+                    ? "Reducing counts closes surplus seats and keeps physical dimensions. Only zones without order history or live holds can be deleted."
+                    : "Changing type or capacity regenerates seats on save."}
                 </p>
                 <div className="flex items-center gap-2 border-t border-line pt-4">
                   <span className="mr-auto">Zone order</span>
@@ -439,7 +513,11 @@ export function DraftEditor(initial: Snapshot) {
                   </Button>
                 </div>
                 <div className="flex gap-2">
-                  <Button variant="outline" onClick={() => add(z)}>
+                  <Button
+                    variant="outline"
+                    disabled={published && z.type === "ga"}
+                    onClick={() => add(z)}
+                  >
                     <Copy />
                     Duplicate
                   </Button>
@@ -464,6 +542,21 @@ export function DraftEditor(initial: Snapshot) {
             )}
           </section>
         </div>
+        {z?.type === "seated" &&
+          (dirty || !existing ? (
+            <p className="text-sm text-mute">
+              Save changes to manage seat availability.
+            </p>
+          ) : (
+            <ZoneSeats
+              key={z.id}
+              planId={initial.plan.id}
+              sectionId={z.id}
+              name={z.name}
+              setBusy={setBusy}
+            />
+          ))}
+        {children}
       </fieldset>
     </div>
   );

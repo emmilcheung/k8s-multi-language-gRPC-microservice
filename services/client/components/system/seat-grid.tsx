@@ -1,11 +1,12 @@
 import { cn } from "@/lib/utils";
 import { ADAGlyph } from "./ada-glyph";
 
-export type SeatStatus = "available" | "selected" | "held" | "sold";
+export type SeatStatus = "available" | "selected" | "held" | "sold" | "blocked";
 
 export type SeatGridSeat = {
   id: string;
   row: string;
+  label?: string;
   number: number;
   status: SeatStatus;
   accessible?: boolean;
@@ -51,6 +52,8 @@ export function SeatGrid({
         return "bg-accent text-accent-ink hover:bg-accent/90 cursor-pointer";
       case "held":
         return "bg-warn-soft text-warn cursor-not-allowed";
+      case "blocked":
+        return "bg-slate-200 text-slate-600 cursor-not-allowed";
       case "sold":
         return "bg-line text-fade cursor-not-allowed";
     }
@@ -87,11 +90,12 @@ export function SeatGrid({
                   <button
                     key={seat.id}
                     onClick={() => handleSeatClick(seat)}
-                    disabled={seat.status === "held" || seat.status === "sold"}
+                    disabled={seat.status === "held" || seat.status === "sold" || seat.status === "blocked"}
                     className={cn(
                       "inline-flex items-center justify-center size-7 rounded-sm text-[10px] font-mono tabular-nums transition-colors relative",
                       getStatusClasses(seat.status)
                     )}
+                    title={seat.label}
                     aria-label={`Seat ${row}·${seat.number}${seat.accessible ? " accessible" : ""}, ${seat.status}`}
                     aria-pressed={
                       seat.status === "available" || seat.status === "selected"
@@ -99,7 +103,7 @@ export function SeatGrid({
                         : undefined
                     }
                   >
-                    {seat.number}
+                    {seat.status === "blocked" ? "×" : seat.number}
                     {seat.accessible && (
                       <ADAGlyph
                         className="size-2.5 absolute -top-0.5 -right-0.5 text-accent"

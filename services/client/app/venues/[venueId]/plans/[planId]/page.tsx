@@ -12,6 +12,8 @@ import { createPriceTier, fetchPriceTiers } from "@/app/actions/venues";
 import type { PlanState } from "@/app/actions/venues";
 import { buttonVariants } from "@/components/ui/button-variants";
 import { Badge } from "@/components/ui/badge";
+import { DraftEditor } from "@/components/draft-editor";
+import { ZoneSeats } from "@/components/zone-seats";
 import { SeatingPlanCanvas } from "@/components/seating-plan-canvas";
 import { ActivatePlanButton } from "@/components/activate-plan-button";
 import { DeactivatePlanButton } from "@/components/deactivate-plan-button";
@@ -69,7 +71,18 @@ export default async function PlanDetailPage({ params }: Props) {
   };
 
   const isDraft = plan.status === "draft";
-  const isActive = plan.status === "active";
+  if (!isDraft) {
+    return (
+      <DraftEditor
+        key={planId + plan.status}
+        plan={plan}
+        sections={sections}
+        lifecycle={plan.status === "active" && <DeactivatePlanButton planId={planId} />}
+      >
+        <p className="text-sm text-mute break-all">Plan ID · {plan.id}</p>
+      </DraftEditor>
+    );
+  }
 
   return (
     <div className="flex flex-col gap-8 max-w-5xl mx-auto">
@@ -129,28 +142,16 @@ export default async function PlanDetailPage({ params }: Props) {
         <PriceTierForm action={addTierAction} tiers={tiers} />
       )}
 
-      {/* Canvas — interactive for draft, read-only list for active/inactive */}
       <div className="flex flex-col gap-4">
-        <div>
-          <h2 className="text-xl font-semibold">Sections</h2>
-          <p className="text-sm text-muted-foreground mt-0.5">
-            {isDraft
-              ? sections.length > 0
-                ? "Sections are auto-provisioned from the venue template. Each event has its own independent seat inventory."
-                : "Define the venue layout template first — sections are then auto-provisioned per event."
-              : "The seating plan layout is locked once activated."}
-          </p>
-        </div>
-
-        {isDraft && sections.length > 0 ? (
-          /* ── Draft with sections: canvas for layout preview ── */
+        <h2 className="text-xl font-semibold">Sections</h2>
+        {sections.length > 0 ? (
           <SeatingPlanCanvas
             planId={planId}
             sections={sections}
             initialLayout={plan.layoutJson}
             isDraft
           />
-        ) : isDraft && sections.length === 0 ? (
+        ) : (
           /* ── Draft but no sections yet: guide organiser to venue template ── */
           <div className="glass rounded-2xl p-8 flex flex-col items-center gap-4 text-center border border-yellow-500/20">
             <Grid3X3 className="w-10 h-10 text-muted-foreground" />
@@ -167,40 +168,10 @@ export default async function PlanDetailPage({ params }: Props) {
               Set up venue layout →
             </a>
           </div>
-        ) : sections.length === 0 ? (
-          /* ── No sections at all ── */
-          <div className="glass rounded-2xl p-8 flex flex-col items-center gap-3 text-center">
-            <Grid3X3 className="w-10 h-10 text-muted-foreground" />
-            <p className="text-sm text-muted-foreground">No sections configured.</p>
-          </div>
-        ) : (
-          /* ── Active/inactive: static read-only list ── */
-          <div className="flex flex-col gap-3">
-            {sections.map((s) => {
-              const tier = tiers.find((t) => t.id === s.priceTierId);
-              return (
-                <div key={s.id} className="glass rounded-2xl p-4 flex items-center gap-4">
-                  <div className="flex items-center justify-center w-8 h-8 rounded-lg bg-primary/10 ring-1 ring-primary/20 shrink-0">
-                    <Grid3X3 className="w-4 h-4 text-primary" />
-                  </div>
-                  <div className="flex-1 min-w-0">
-                    <p className="font-medium truncate">{s.name}</p>
-                    <p className="text-xs text-muted-foreground mt-0.5">
-                      {s.type.toUpperCase()} · {s.rowCount}R × {s.columnCount}C
-                      {tier && ` · ${tier.name} $${parseFloat(tier.price).toFixed(2)}`}
-                    </p>
-                  </div>
-                  <Badge className={s.type === "seated"
-                    ? "bg-primary/15 text-primary border-primary/20 text-xs"
-                    : "bg-muted/40 text-muted-foreground border-muted/20 text-xs"
-                  }>
-                    {s.type.toUpperCase()}
-                  </Badge>
-                </div>
-              );
-            })}
-          </div>
         )}
+        {sections.filter((s) => s.type === "seated").map((s) => (
+          <ZoneSeats key={s.id} planId={planId} sectionId={s.id} name={s.name} />
+        ))}
       </div>
 
       {/* Activate section */}
@@ -209,21 +180,10 @@ export default async function PlanDetailPage({ params }: Props) {
           <div className="flex flex-col gap-1">
             <p className="font-semibold text-sm text-emerald-400">Activate this plan</p>
             <p className="text-xs text-muted-foreground">
-              Once activated, the layout is locked and the plan can be attached to tickets for purchase.
+              Activation fixes pricing and zone types. Available seats can still be closed or reopened.
             </p>
           </div>
           <ActivatePlanButton planId={planId} />
-        </div>
-      )}
-      {isActive && (
-        <div className="glass rounded-2xl p-5 flex flex-col gap-3 border border-destructive/20">
-          <div className="flex flex-col gap-1">
-            <p className="font-semibold text-sm text-destructive">Deactivate this plan</p>
-            <p className="text-xs text-muted-foreground">
-              Stops new seat holds and purchases. Existing confirmed orders are unaffected.
-            </p>
-          </div>
-          <DeactivatePlanButton planId={planId} />
         </div>
       )}
     </div>

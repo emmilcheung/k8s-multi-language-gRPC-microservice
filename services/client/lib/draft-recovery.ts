@@ -1,6 +1,7 @@
 import { isDeepStrictEqual as equal } from "node:util";
 import {
   nodes,
+  restore,
   type Attempt,
   type Mode,
   type Snapshot,
@@ -9,18 +10,36 @@ import {
 import type { LayoutNode, SeatingPlan, Section } from "./types";
 
 // Nodes that belong to no zone are not ours to remove.
-export function layout(plan: SeatingPlan, zones: Zone[]) {
+export function layout(
+  plan: SeatingPlan,
+  zones: Zone[],
+  original: Section[],
+  before = plan,
+) {
+  // Untouched live zones must retain their exact node (including absence).
+  // Older layouts may have neither a size nor a position on record.
+  const baseline =
+    plan.status === "draft"
+      ? []
+      : restore({ plan: before, sections: original });
   const others = plan.layoutJson?.nodes;
   return {
     ...plan.layoutJson,
     nodes: [
-      ...zones.map(({ id, box: { x, y, width, height } }) => ({
-        data: {},
-        ...nodes(plan).find((n) => n.id === id),
-        id,
-        position: { x, y },
-        size: { width, height },
-      })),
+      ...zones.flatMap(({ id, box }) => {
+        const previous = nodes(plan).filter((n) => n.id === id);
+        if (equal(baseline.find((z) => z.id === id)?.box, box)) return previous;
+        const { x, y, width, height } = box;
+        return [
+          {
+            data: {},
+            ...previous.at(0),
+            id,
+            position: { x, y },
+            size: { width, height },
+          },
+        ];
+      }),
       ...(Array.isArray(others) ? others : []).filter(
         (n) => !zones.some((z) => z.id === n?.id),
       ),
@@ -55,12 +74,19 @@ export function changesTo(old: Section | undefined, z: Zone, order?: number) {
   ) as Partial<Section>;
 }
 function samePrice(a?: string | null, b?: string | null) {
-  return a == null || b == null ? a === b : Number(a) === Number(b);
+  return a == null || b == null
+    ? a == null && b == null
+    : Number(a) === Number(b);
 }
 
 // What a save can change on the server. Sections stay in the order the server
 // lists those with the same display order: by age, then by ID.
-type Stored = { sections: Section[]; mode?: Mode; nodes: LayoutNode[] };
+type Stored = {
+  published: boolean;
+  sections: Section[];
+  mode?: Mode;
+  nodes: LayoutNode[];
+};
 const order = (s: Section) => s.displayOrder ?? 0;
 const listed = (sections: Section[]) =>
   [...sections].sort((a, b) => order(a) - order(b));
@@ -89,6 +115,12 @@ function* replay(
       displayOrder: Math.max(...(sections.length ? sections.map(order) : [0])),
       ...old,
       ...changes,
+      ...(stored.published && old
+        ? {
+            rowCount: Math.max(old.rowCount, z.rowCount),
+            columnCount: Math.max(old.columnCount, z.columnCount),
+          }
+        : {}),
       ...(z.type === "ga" && changes.columnCount ? { rowCount: 1 } : {}),
       // Sets a zone we moved and moved back apart from one we never wrote.
       updatedAt: undefined,
@@ -123,10 +155,11 @@ const LIMIT = 500_000;
 function* reachable({ plan, sections, pending = [] }: Snapshot) {
   const base = nodes(plan);
   const layouts = pending.map((a) => {
-    const wanted = layout(plan, a.zones).nodes;
+    const wanted = layout(plan, a.zones, sections).nodes;
     return equal(wanted, base) ? base : wanted;
   });
   const start = {
+    published: plan.status !== "draft",
     // Zones copied from a venue template can share one creation time.
     sections: [...sections].sort(
       (a, b) => compare(created(a), created(b)) || compare(a.id, b.id),
@@ -178,7 +211,7 @@ export function reconcile(saved: Snapshot, current: Snapshot, draft: Zone[]) {
   // Everything in the layout but the nodes, such as the old canvas's viewport.
   const rest = (p: SeatingPlan) => ({ ...p.layoutJson, nodes: undefined });
   if (
-    current.plan.status !== "draft" ||
+    current.plan.status !== saved.plan.status ||
     current.plan.name !== saved.plan.name ||
     !equal(rest(saved.plan), rest(current.plan))
   )

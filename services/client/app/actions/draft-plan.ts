@@ -2,8 +2,10 @@
 import { isDeepStrictEqual } from "node:util";
 import { changesTo, layout, reconcile, reordered } from "@/lib/draft-recovery";
 import { ApiError, serverApi } from "@/lib/api";
-import type { Snapshot, Zone, Mode } from "@/lib/draft-plan";
+import { restore, type Snapshot, type Zone, type Mode } from "@/lib/draft-plan";
 import type { SeatingPlan, Section } from "@/lib/types";
+
+import { skippedMessage, type SeatResult } from "@/lib/zone-seats";
 
 type Missing = { id: string; name: string };
 const conflict =
@@ -35,9 +37,16 @@ export async function saveDraft(
   let write: string | undefined;
   let reorder = false;
   let target = "";
+  const notices: string[] = [];
   function result(error = "", missing: Missing[] = []) {
     const baseline: Snapshot = { plan, sections, pending };
-    return { saved: baseline, zones, error, missing };
+    return {
+      saved: baseline,
+      zones,
+      error,
+      missing,
+      ...(notices.length ? { notice: notices.join(" ") } : {}),
+    };
   }
   try {
     const [current, data] = await Promise.all([
@@ -55,6 +64,24 @@ export async function saveDraft(
     sections = [...data.sections];
     plan = current;
     pending = undefined;
+    const published = current.status !== "draft";
+    if (published) {
+      if (mode !== (current.pricingMode ?? "single"))
+        return result("Pricing is fixed after activation.");
+      for (const zone of zones) {
+        const old = sections.find((s) => s.id === zone.id);
+        const changes = changesTo(old, zone);
+        if (
+          !old &&
+          (zone.type !== "seated" || (mode === "section" && !zone.price))
+        )
+          return result(
+            "Add a seated zone and enter its price for per-zone pricing.",
+          );
+        if (old && ("type" in changes || "price" in changes))
+          return result("Zone types and prices are fixed after activation.");
+      }
+    }
     if (mode !== "single" && zones.some((z) => z.type === "ga"))
       return result("Choose one event price for standing zones.");
     if (activate) {
@@ -71,15 +98,29 @@ export async function saveDraft(
       // Copies may include unsaved edits or have a deleted source. Create from
       // their complete draft values so a copied price is always independent.
       write = z.id;
-      const updated = await serverApi<Section>(
-        old ? list + "/" + encodeURIComponent(old.id) : list,
-        { method: old ? "PATCH" : "POST", body: JSON.stringify(changes) },
-      );
+      const { skipped = [], ...updated } = await serverApi<
+        Section & { skipped?: SeatResult[] }
+      >(old ? list + "/" + encodeURIComponent(old.id) : list, {
+        method: old ? "PATCH" : "POST",
+        body: JSON.stringify(changes),
+      });
+      if (
+        published &&
+        old &&
+        (z.rowCount < old.rowCount || z.columnCount < old.columnCount)
+      )
+        notices.push(
+          updated.name +
+            ": Kept the physical dimensions and closed available surplus seats. " +
+            skippedMessage(skipped ?? []),
+        );
       if (old) sections[i] = updated;
       else sections.push(updated);
       zones[index] = {
         ...z,
         id: updated.id,
+        rowCount: updated.rowCount,
+        columnCount: updated.columnCount,
         name: updated.name,
         price: updated.price ?? "",
       };
@@ -102,16 +143,19 @@ export async function saveDraft(
         };
     }
     target = "";
-    if (mode !== current.pricingMode) {
+    if (mode !== (current.pricingMode ?? "single")) {
       write = "mode";
       plan = await serverApi<SeatingPlan>(base, {
         method: "PUT",
         body: JSON.stringify({ name: current.name, pricingMode: mode }),
       });
     }
-    const layoutJson = layout(plan, zones);
+    const layoutJson = layout(plan, zones, data.sections, current);
     write = "layout";
-    if (!isDeepStrictEqual(layoutJson, plan.layoutJson))
+    if (
+      !(published && !plan.layoutJson?.nodes && !layoutJson.nodes.length) &&
+      !isDeepStrictEqual(layoutJson, plan.layoutJson)
+    )
       plan = await serverApi<SeatingPlan>(base + "/layout", {
         method: "PATCH",
         body: JSON.stringify({ layoutJson }),
@@ -121,10 +165,20 @@ export async function saveDraft(
         zones.findIndex((z) => z.id === a.id) -
         zones.findIndex((z) => z.id === b.id),
     );
+    // After deleting a zone, legacy zones without a node may get a new
+    // fallback position. Keep that as the next edit's visual baseline.
+    if (published) zones = restore({ plan, sections });
     return result();
   } catch (e) {
     const prefix = target ? target + ": " : "";
     if (e instanceof ApiError) {
+      if (e.status === 409 && plan.status !== "draft")
+        return result(
+          prefix +
+            (typeof e.body?.error === "string"
+              ? e.body.error
+              : "Sold or reserved zones cannot be renamed or moved. Orders or live holds prevent deletion. Close available seats instead."),
+        );
       if (e.status === 409 || e.status === 404)
         return result(prefix + conflict);
       if (e.body?.unpricedSections?.length)

@@ -5,23 +5,11 @@ export const dynamic = "force-dynamic";
 
 import { cookies } from "next/headers";
 import { redirect, notFound } from "next/navigation";
-import Link from "next/link";
 import { ApiError, serverApi } from "@/lib/api";
 import { fetchPriceTiers } from "@/app/actions/venues";
 import { replaceInactivePlan } from "@/app/actions/tickets";
-import { buttonVariants } from "@/components/ui/button-variants";
-import { Badge } from "@/components/ui/badge";
-import { ActivatePlanButton } from "@/components/activate-plan-button";
 import { DeactivatePlanButton } from "@/components/deactivate-plan-button";
 import { ReplacePlanButton } from "@/components/replace-plan-button";
-import { cn } from "@/lib/utils";
-import {
-  ArrowLeft,
-  Layers,
-  MapPin,
-  Users,
-  Grid3X3,
-} from "lucide-react";
 import type { SeatingPlan, Section, PriceTier } from "@/lib/types";
 
 interface Props {
@@ -33,13 +21,20 @@ const TICKET_PLAN_LOAD_RETRY_DELAYS_MS = [250, 500, 750, 1000, 1250, 1500];
 async function loadTicketAndPlan(ticketId: string, planId: string) {
   let lastError: unknown;
 
-  for (let attempt = 0; attempt <= TICKET_PLAN_LOAD_RETRY_DELAYS_MS.length; attempt += 1) {
+  for (
+    let attempt = 0;
+    attempt <= TICKET_PLAN_LOAD_RETRY_DELAYS_MS.length;
+    attempt += 1
+  ) {
     try {
       const [plan, sectionsData] = await Promise.all([
         serverApi<SeatingPlan>(`/api/seating-plans/${planId}`),
-        serverApi<{ sections: Section[] }>(`/api/seating-plans/${planId}/sections`),
+        serverApi<{ sections: Section[] }>(
+          `/api/seating-plans/${planId}/sections`,
+        ),
       ]);
-      const tiers = plan.status === "draft" ? [] : await fetchPriceTiers(planId);
+      const tiers =
+        plan.status === "draft" ? [] : await fetchPriceTiers(planId);
       return { plan, sectionsData, tiers };
     } catch (error) {
       lastError = error;
@@ -52,19 +47,13 @@ async function loadTicketAndPlan(ticketId: string, planId: string) {
         throw error;
       }
       await new Promise((resolve) =>
-        setTimeout(resolve, TICKET_PLAN_LOAD_RETRY_DELAYS_MS[attempt])
+        setTimeout(resolve, TICKET_PLAN_LOAD_RETRY_DELAYS_MS[attempt]),
       );
     }
   }
 
   throw lastError ?? new Error("Failed to load ticket plan.");
 }
-
-const planStatusColor: Record<SeatingPlan["status"], string> = {
-  draft: "bg-amber-500/15 text-amber-600 border-amber-500/30",
-  active: "bg-emerald-500/15 text-emerald-700 border-emerald-500/30",
-  inactive: "bg-subtle/60 text-mute border-line/40",
-};
 
 export default async function TicketPlanDetailPage({ params }: Props) {
   const cookieStore = await cookies();
@@ -92,120 +81,22 @@ export default async function TicketPlanDetailPage({ params }: Props) {
 
   const sections = sectionsData?.sections ?? [];
 
-  if (plan.status === "draft") return <DraftEditor key={planId} plan={plan} sections={sections} />;
-
-  const replacePlanAction = replaceInactivePlan.bind(null, ticketId, planId);
-
-  const isActive = plan.status === "active";
-  const isInactive = plan.status === "inactive";
-  const canActivate = isInactive && sections.length > 0;
-
   return (
-    <div className="flex flex-col gap-8 max-w-6xl mx-auto">
-      {/* Back */}
-      <Link
-        href={`/tickets/${ticketId}`}
-        className={cn(
-          buttonVariants({ variant: "ghost", size: "sm" }),
-          "gap-1.5 text-mute hover:text-ink self-start -ml-2"
-        )}
-      >
-        <ArrowLeft className="w-3.5 h-3.5" />
-        Back to Ticket
-      </Link>
-
-      {/* Plan info */}
-      <div className="rounded-3xl border border-line/70 bg-card/95 p-8 md:p-10 flex flex-col gap-6 shadow-[0_20px_60px_-40px_rgba(0,0,0,0.65)]">
-        <div className="flex items-start justify-between gap-4">
-          <div className="flex items-center justify-center w-14 h-14 rounded-2xl bg-accent/10 ring-1 ring-accent/20 shrink-0">
-            <Layers className="w-7 h-7 text-accent" />
-          </div>
-          <Badge className={cn("text-sm capitalize", planStatusColor[plan.status])}>
-            {plan.status}
-          </Badge>
-        </div>
-
-        <h1 className="text-3xl font-bold tracking-tight leading-tight">{plan.name}</h1>
-        <p className="text-sm text-mute -mt-3">
-          Manage seating geometry, section pricing, and lifecycle for this ticket plan.
-        </p>
-
-        <div className="flex flex-wrap gap-4 text-sm text-mute pt-2 border-t border-line">
-          <span className="flex items-center gap-1.5">
-            <Users className="w-3.5 h-3.5" />
-            Max {plan.maxSeatsPerOrder} seats per order
-          </span>
-          {plan.venueId && (
-            <span className="flex items-center gap-1.5">
-              <MapPin className="w-3.5 h-3.5" />
-              Venue: {plan.venueId.slice(0, 8)}…
-            </span>
-          )}
-        </div>
-
-        {/* Activate / Deactivate buttons */}
-        <div className="flex gap-3 pt-2">
-          {canActivate && (
-            <ActivatePlanButton
-              planId={planId}
-              label={isInactive ? "Reactivate Plan" : "Activate Plan"}
+    <DraftEditor
+      key={planId + plan.status}
+      plan={plan}
+      sections={sections}
+      lifecycle={
+        <>
+          {plan.status === "active" && <DeactivatePlanButton planId={planId} />}
+          {plan.status === "inactive" && (
+            <ReplacePlanButton
+              action={replaceInactivePlan.bind(null, ticketId, planId)}
             />
           )}
-          {isActive && (
-            <DeactivatePlanButton planId={planId} />
-          )}
-          {isInactive && (
-            <ReplacePlanButton action={replacePlanAction} />
-          )}
-        </div>
-        {isInactive && (
-          <p className="text-sm text-mute">
-            Inactive plans stay attached for history, but you can reactivate this one or create a fresh
-            replacement plan for the same ticket.
-          </p>
-        )}
-      </div>
-
-      {/* Sections */}
-      {sections.length > 0 && (
-        <div className="flex flex-col gap-4">
-          <div>
-            <h2 className="text-xl font-semibold">Sections</h2>
-            <p className="text-sm text-mute mt-0.5">
-              Configured seat sections.
-            </p>
-          </div>
-
-          <div className="grid gap-3 md:grid-cols-2">
-            {sections.map((section) => {
-              const tier = tiers.find((t) => t.id === section.priceTierId);
-              const capacity = section.type === "ga" ? section.columnCount : section.rowCount * section.columnCount;
-
-              return (
-                <div
-                  key={section.id}
-                  className="rounded-2xl border border-line/70 bg-card/90 p-4 flex items-center gap-4"
-                >
-                  <div className="flex items-center justify-center w-10 h-10 rounded-lg bg-accent/10 ring-1 ring-accent/20 shrink-0">
-                    <Grid3X3 className="w-5 h-5 text-accent" />
-                  </div>
-
-                  <div className="flex-1 min-w-0">
-                    <p className="font-medium truncate">{section.name}</p>
-                    <p className="text-xs text-mute mt-0.5">
-                      {section.type === "ga"
-                        ? `GA · ${capacity} capacity`
-                        : `${section.rowCount} rows × ${section.columnCount} columns`}
-                      {tier && ` · $${parseFloat(tier.price).toFixed(2)}`}
-                    </p>
-                  </div>
-                </div>
-              );
-            })}
-          </div>
-        </div>
-      )}
-
+        </>
+      }
+    >
       {/* Price tiers */}
       {tiers.length > 0 && (
         <div className="flex flex-col gap-4">
@@ -233,6 +124,6 @@ export default async function TicketPlanDetailPage({ params }: Props) {
           </div>
         </div>
       )}
-    </div>
+    </DraftEditor>
   );
 }
