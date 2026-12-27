@@ -253,7 +253,7 @@ export async function createTicket(
   } else if (ticketType.startsWith("SEATED")) {
     // For seated tickets, quota is 0 (managed by venue-service)
     reqBody.quota = 0;
-    if (maxSeatsPerOrder !== undefined) reqBody.maxPerUser = maxSeatsPerOrder;
+    if (maxPerUser !== undefined) reqBody.maxPerUser = maxPerUser;
   }
 
   const gqlTicketType = ticketType.startsWith("SEATED") ? "SEATED" : "GENERAL_ADMISSION";
@@ -296,6 +296,7 @@ export async function createTicket(
       planName,
       assignmentMode,
       maxSeatsPerOrder,
+      deferredPricing ? pricingMode as "section" | "seat" : undefined,
     );
 
     if (!plan) {

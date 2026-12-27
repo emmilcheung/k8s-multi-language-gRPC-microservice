@@ -126,3 +126,15 @@ describe("TicketForm", () => {
     await waitFor(() => expect(reloadMock).toHaveBeenCalledTimes(1));
   });
 });
+
+it("creates zoned GA through automatic assignment with a separate buyer limit", async () => {
+  const user = userEvent.setup();
+  const action = vi.fn(async (_prev: TicketState, _data: FormData) => ({}));
+  render(<TicketForm action={action} defaultTitle="Gig" defaultPrice={20} />);
+  await user.click(screen.getByRole("button", { name: /general admission/i }));
+  await user.click(screen.getByLabelText("GA zones"));
+  expect(screen.getByText(/across all zones and all orders/)).toBeVisible();
+  await user.type(screen.getByLabelText("GA places per buyer"), "3");
+  expect(screen.queryByLabelText(/Max seats per buyer/i)).toBeNull();
+  expect(screen.getByText("Venue Template")).toBeVisible();
+});

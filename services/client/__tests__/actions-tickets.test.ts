@@ -139,6 +139,20 @@ describe("ticket server actions", () => {
     expect(redirectMock).toHaveBeenCalledWith("/tickets/ticket-1");
   });
 
+  it("keeps the GA cap independent of the automatic plan order size", async () => {
+    const form = seatedTicketForm("Gig", "12.50", "11111111-1111-1111-1111-111111111111", "SEATED_AUTO");
+    form.set("maxPerUser", "3");
+    form.set("maxSeatsPerOrder", "8");
+    form.set("pricingMode", "section");
+    executeMutationMock.mockResolvedValueOnce({ createTicket: { id: "t" } })
+      .mockResolvedValueOnce({ createSeatingPlan: { id: "p" } })
+      .mockResolvedValueOnce({ updateTicket: { id: "t" } })
+      .mockResolvedValueOnce({ updateAttendancePolicy: {} });
+    await createTicket({}, form);
+    expect(executeMutationMock.mock.calls[0][1]).toMatchObject({ input: { maxPerUser: 3 } });
+    expect(executeMutationMock.mock.calls[1][1]).toMatchObject({ input: { maxSeatsPerOrder: 8, pricingMode: "section" } });
+  });
+
   it("createTicket creates and links a seating plan for seated tickets", async () => {
     executeMutationMock
       .mockResolvedValueOnce({ createTicket: { id: "ticket-1", title: "Concert", price: 1250, priceDecimal: "12.50" } })
