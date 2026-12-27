@@ -225,6 +225,8 @@ func (s *TicketService) ListTickets(ctx context.Context, p repository.Pagination
 	return tickets, nil
 }
 
+var ErrSeatedPriceLocked = errors.New("the ticket price cannot change after sales open; add a zone with its own price")
+
 // UpdateTicket updates a ticket's title and price, and optionally attaches a seating plan.
 // Enforces ownership and reservation checks.
 //
@@ -255,6 +257,25 @@ func (s *TicketService) UpdateTicket(ctx context.Context, input UpdateTicketInpu
 		return nil, repository.ErrTicketReserved
 	}
 
+	// An inactive plan is paused, so replacing it could strand outstanding
+	// holds or change assignment mode. Unpriced seats use the ticket price.
+	if ticket.SeatingPlanID != "" {
+		if input.SeatingPlanID != "" && input.SeatingPlanID != ticket.SeatingPlanID {
+			return nil, repository.ErrSeatingPlanAlreadyAttached
+		}
+		if input.Price != ticket.Price {
+			plan, err := s.venueServiceClient.GetSeatingPlan(ctx, &venuev1.GetSeatingPlanRequest{
+				PlanId: ticket.SeatingPlanID,
+			})
+			if err != nil {
+				return nil, fmt.Errorf("check seating plan before price change: %w", err)
+			}
+			if plan.GetStatus() != "draft" {
+				return nil, ErrSeatedPriceLocked
+			}
+		}
+	}
+
 	ticket.Title = input.Title
 	ticket.Price = input.Price
 	if input.Event != nil {
@@ -263,26 +284,6 @@ func (s *TicketService) UpdateTicket(ctx context.Context, input UpdateTicketInpu
 
 	// Handle seating plan attachment if provided
 	if input.SeatingPlanID != "" {
-		// Check if trying to replace an existing different plan
-		if ticket.SeatingPlanID != "" && ticket.SeatingPlanID != input.SeatingPlanID {
-			currentPlanResp, err := s.venueServiceClient.GetSeatingPlan(ctx, &venuev1.GetSeatingPlanRequest{
-				PlanId: ticket.SeatingPlanID,
-			})
-			if err != nil {
-				s.log.Error("failed to fetch current seating plan from venue-service", zap.Error(err), zap.String("planId", ticket.SeatingPlanID))
-				if errors.Is(err, ErrVenueServiceTimeout) {
-					return nil, ErrVenueServiceTimeout
-				}
-				if errors.Is(err, ErrVenueServiceUnavailable) {
-					return nil, ErrVenueServiceUnavailable
-				}
-				return nil, fmt.Errorf("venue-service lookup failed: %w", err)
-			}
-			if currentPlanResp.Status != "inactive" {
-				return nil, repository.ErrSeatingPlanAlreadyAttached
-			}
-		}
-
 		// If same plan ID is being reattached, treat as idempotent (no-op on plan)
 		if ticket.SeatingPlanID != input.SeatingPlanID {
 			// Fetch the seating plan from venue-service to get assignmentMode

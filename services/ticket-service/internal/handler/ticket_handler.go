@@ -411,8 +411,10 @@ func (h *TicketHandler) Update(c echo.Context) error {
 			return errorResponse(c, http.StatusConflict, "CONFLICT", "Cannot edit a reserved ticket", nil)
 		case errors.Is(err, repository.ErrVersionConflict):
 			return errorResponse(c, http.StatusConflict, "VERSION_CONFLICT", "Ticket was modified concurrently — please retry with fresh data", nil)
+		case errors.Is(err, service.ErrSeatedPriceLocked):
+			return errorResponse(c, http.StatusConflict, "CONFLICT", err.Error(), nil)
 		case errors.Is(err, repository.ErrSeatingPlanAlreadyAttached):
-			return errorResponse(c, http.StatusConflict, "CONFLICT", "Ticket already has a seating plan attached — detach it first", nil)
+			return errorResponse(c, http.StatusConflict, "CONFLICT", "Ticket already has a seating plan attached", nil)
 		case errors.Is(err, service.ErrVenueServiceUnavailable):
 			return errorResponse(c, http.StatusServiceUnavailable, "DEPENDENCY_UNAVAILABLE", "Venue service is temporarily unavailable", nil)
 		case errors.Is(err, service.ErrVenueServiceTimeout):
