@@ -62,10 +62,13 @@ function lookup(result: unknown) {
   executeQueryMock.mockResolvedValue({ ticket: null });
 }
 
-async function admission(searchParams: { orderId?: string; pass?: string } = { orderId: "order-1" }) {
+async function admission(
+  searchParams: { orderId?: string; pass?: string } = { orderId: "order-1" },
+  ticketId = "ticket-1"
+) {
   render(
     await AdmissionPage({
-      params: Promise.resolve({ ticketId: "ticket-1" }),
+      params: Promise.resolve({ ticketId }),
       searchParams: Promise.resolve(searchParams),
     })
   );
@@ -352,5 +355,30 @@ describe("seat labels", () => {
     [undefined, ["—", "—"]],
   ])("should split %s into row and seat", (label, expected) => {
     expect(seatParts(label)).toEqual(expected);
+  });
+});
+
+describe("an address typed in capitals", () => {
+  it("should open the pass it names", async () => {
+    lookup(passes([held(1), held(2)]));
+    await admission({ orderId: "order-1", pass: "CRED-2" });
+
+    expect(qrToken()).toBe("token-2");
+    expect(screen.queryByText(/no longer in your account/i)).not.toBeInTheDocument();
+  });
+
+  it("should still match the order to the ticket", async () => {
+    lookup(passes([]));
+    await admission({ orderId: "order-1" }, "TICKET-1");
+
+    expect(screen.getByText("Payment received — preparing your tickets")).toBeInTheDocument();
+  });
+
+  it("should select the pass to send", async () => {
+    lookup(passes([held(1), held(2)]));
+    await transfer({ pass: "CRED-2" });
+
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    expect(screen.getByRole("link", { current: true })).toHaveTextContent("Pass 02");
   });
 });

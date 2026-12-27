@@ -44,6 +44,14 @@ export async function loadHeldPasses(
   }
 }
 
+/**
+ * Whether an ID taken from the address names the same record as a stored one.
+ * The services accept a UUID in either case, so a page must not tell them apart.
+ */
+export function sameId(stored: string, supplied: unknown): boolean {
+  return typeof supplied === "string" && stored.toLowerCase() === supplied.toLowerCase();
+}
+
 export function orderedPassCount(order: Order): number {
   return order.seats?.length || order.quantity;
 }

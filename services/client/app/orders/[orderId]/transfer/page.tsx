@@ -9,6 +9,7 @@ import {
   orderedPassCount,
   passesStillIssuing,
   passName,
+  sameId,
   seatLabelFor,
   type HeldPass,
 } from "@/lib/admission-passes";
@@ -120,7 +121,7 @@ export default async function TransferPage({ params, searchParams }: Props) {
   // A pass named in the address is that pass or none. Without one, a pass is
   // picked only for a single-ticket order: otherwise the one left in the list
   // may not be the one the user means.
-  const requested = held.passes.find((entry) => entry.pass.id === requestedPassId);
+  const requested = held.passes.find((entry) => sameId(entry.pass.id, requestedPassId));
   const selected = requestedPassId
     ? requested
     : orderedPassCount(order) === 1 && held.passes.length === 1

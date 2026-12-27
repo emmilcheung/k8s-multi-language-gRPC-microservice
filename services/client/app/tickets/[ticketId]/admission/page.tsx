@@ -12,6 +12,7 @@ import {
   orderedPassCount,
   passesStillIssuing,
   passName,
+  sameId,
   seatLabelFor,
   seatParts,
 } from "@/lib/admission-passes";
@@ -90,7 +91,7 @@ export default async function AdmissionPage({ params, searchParams }: Props) {
   if (!held) return failed;
 
   const order =
-    orderLookup?.kind === "ok" && orderLookup.order.ticket.id === ticketId ? orderLookup.order : null;
+    orderLookup?.kind === "ok" && sameId(orderLookup.order.ticket.id, ticketId) ? orderLookup.order : null;
 
   const stillIssuing = passesStillIssuing(order, held);
   const passHref = (passId: string) =>
@@ -167,7 +168,7 @@ export default async function AdmissionPage({ params, searchParams }: Props) {
 
   // A pass named in the address is that pass or none: another code shown in its
   // place could be handed to the wrong person or used up by mistake.
-  const requested = held.passes.find((entry) => entry.pass.id === requestedPassId);
+  const requested = held.passes.find((entry) => sameId(entry.pass.id, requestedPassId));
   if (requestedPassId && !requested) {
     return (
       <PassNotice
