@@ -1,6 +1,6 @@
 import { expect, test } from "@playwright/test";
 import { print } from "graphql";
-import { OrderPaymentDocument } from "../../lib/graphql/generated";
+import { ReplayCompletedPaymentDocument } from "../../lib/graphql/generated";
 import { installNoLegacyPaymentRestGuard } from "./_helpers/expect-no-rest";
 import {
   createOrganizerAccount,
@@ -60,7 +60,7 @@ test("one buyer can pay for and scan standing and seated passes at the same auto
   await signout(page);
 
   await signup(page, uniqueEmail("mixed-buyer"));
-  const codes = new Set<string>();
+  const passes: { place: string; code: string }[] = [];
   // An auto-assigned order takes one section. Each total includes 10% plus $1.50 per ticket.
   for (const zone of [
     { name: "Floor", tab: /Floor • GA/, row: "GA", prefix: "GA", unit: "$20.00", cents: 4700 },
@@ -74,53 +74,70 @@ test("one buyer can pay for and scan standing and seated passes at the same auto
     const id = new URL(page.url()).pathname.split("/").at(-1)!;
     for (const seat of [1, 2]) {
       const item = page.getByText(zone.prefix + seat, { exact: true }).locator("..");
-      await expect(item).toContainText(`${zone.name} · Row ${zone.row} · Seat ${seat}`);
-      await expect(item).toContainText(zone.unit);
+      await expect.soft(item).toContainText(`${zone.name} · Row ${zone.row} · Seat ${seat}`);
+      await expect.soft(item).toContainText(zone.unit);
     }
-    await expect(page.getByText("Complete Payment", { exact: true }).locator("..")).toContainText(
+    await expect.soft(page.getByText("Complete Payment", { exact: true }).locator("..")).toContainText(
       `$${(zone.cents / 100).toFixed(2)}`
     );
     await payAndWaitForComplete(page);
 
-    // Verify the payment service's captured amount independently of the order summary.
-    const payment = await page.request.post(`${process.env.NEXT_PUBLIC_API_URL ?? "http://localhost:8000"}/graphql`, {
-      data: { query: print(OrderPaymentDocument), variables: { id } },
-    });
-    expect(payment.ok()).toBe(true);
-    expect((await payment.json()).data?.order?.payment).toEqual({
-      orderId: id, amount: zone.cents, status: "CAPTURED",
+    // PaymentsService.charge returns the stored payment for a completed order.
+    // Omitting both payment sources means this replay cannot initiate or resume a charge.
+    await test.step(`Verify ${zone.name} capture`, async () => {
+      const kong = process.env.NEXT_PUBLIC_API_URL ?? "http://localhost:8000";
+      const response = await page.request.post(`${kong}/graphql`, {
+        data: { query: print(ReplayCompletedPaymentDocument), variables: { orderId: id } },
+      });
+      await expect.soft(response).toBeOK();
+      if (!response.ok()) return;
+      const { data, errors } = await response.json();
+      expect.soft(errors ?? []).toEqual([]);
+      expect.soft(data?.createPayment).toEqual({ orderId: id, amount: zone.cents, status: "CAPTURED" });
     });
 
     await page.goto(`/tickets/${ticket}/admission?orderId=${id}`);
+    const rows = page.getByRole("listitem").filter({ has: page.getByRole("link", { name: /^Show Pass/ }) });
+    await expect.soft(rows, `${zone.name} passes`).toHaveCount(2, { timeout: 90_000 });
+    // The admission list sorts by seat label. Check the labels separately so
+    // an incorrect name still lets us exercise the code at the scanner.
     for (const seat of [1, 2]) {
-      const entry = page.getByRole("listitem").filter({ hasText: `${zone.name} · Seat ${zone.prefix}${seat}` });
-      const show = entry.getByRole("link", { name: /Show Pass/ });
-      await show.click({ timeout: 90_000 });
-      await expect(show).toHaveAttribute("aria-current", "true");
-      for (const [field, value] of [["Section", zone.name], ["Row", zone.row], ["Seat", String(seat)]]) {
-        await expect(page.getByText(field, { exact: true }).locator("..")).toHaveText(field + value);
-      }
-      const qr = page.getByAltText("Admission QR code");
-      await expect(qr).toBeVisible();
-      const code = await qr.getAttribute("data-qr-token");
-      if (!code) throw new Error("Missing admission code");
-      codes.add(code);
+      const place = `${zone.name} · Seat ${zone.prefix}${seat}`;
+      const entry = rows.nth(seat - 1);
+      if (!(await entry.count())) continue;
+      await test.step(`Open ${place}`, async () => {
+        await expect.soft(entry).toContainText(place);
+        const show = entry.getByRole("link", { name: /^Show Pass/ });
+        await show.click();
+        await expect(show).toHaveAttribute("aria-current", "true");
+        for (const [field, value] of [["Section", zone.name], ["Row", zone.row], ["Seat", String(seat)]]) {
+          await expect.soft(page.getByText(field, { exact: true }).locator("..")).toHaveText(field + value);
+        }
+        const qr = page.getByAltText("Admission QR code");
+        await expect.soft(qr).toBeVisible();
+        if (!(await qr.count())) return;
+        const code = await qr.getAttribute("data-qr-token");
+        expect.soft(Boolean(code), `Missing admission code for ${place}`).toBe(true);
+        if (code) passes.push({ place, code });
+      });
     }
   }
-  expect(codes.size).toBe(4);
-  checkPayment();
+  expect.soft(new Set(passes.map(({ code }) => code)).size).toBe(4);
   await signout(page);
   await page.getByLabel("Email").fill(seller);
   await page.getByLabel("Password").fill(PASSWORD);
   await page.getByRole("button", { name: /sign in/i }).click();
   await page.waitForURL("/");
-  for (const code of codes) {
-    await page.goto(`/scan?eventId=${ticket}`);
-    await page.getByRole("button", { name: /enter token manually/i }).click();
-    await page.locator("#scanner-token").fill(code);
-    for (const result of [/^admitted$/i, /^already used$/i]) {
-      await page.getByRole("button", { name: /check in attendee/i }).click();
-      await expect(page.locator("aside").getByText(result)).toBeVisible({ timeout: 15_000 });
-    }
+  for (const { place, code } of passes) {
+    await test.step(`Admit ${place} once and refuse its second scan`, async () => {
+      await page.goto(`/scan?eventId=${ticket}`);
+      await page.getByRole("button", { name: /enter token manually/i }).click();
+      await page.locator("#scanner-token").fill(code);
+      for (const result of [/^admitted$/i, /^already used$/i]) {
+        await page.getByRole("button", { name: /check in attendee/i }).click();
+        await expect.soft(page.locator("aside").getByText(result)).toBeVisible({ timeout: 15_000 });
+      }
+    });
   }
+  checkPayment();
 });
