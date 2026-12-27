@@ -15,7 +15,7 @@ export function ReplacePlanButton({ action }: ReplacePlanButtonProps) {
   return (
     <form action={formAction} className="flex flex-col gap-2">
       {state?.error && (
-        <p className="text-sm text-destructive flex items-center gap-1.5">
+        <p role="alert" className="text-sm text-rose-200 max-w-xs flex items-center gap-1.5">
           <AlertCircle className="w-4 h-4 shrink-0" />
           {state.error}
         </p>

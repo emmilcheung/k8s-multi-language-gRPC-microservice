@@ -42,7 +42,8 @@ func (s *TicketGrpcServer) GetTicket(ctx context.Context, req *v1.GetTicketReque
 		return nil, status.Error(codes.InvalidArgument, "ticket_id is required")
 	}
 
-	ticket, err := s.repo.FindByID(ctx, req.TicketId)
+	// Checkout needs the current attachment, even after a cached GA read.
+	ticket, err := s.repo.FindByIDUncached(ctx, req.TicketId)
 	if err != nil {
 		if errors.Is(err, repository.ErrTicketNotFound) {
 			return nil, status.Errorf(codes.NotFound, "ticket not found: %s", req.TicketId)
@@ -52,16 +53,17 @@ func (s *TicketGrpcServer) GetTicket(ctx context.Context, req *v1.GetTicketReque
 	}
 
 	resp := &v1.GetTicketResponse{
-		TicketId:   ticket.ID,
-		Title:      ticket.Title,
-		Price:      ticket.Price,
-		UserId:     ticket.UserID,
-		AccountId:  ticket.AccountID,
-		OrderId:    ticket.OrderID,
-		Version:    int64(ticket.Version),
-		CreatedAt:  timestamppb.New(ticket.CreatedAt),
-		UpdatedAt:  timestamppb.New(ticket.UpdatedAt),
-		TicketType: ticket.TicketType, // WS3: populated when ticket is attached to seating plan
+		TicketId:      ticket.ID,
+		Title:         ticket.Title,
+		Price:         ticket.Price,
+		UserId:        ticket.UserID,
+		AccountId:     ticket.AccountID,
+		OrderId:       ticket.OrderID,
+		Version:       int64(ticket.Version),
+		CreatedAt:     timestamppb.New(ticket.CreatedAt),
+		UpdatedAt:     timestamppb.New(ticket.UpdatedAt),
+		SeatingPlanId: ticket.SeatingPlanID,
+		TicketType:    ticket.TicketType, // WS3: populated when ticket is attached to seating plan
 	}
 	// WS8: Populate event data if present
 	if ticket.Event != nil {
@@ -145,7 +147,7 @@ func (s *TicketGrpcServer) ReserveQuota(ctx context.Context, req *v1.ReserveQuot
 	}
 
 	// Look up the ticket first so we can return ticket metadata in the response.
-	ticket, err := s.repo.FindByID(ctx, req.TicketId)
+	ticket, err := s.repo.FindByIDUncached(ctx, req.TicketId)
 	if err != nil {
 		if errors.Is(err, repository.ErrTicketNotFound) {
 			return nil, status.Errorf(codes.NotFound, "ticket not found: %s", req.TicketId)

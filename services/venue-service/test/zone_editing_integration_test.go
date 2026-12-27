@@ -149,6 +149,28 @@ func TestZoneEditing(t *testing.T) {
 	pool := startBackfillPool(t)
 	ctx := context.Background()
 
+	t.Run("organizer range from row 2 through 4 follows physical order", func(t *testing.T) {
+		f := newZoneFixture(t, pool)
+		plan := f.plan("single")
+		zone := f.zone(plan, fmt.Sprintf(seated, "A", 12, 2))
+		seats, err := f.sections.ZoneSeats(ctx, plan, zone)
+		require.NoError(t, err)
+		require.Len(t, seats, 24)
+		for i, seat := range seats {
+			require.Equal(t, fmt.Sprintf("R%d", i/2+1), seat.RowLabel)
+			require.Equal(t, i%2+1, seat.ColumnNumber)
+		}
+		var ids []string
+		for _, seat := range seats[2:8] {
+			ids = append(ids, seat.ID)
+		}
+		result, err := f.sections.SetClosed(ctx, plan, zone, ids, false, true)
+		require.NoError(t, err)
+		require.Equal(t, 6, result.Changed)
+		require.Equal(t, 6, f.count(`SELECT count(*) FROM seats WHERE section_id = $1
+			AND row_label IN ('R2', 'R3', 'R4') AND status = 'BLOCKED'`, zone))
+	})
+
 	t.Run("seats follow every change of size and type", func(t *testing.T) {
 		f := newZoneFixture(t, pool)
 		plan := f.plan("single")
@@ -309,7 +331,7 @@ func TestZoneEditing(t *testing.T) {
 		assert.Equal(t, []string{"added", "first", "second", "third"}, names())
 	})
 
-	t.Run("only the owner, only through the zone's own plan, only while draft", func(t *testing.T) {
+	t.Run("only the owner, only through the zone's own plan, including after opening", func(t *testing.T) {
 		f := newZoneFixture(t, pool)
 		plan, other := f.plan("single"), f.plan("single")
 		z := f.zone(plan, fmt.Sprintf(seated, "A", 1, 2))
@@ -334,11 +356,17 @@ func TestZoneEditing(t *testing.T) {
 		for _, status := range []repository.PlanStatus{repository.PlanStatusActive, repository.PlanStatusInactive} {
 			require.Equal(t, status, f.status(plan))
 			for _, c := range calls {
-				code, out := f.do(c.method, plan+"/sections/"+z+c.suffix, c.body)
-				assert.Equal(t, http.StatusConflict, code, "%s %s%s: %v", status, c.method, c.suffix, out)
+				code, _ := f.serve(f.echo, uuid.NewString(), c.method, "/api/seating-plans/"+plan+"/sections/"+z+c.suffix, c.body)
+				assert.Equal(t, http.StatusForbidden, code)
 			}
-			code, _ := f.do(http.MethodPost, plan+"/sections", fmt.Sprintf(seated, "B", 1, 1))
-			assert.Equal(t, http.StatusConflict, code)
+			added := f.zone(plan, fmt.Sprintf(seated, "B", 1, 1))
+			code, out := f.do(http.MethodPatch, plan+"/sections/"+added, `{"rowCount":3}`)
+			require.Equal(t, http.StatusOK, code, out)
+			code, out = f.do(http.MethodPost, plan+"/sections/"+added+"/duplicate", `{"name":"Copy"}`)
+			require.Equal(t, http.StatusCreated, code, out)
+			assert.Equal(t, 3, f.seats(out["id"].(string)))
+			code, out = f.do(http.MethodDelete, plan+"/sections/"+added, "")
+			require.Equal(t, http.StatusNoContent, code, out)
 			if status == repository.PlanStatusActive {
 				code, _ := f.do(http.MethodPost, plan+"/deactivate", "")
 				require.Equal(t, http.StatusOK, code)
@@ -907,8 +935,8 @@ func TestZoneEditing(t *testing.T) {
 		priced := newPlan(repository.PlanStatusActive)
 		_, err := pool.Exec(ctx, `UPDATE sections SET price_tier_id = (SELECT price_tier_id FROM sections WHERE plan_id = $1 AND price_tier_id IS NOT NULL LIMIT 1) WHERE plan_id = $1`, priced)
 		require.NoError(t, err)
-		assert.Nil(t, graphQL(priced)["errors"])
-		assert.Equal(t, "section", mode(priced))
+		assert.Contains(t, fmt.Sprint(graphQL(priced)["errors"]), repository.ErrModeLocked.Error())
+		assert.Equal(t, "single", mode(priced))
 	})
 }
 

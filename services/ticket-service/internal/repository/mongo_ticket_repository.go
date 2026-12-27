@@ -1182,6 +1182,9 @@ func (r *MongoTicketRepository) CreateReservation(ctx context.Context, res *Tick
 	// exhausted), we disambiguate with a follow-up read.
 	ticketFilter := bson.M{
 		"_id": res.TicketID,
+		// A plan may have been attached since ReserveQuota checked. GA tickets
+		// omit this field on insert or store the empty string on update.
+		"seatingPlanId": bson.M{"$in": bson.A{nil, ""}},
 		"$expr": bson.M{
 			"$lte": bson.A{
 				bson.M{"$add": bson.A{"$reserved", "$sold", res.Quantity}},
@@ -1215,7 +1218,7 @@ func (r *MongoTicketRepository) CreateReservation(ctx context.Context, res *Tick
 		return fmt.Errorf("increment ticket reserved counter: %w", updErr)
 	}
 	if result.MatchedCount == 0 {
-		// Filter did not match — either the ticket disappeared or quota is now exhausted.
+		// The ticket disappeared, became seated, or ran out of quota.
 		if redisReserved {
 			r.releaseHold(ctx, qh)
 		}

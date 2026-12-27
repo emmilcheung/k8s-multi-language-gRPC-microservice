@@ -89,6 +89,25 @@ it("offers the same numbered map in automatic mode and submits only section and 
   expect(Object.fromEntries(auto.mock.calls[0][3])).toEqual({ sectionId: "floor", quantity: "2" });
 });
 
+it.each([true, false])("groups blank seats in numeric rows (mixed labels: %s)", async (mixed) => {
+  const section = data.seatingPlan.sections[0];
+  const original = section.seats;
+  section.seats = [[10, 1], [2, 2], [2, 1]].map(([row, columnNumber]) => ({
+    ...seat(mixed && columnNumber === 1 ? `R${row}S1` : "", `${row}-${columnNumber}`),
+    rowLabel: `R${row}`, columnNumber,
+  }));
+  try {
+    await openMap();
+    const [first, second, last] = buttons();
+    expect(first).toHaveAccessibleName(mixed ? "Seat R2S1, available" : "Seat R2·1, available");
+    expect(second).toHaveAccessibleName("Seat R2·2, available");
+    expect(second.parentElement).toBe(first.parentElement);
+    expect(last).toHaveAccessibleName(mixed ? "Seat R10S1, available" : "Seat R10·1, available");
+  } finally {
+    section.seats = original;
+  }
+});
+
 it("names blank seats by stored coordinates and submits the corresponding ID", async () => {
   const original = data.seatingPlan.sections[0].seats;
   data.seatingPlan.sections[0].seats = [12, 2].map((columnNumber) => ({
@@ -112,5 +131,31 @@ it("names blank seats by stored coordinates and submits the corresponding ID", a
     expect(manual.mock.calls[0][3].get("seatIds")).toBe('["legacy-12"]');
   } finally {
     data.seatingPlan.sections[0].seats = original;
+  }
+});
+
+it("groups custom and blank labels by stored row before letter rows", async () => {
+  const section = data.seatingPlan.sections[0];
+  const original = section.seats;
+  const physicalSeat = (label: string, rowLabel: string, columnNumber: number) => ({
+    ...seat(label, rowLabel + "-" + columnNumber), rowLabel, columnNumber,
+  });
+  section.seats = [
+    physicalSeat("A-1", "A", 1),
+    physicalSeat("R10S1", "R10", 1),
+    physicalSeat("", "R2", 2),
+    physicalSeat("Box-1", "R2", 1),
+  ];
+  try {
+    await openMap();
+    const [box, blank, tenth, letter] = buttons();
+    expect(box).toHaveAccessibleName("Seat Box-1, available");
+    expect(box).toHaveTextContent(/^1$/);
+    expect(blank).toHaveAccessibleName("Seat R2·2, available");
+    expect(blank.parentElement).toBe(box.parentElement);
+    expect(tenth).toHaveAccessibleName("Seat R10S1, available");
+    expect(letter).toHaveAccessibleName("Seat A-1, available");
+  } finally {
+    section.seats = original;
   }
 });

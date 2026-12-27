@@ -768,9 +768,10 @@ services:
                 - |
                   {{JWT_SUB_LUA}}
 
-      # Protected: list seating plans by venue — JWT required; results scoped to caller in venue-service
+      # Protected: list seating plans and organizer seat details — JWT required; results scoped to caller in venue-service
       - name: venue-seating-plans-list
         paths:
+          - ~/api/seating-plans/[^/]+/sections/[^/]+/seats$
           - ~/api/seating-plans$
         methods: [GET]
         strip_path: false

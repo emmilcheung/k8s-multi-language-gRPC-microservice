@@ -337,6 +337,9 @@ func (h *PlanHandler) Update(c echo.Context) error {
 		return err
 	})
 	if err != nil {
+		if errors.Is(err, repository.ErrModeLocked) {
+			return c.JSON(http.StatusConflict, errorResponse(err.Error()))
+		}
 		var unpriced *repository.UnpricedZonesError
 		if errors.As(err, &unpriced) {
 			return c.JSON(http.StatusUnprocessableEntity, unpricedResponse(unpriced))
@@ -407,6 +410,8 @@ func (h *PlanHandler) Activate(c echo.Context) error {
 			return c.JSON(http.StatusUnprocessableEntity, errorResponse(err.Error()))
 		case errors.Is(err, repository.ErrPlanNotFound):
 			return c.JSON(http.StatusNotFound, errorResponse("seating plan not found"))
+		case errors.Is(err, repository.ErrPlanReplaced):
+			return c.JSON(http.StatusConflict, errorResponse(err.Error()))
 		case errors.Is(err, repository.ErrPlanAlreadyActive):
 			return c.JSON(http.StatusConflict, errorResponse("plan is already active"))
 		case errors.Is(err, repository.ErrPlanHasNoSections):
@@ -480,8 +485,7 @@ type saveLayoutRequest struct {
 }
 
 // SaveLayout handles PATCH /api/seating-plans/:id/layout.
-// Persists the free-form 2-D canvas layout blob for a draft seating plan.
-// Only the plan owner may call this endpoint and only while the plan is in draft.
+// Saves positions subject to the same live-plan rules as zone edits.
 func (h *PlanHandler) SaveLayout(c echo.Context) error {
 	organizerID := c.Request().Header.Get("X-User-Id")
 	if organizerID == "" {
@@ -525,8 +529,8 @@ func (h *PlanHandler) SaveLayout(c echo.Context) error {
 		switch {
 		case errors.Is(err, repository.ErrPlanNotFound):
 			return c.JSON(http.StatusNotFound, errorResponse("seating plan not found"))
-		case errors.Is(err, repository.ErrPlanAlreadyActive):
-			return c.JSON(http.StatusConflict, errorResponse("layout can only be saved while plan is in draft"))
+		case errors.Is(err, repository.ErrZonePositionLocked):
+			return c.JSON(http.StatusConflict, errorResponse(err.Error()))
 		default:
 			h.log.Error("plan save-layout failed", zap.Error(err), zap.String("planId", id))
 			return c.JSON(http.StatusInternalServerError, errorResponse("internal error"))

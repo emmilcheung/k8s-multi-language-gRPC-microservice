@@ -151,6 +151,8 @@ func (s *VenueGrpcServer) ReserveHeldSeats(ctx context.Context, req *venuev1.Res
 	// ticketResp.Price is passed for price fallback resolution.
 	if err := s.reservationRepo.AtomicReserveAndCreate(ctx, req.SeatIds, res, ticketResp.Price, s.seatLimit(ticketResp)); err != nil {
 		switch err {
+		case repository.ErrPlanNotActive:
+			return nil, status.Error(codes.FailedPrecondition, err.Error())
 		case repository.ErrSeatLimitExceeded:
 			return nil, status.Error(codes.FailedPrecondition, SeatLimitExceededMessage)
 		case repository.ErrSeatNotAvailable:
@@ -284,6 +286,8 @@ func (s *VenueGrpcServer) AutoAssignAndReserve(ctx context.Context, req *venuev1
 			return s.refuseAutoAssign(ctx, req.ReservationId)
 		case errors.Is(err, repository.ErrSeatNotAvailable):
 			return s.contendedAutoAssign(ctx, req, choose)
+		case errors.Is(err, repository.ErrPlanNotActive):
+			return nil, status.Error(codes.FailedPrecondition, err.Error())
 		case errors.Is(err, repository.ErrSeatLimitExceeded):
 			return nil, status.Error(codes.FailedPrecondition, SeatLimitExceededMessage)
 		case errors.Is(err, repository.ErrReservationAlreadyDone):
@@ -464,6 +468,7 @@ func (s *VenueGrpcServer) GetSeatingPlan(ctx context.Context, req *venuev1.GetSe
 		Status:         string(plan.Status),
 		AssignmentMode: plan.AssignmentMode,
 		PricingMode:    plan.PricingMode,
+		ReplacesPlanId: plan.ReplacesPlanID,
 	}, nil
 }
 

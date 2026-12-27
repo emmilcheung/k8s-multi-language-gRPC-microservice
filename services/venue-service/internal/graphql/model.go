@@ -240,17 +240,19 @@ const (
 	SeatStatusAvailable SeatStatus = "AVAILABLE"
 	SeatStatusHeld      SeatStatus = "HELD"
 	SeatStatusSold      SeatStatus = "SOLD"
+	SeatStatusBlocked   SeatStatus = "BLOCKED"
 )
 
 var AllSeatStatus = []SeatStatus{
 	SeatStatusAvailable,
 	SeatStatusHeld,
 	SeatStatusSold,
+	SeatStatusBlocked,
 }
 
 func (e SeatStatus) IsValid() bool {
 	switch e {
-	case SeatStatusAvailable, SeatStatusHeld, SeatStatusSold:
+	case SeatStatusAvailable, SeatStatusHeld, SeatStatusSold, SeatStatusBlocked:
 		return true
 	}
 	return false

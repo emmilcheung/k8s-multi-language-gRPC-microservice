@@ -10,8 +10,14 @@ import (
 // own price and its seats change together.
 
 var (
-	// ErrPlanNotDraft is returned when zones of an active or inactive plan are changed.
-	ErrPlanNotDraft = errors.New("zones can only be changed while the plan is in draft")
+	ErrReplacementUnsafe  = errors.New("only a paused plan without holds or order history can be replaced. Edit the current plan instead")
+	ErrPlanReplaced       = errors.New("this plan has been replaced. Open its replacement to resume sales")
+	ErrPlanNotDraft       = errors.New("existing zone prices cannot change after sales open; add a new zone")
+	ErrModeLocked         = errors.New("ticket and pricing modes cannot change after sales open")
+	ErrZonePositionLocked = errors.New("a zone with sold or reserved seats cannot be renamed or moved")
+	ErrZoneNeedsPrice     = errors.New("new zones need a price on this plan")
+	ErrSeatSelection      = errors.New("select seats from this zone only")
+	ErrLiveGA             = errors.New("only seated zones can be added or resized after sales open")
 	// ErrZoneInUse is returned when a zone has held, reserved or sold seats, so
 	// it must stay as it is.
 	ErrZoneInUse = errors.New("zone has held, reserved or sold seats and cannot be changed")
@@ -60,9 +66,8 @@ func (s *Section) Capacity() int {
 // CheckActivation is the one rule for whether a plan with these zones may go on
 // sale. It is applied by PlanRepository.Activate, so every caller gets it.
 //
-// The GA and zone price rules apply only when a draft first goes on sale. A
-// paused plan's zones cannot be edited, so refusing to resume it would strand
-// it; its unpriced zones sell at the ticket's price.
+// The GA and zone price rules apply only when a draft first goes on sale. Legacy
+// paused plans may already have unpriced zones selling at the ticket price.
 func CheckActivation(status PlanStatus, pricingMode string, zones []*Section) error {
 	total := 0
 	for _, z := range zones {
@@ -105,7 +110,7 @@ type PriceChange struct {
 	Price *string
 }
 
-// NewZone is a zone to add to a draft plan.
+// NewZone is a zone to add to a plan.
 type NewZone struct {
 	Section      Section
 	Price        *string // nil keeps Section.PriceTierID (which may be empty)
@@ -122,13 +127,30 @@ type ZoneChanges struct {
 	Price        PriceChange
 }
 
-// ZoneRepository changes the zones of draft plans. Each call is one transaction
+// ZoneRepository changes the zones of a plan. Each call is one transaction
 // that locks the plan row, so it cannot interleave with activation. A zone
 // named under the wrong plan is ErrSectionNotFound.
 type ZoneRepository interface {
+	ReplacePausedPlan(ctx context.Context, planID, ticketID string) (string, error)
+	ZoneSeats(ctx context.Context, planID, sectionID string) ([]ZoneSeat, error)
+	SetClosed(ctx context.Context, planID, sectionID string, ids []string, all, closed bool) (SeatChanges, error)
 	CreateZone(ctx context.Context, z NewZone) (*Section, error)
 	UpdateZone(ctx context.Context, planID, sectionID string, c ZoneChanges) (before, after *Section, err error)
 	DuplicateZone(ctx context.Context, planID, sectionID, name string) (*Section, error)
 	// DeleteZone also removes the zone's node from the saved layout.
 	DeleteZone(ctx context.Context, planID, sectionID string) (*Section, error)
+}
+
+// ZoneSeat deliberately omits buyer and hold details.
+type ZoneSeat struct {
+	ID           string     `json:"id"`
+	Label        string     `json:"label"`
+	RowLabel     string     `json:"rowLabel"`
+	ColumnNumber int        `json:"columnNumber"`
+	Status       SeatStatus `json:"status"`
+}
+
+type SeatChanges struct {
+	Changed int        `json:"changed"`
+	Skipped []ZoneSeat `json:"skipped"`
 }

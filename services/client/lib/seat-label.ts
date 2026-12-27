@@ -1,3 +1,7 @@
+export function seatDisplayLabel(seat: { label: string; rowLabel: string; columnNumber: number }) {
+  return seat.label.trim() ? seat.label : `${seat.rowLabel}·${seat.columnNumber}`;
+}
+
 // The venue label travels with the seat ID into the reservation and order.
 // Split it only for layouts with separate row and seat fields. An unfamiliar
 // label must remain readable rather than acquire a position-based name.

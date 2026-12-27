@@ -17,6 +17,7 @@ import com.ticketing.orders.exception.ForbiddenException;
 import com.ticketing.orders.exception.NotFoundException;
 import com.ticketing.orders.grpc.AutoAssignAndReserveResponse;
 import com.ticketing.orders.grpc.GetSeatingPlanResponse;
+import com.ticketing.orders.grpc.GetTicketResponse;
 import com.ticketing.orders.grpc.ReserveHeldSeatsResponse;
 import com.ticketing.orders.grpc.ReserveQuotaResponse;
 import com.ticketing.orders.grpc.SeatDetail;
@@ -795,10 +796,7 @@ class OrderServiceTest {
         req.setSeatIds(List.of(seatId.toString()));
         req.setQuantity(1);
 
-        GetSeatingPlanResponse planResponse = GetSeatingPlanResponse.newBuilder()
-                .setAssignmentMode("manual")
-                .build();
-        when(venueServiceClient.getSeatingPlan(planId.toString())).thenReturn(planResponse);
+        stubActivePlan(planId, "manual");
         when(venueServiceClient.reserveHeldSeats(
                 eq(planId.toString()), eq(ticketId.toString()), any(UUID.class),
                 eq(userId), anyList(), any(Instant.class)))
@@ -836,10 +834,7 @@ class OrderServiceTest {
         req.setSeatIds(List.of(seatId.toString()));
         req.setQuantity(1);
 
-        GetSeatingPlanResponse planResponse = GetSeatingPlanResponse.newBuilder()
-                .setAssignmentMode("manual")
-                .build();
-        when(venueServiceClient.getSeatingPlan(planId.toString())).thenReturn(planResponse);
+        stubActivePlan(planId, "manual");
         when(venueServiceClient.reserveHeldSeats(
                 eq(planId.toString()), eq(ticketId.toString()), any(UUID.class),
                 eq(userId), anyList(), any(Instant.class)))
@@ -872,10 +867,7 @@ class OrderServiceTest {
         req.setSeatIds(List.of(seatId.toString()));
         req.setQuantity(1);
 
-        GetSeatingPlanResponse planResponseCompensate = GetSeatingPlanResponse.newBuilder()
-                .setAssignmentMode("manual")
-                .build();
-        when(venueServiceClient.getSeatingPlan(planId.toString())).thenReturn(planResponseCompensate);
+        stubActivePlan(planId, "manual");
         when(venueServiceClient.reserveHeldSeats(
                 eq(planId.toString()), eq(ticketId.toString()), any(UUID.class),
                 eq(userId), anyList(), any(Instant.class)))
@@ -910,10 +902,7 @@ class OrderServiceTest {
         req.setSeatIds(List.of(seatId.toString()));
         req.setQuantity(1);
 
-        GetSeatingPlanResponse planResponse = GetSeatingPlanResponse.newBuilder()
-                .setAssignmentMode("manual")
-                .build();
-        when(venueServiceClient.getSeatingPlan(planId.toString())).thenReturn(planResponse);
+        stubActivePlan(planId, "manual");
         when(venueServiceClient.reserveHeldSeats(
                 eq(planId.toString()), eq(ticketId.toString()), any(UUID.class),
                 eq(userId), anyList(), any(Instant.class)))
@@ -952,10 +941,7 @@ class OrderServiceTest {
         req.setSectionId(sectionId.toString());
         req.setQuantity(1);
 
-        GetSeatingPlanResponse planResponseAuto = GetSeatingPlanResponse.newBuilder()
-                .setAssignmentMode("auto")
-                .build();
-        when(venueServiceClient.getSeatingPlan(planId.toString())).thenReturn(planResponseAuto);
+        stubActivePlan(planId, "auto");
         when(venueServiceClient.autoAssignAndReserve(
                 eq(planId.toString()), eq(ticketId.toString()), eq(sectionId.toString()),
                 any(UUID.class), eq(userId), eq(1), any(Instant.class)))
@@ -1018,8 +1004,7 @@ class OrderServiceTest {
         req.setPlanId(planId.toString());
         req.setSeatIds(List.of(seatId.toString()));
         req.setQuantity(1);
-        when(venueServiceClient.getSeatingPlan(planId.toString()))
-                .thenReturn(GetSeatingPlanResponse.newBuilder().setAssignmentMode("manual").build());
+        stubActivePlan(planId, "manual");
         // venue-service rejects a reserve on a RELEASED id (server.go ReserveHeldSeats); the key's
         // derived reservationId is therefore permanently dead and only a new key can succeed.
         when(venueServiceClient.reserveHeldSeats(
@@ -1119,8 +1104,7 @@ class OrderServiceTest {
         req.setPlanId(planId.toString());
         req.setSeatIds(List.of(seatId.toString()));
         req.setQuantity(1);
-        when(venueServiceClient.getSeatingPlan(planId.toString()))
-                .thenReturn(GetSeatingPlanResponse.newBuilder().setAssignmentMode("manual").build());
+        stubActivePlan(planId, "manual");
         when(venueServiceClient.reserveHeldSeats(
                 eq(planId.toString()), eq(ticketId.toString()), any(UUID.class),
                 eq(userId), anyList(), any(Instant.class)))
@@ -1183,8 +1167,7 @@ class OrderServiceTest {
         req.setPlanId(planId.toString());
         req.setSectionId(sectionId.toString());
         req.setQuantity(1);
-        when(venueServiceClient.getSeatingPlan(planId.toString()))
-                .thenReturn(GetSeatingPlanResponse.newBuilder().setAssignmentMode("auto").build());
+        stubActivePlan(planId, "auto");
         when(venueServiceClient.autoAssignAndReserve(
                 eq(planId.toString()), eq(ticketId.toString()), eq(sectionId.toString()),
                 any(UUID.class), eq(userId), eq(1), any(Instant.class)))
@@ -1228,8 +1211,7 @@ class OrderServiceTest {
         req.setPlanId(planId.toString());
         req.setSectionId(sectionId.toString());
         req.setQuantity(quantity);
-        when(venueServiceClient.getSeatingPlan(planId.toString()))
-                .thenReturn(GetSeatingPlanResponse.newBuilder().setAssignmentMode("auto").build());
+        stubActivePlan(planId, "auto");
         var stubbing = when(venueServiceClient.autoAssignAndReserve(
                 eq(planId.toString()), eq(ticketId.toString()), eq(sectionId.toString()),
                 any(UUID.class), eq(userId), eq(quantity), any(Instant.class)));
@@ -1392,5 +1374,83 @@ class OrderServiceTest {
         verify(venueServiceClient, never()).releaseSeatReservation(any(), anyString());
         assertThat(meterRegistry.counter("order.keyed.uncompensated", "flow", "seated_auto").count())
                 .isEqualTo(1.0);
+    }
+
+    private void stubActivePlan(UUID plan, String mode) {
+        when(venueServiceClient.getSeatingPlan(plan.toString())).thenReturn(GetSeatingPlanResponse.newBuilder()
+                .setPlanId(plan.toString()).setTicketId(ticketId.toString()).setStatus("active")
+                .setAssignmentMode(mode).build());
+        when(ticketServiceClient.getTicket(ticketId)).thenReturn(GetTicketResponse.newBuilder()
+                .setTicketId(ticketId.toString()).setSeatingPlanId(plan.toString()).build());
+    }
+
+    private CreateOrderRequest seatedRequest(String mode, String status, UUID owner, UUID attached) {
+        UUID plan = UUID.randomUUID();
+        CreateOrderRequest req = new CreateOrderRequest();
+        req.setTicketId(ticketId.toString());
+        req.setPlanId(plan.toString());
+        req.setQuantity(1);
+        if ("manual".equals(mode)) {
+            req.setSeatIds(List.of(UUID.randomUUID().toString()));
+        } else {
+            req.setSectionId(UUID.randomUUID().toString());
+        }
+        when(venueServiceClient.getSeatingPlan(plan.toString())).thenReturn(GetSeatingPlanResponse.newBuilder()
+                .setPlanId(plan.toString()).setTicketId(owner.toString()).setStatus(status)
+                .setAssignmentMode(mode).build());
+        when(ticketServiceClient.getTicket(ticketId)).thenReturn(GetTicketResponse.newBuilder()
+                .setTicketId(ticketId.toString()).setSeatingPlanId((attached == null ? plan : attached).toString())
+                .build());
+        return req;
+    }
+
+    @Test
+    void inactiveAutoPlanCannotStartAnOrder() {
+        var req = seatedRequest("auto", "inactive", ticketId, null);
+        assertThatThrownBy(() -> orderService.createSeatedOrder(userId, req))
+                .isInstanceOf(ConflictException.class).hasMessage("Seating plan is not active");
+        verify(venueServiceClient, never()).autoAssignAndReserve(any(), any(), any(), any(), any(), anyInt(), any());
+        assertNothingWritten();
+    }
+
+    @Test
+    void activePlanForAnotherTicketCannotBypassPause() {
+        var req = seatedRequest("manual", "active", UUID.randomUUID(), null);
+        assertThatThrownBy(() -> orderService.createSeatedOrder(userId, req))
+                .isInstanceOf(BadRequestException.class);
+        verify(venueServiceClient, never()).reserveHeldSeats(any(), any(), any(), any(), any(), any());
+        assertNothingWritten();
+    }
+
+    @Test
+    void anotherActivePlanForSameTicketCannotBypassPause() {
+        var req = seatedRequest("auto", "active", ticketId, UUID.randomUUID());
+        assertThatThrownBy(() -> orderService.createSeatedOrder(userId, req))
+                .isInstanceOf(BadRequestException.class);
+        verify(venueServiceClient, never()).autoAssignAndReserve(any(), any(), any(), any(), any(), anyInt(), any());
+        assertNothingWritten();
+    }
+
+    @Test
+    void inactiveManualPlanDelegatesHoldOwnershipAndExpiryToVenue() {
+        var req = seatedRequest("manual", "inactive", ticketId, null);
+        when(venueServiceClient.reserveHeldSeats(eq(req.getPlanId()), eq(ticketId.toString()), any(),
+                eq(userId), eq(req.getSeatIds()), any())).thenThrow(new ConflictException("Seating plan is not active"));
+        assertThatThrownBy(() -> orderService.createSeatedOrder(userId, req))
+                .isInstanceOf(ConflictException.class).hasMessage("Seating plan is not active");
+        verify(venueServiceClient).reserveHeldSeats(eq(req.getPlanId()), eq(ticketId.toString()), any(),
+                eq(userId), eq(req.getSeatIds()), any());
+        assertNothingWritten();
+    }
+
+    @Test
+    void unattachedTicketCannotUseAnActiveManualPlan() {
+        var req = seatedRequest("manual", "active", ticketId, null);
+        when(ticketServiceClient.getTicket(ticketId)).thenReturn(GetTicketResponse.newBuilder()
+                .setTicketId(ticketId.toString()).build());
+        assertThatThrownBy(() -> orderService.createSeatedOrder(userId, req))
+                .isInstanceOf(BadRequestException.class);
+        verify(venueServiceClient, never()).reserveHeldSeats(any(), any(), any(), any(), any(), any());
+        assertNothingWritten();
     }
 }

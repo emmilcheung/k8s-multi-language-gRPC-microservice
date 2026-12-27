@@ -5,7 +5,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"regexp"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/acme/ticket-service/internal/audit"
@@ -225,13 +227,33 @@ func (s *TicketService) ListTickets(ctx context.Context, p repository.Pagination
 	return tickets, nil
 }
 
+var ErrSeatedPriceLocked = errors.New("the ticket price cannot change after sales open; add a zone with its own price")
+
+var decimalPriceRE = regexp.MustCompile(`^\d{1,15}(\.\d{1,4})?$`)
+
+// ValidPrice checks the decimal format accepted by the ticket API.
+func ValidPrice(raw string) bool {
+	return decimalPriceRE.MatchString(raw)
+}
+
+// Compare exact amounts without rounding away any of the four fractional digits.
+func samePrice(a, b string) bool {
+	if !ValidPrice(a) || !ValidPrice(b) {
+		return false
+	}
+	wholeA, fractionA, _ := strings.Cut(a, ".")
+	wholeB, fractionB, _ := strings.Cut(b, ".")
+	return strings.TrimLeft(wholeA, "0") == strings.TrimLeft(wholeB, "0") &&
+		strings.TrimRight(fractionA, "0") == strings.TrimRight(fractionB, "0")
+}
+
 // UpdateTicket updates a ticket's title and price, and optionally attaches a seating plan.
 // Enforces ownership and reservation checks.
 //
 // Seating plan logic:
 //   - if a new non-empty different seatingPlanId is provided and current ticket has none,
 //     calls venueServiceClient.GetSeatingPlan and sets TicketType
-//   - if current ticket already has a different non-empty seatingPlanId, returns ErrSeatingPlanAlreadyAttached
+//   - a different plan must be a replacement issued by venue-service for the current plan
 //   - if same id is resent, treats as idempotent (no-op)
 func (s *TicketService) UpdateTicket(ctx context.Context, input UpdateTicketInput) (*repository.Ticket, error) {
 	ticket, err := s.repo.FindByID(ctx, input.ID)
@@ -255,6 +277,22 @@ func (s *TicketService) UpdateTicket(ctx context.Context, input UpdateTicketInpu
 		return nil, repository.ErrTicketReserved
 	}
 
+	// An inactive plan is paused, so replacing it could strand outstanding
+	// holds or change assignment mode. Unpriced seats use the ticket price.
+	if ticket.SeatingPlanID != "" {
+		if !samePrice(input.Price, ticket.Price) {
+			plan, err := s.venueServiceClient.GetSeatingPlan(ctx, &venuev1.GetSeatingPlanRequest{
+				PlanId: ticket.SeatingPlanID,
+			})
+			if err != nil {
+				return nil, fmt.Errorf("check seating plan before price change: %w", err)
+			}
+			if plan.GetStatus() != "draft" || plan.GetReplacesPlanId() != "" {
+				return nil, ErrSeatedPriceLocked
+			}
+		}
+	}
+
 	ticket.Title = input.Title
 	ticket.Price = input.Price
 	if input.Event != nil {
@@ -263,26 +301,6 @@ func (s *TicketService) UpdateTicket(ctx context.Context, input UpdateTicketInpu
 
 	// Handle seating plan attachment if provided
 	if input.SeatingPlanID != "" {
-		// Check if trying to replace an existing different plan
-		if ticket.SeatingPlanID != "" && ticket.SeatingPlanID != input.SeatingPlanID {
-			currentPlanResp, err := s.venueServiceClient.GetSeatingPlan(ctx, &venuev1.GetSeatingPlanRequest{
-				PlanId: ticket.SeatingPlanID,
-			})
-			if err != nil {
-				s.log.Error("failed to fetch current seating plan from venue-service", zap.Error(err), zap.String("planId", ticket.SeatingPlanID))
-				if errors.Is(err, ErrVenueServiceTimeout) {
-					return nil, ErrVenueServiceTimeout
-				}
-				if errors.Is(err, ErrVenueServiceUnavailable) {
-					return nil, ErrVenueServiceUnavailable
-				}
-				return nil, fmt.Errorf("venue-service lookup failed: %w", err)
-			}
-			if currentPlanResp.Status != "inactive" {
-				return nil, repository.ErrSeatingPlanAlreadyAttached
-			}
-		}
-
 		// If same plan ID is being reattached, treat as idempotent (no-op on plan)
 		if ticket.SeatingPlanID != input.SeatingPlanID {
 			// Fetch the seating plan from venue-service to get assignmentMode
@@ -300,6 +318,16 @@ func (s *TicketService) UpdateTicket(ctx context.Context, input UpdateTicketInpu
 				}
 				// Fallback for any other error (shouldn't happen with resilient client, but be defensive)
 				return nil, fmt.Errorf("venue-service lookup failed: %w", err)
+			}
+
+			// Only venue-service can issue this link, after locking the source
+			// against reactivation and checking its holds and order history.
+			// The successor may already be active or paused when a link is retried.
+			if ticket.SeatingPlanID != "" || planResp.ReplacesPlanId != "" {
+				if planResp.ReplacesPlanId != ticket.SeatingPlanID || planResp.TicketId != ticket.ID ||
+					planResp.PlanId != input.SeatingPlanID {
+					return nil, repository.ErrSeatingPlanAlreadyAttached
+				}
 			}
 
 			// Determine ticketType based on assignmentMode

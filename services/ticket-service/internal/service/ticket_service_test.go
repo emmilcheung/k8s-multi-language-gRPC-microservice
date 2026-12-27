@@ -275,6 +275,7 @@ func (*mockVenueClient) GetSeatingPlan(_ context.Context, req *venuev1.GetSeatin
 	return &venuev1.GetSeatingPlanResponse{
 		PlanId:         req.PlanId,
 		AssignmentMode: assignmentMode,
+		Status:         "draft",
 	}, nil
 }
 
@@ -369,6 +370,12 @@ func (*mockVenueClientInactiveCurrent) FinalizeSeatReservation(_ context.Context
 }
 
 func (*mockVenueClientInactiveCurrent) GetSeatingPlan(_ context.Context, req *venuev1.GetSeatingPlanRequest, _ ...grpc.CallOption) (*venuev1.GetSeatingPlanResponse, error) {
+	if req.PlanId == "replacement" {
+		return &venuev1.GetSeatingPlanResponse{
+			PlanId: req.PlanId, TicketId: "t1", ReplacesPlanId: "plan-1",
+			Status: "draft", AssignmentMode: "manual",
+		}, nil
+	}
 	if req.PlanId == "plan-1" {
 		return &venuev1.GetSeatingPlanResponse{
 			PlanId:         req.PlanId,
@@ -705,7 +712,25 @@ func TestUpdateTicket_ShouldAllowIdempotentSeatingPlanReattachment(t *testing.T)
 	assert.Equal(t, "150.00", ticket.Price)
 }
 
-func TestUpdateTicket_ShouldAllowReplacingInactiveSeatingPlan(t *testing.T) {
+func TestUpdateTicketAllowsEquivalentSeatedPrices(t *testing.T) {
+	repo := newMockRepo()
+	svc := service.NewTicketService(repo, &mockPublisher{}, zap.NewNop(), &mockVenueClientInactiveCurrent{}, newMockSavedEventRepo())
+	repo.tickets["t1"] = &repository.Ticket{
+		ID: "t1", Title: "Concert", Price: "50", UserID: "user-1",
+		SeatingPlanID: "plan-1", TicketType: "SEATED_MANUAL", Quota: 1, MaxPerUser: 1, Version: 1,
+	}
+	input := service.UpdateTicketInput{ID: "t1", Title: "Encore", Price: "50.00", UserID: "user-1"}
+	updated, err := svc.UpdateTicket(context.Background(), input)
+	require.NoError(t, err)
+	assert.Equal(t, "Encore", updated.Title)
+	for _, price := range []string{"50.0001", "50.invalid", "50.00000"} {
+		input.Price = price
+		_, err = svc.UpdateTicket(context.Background(), input)
+		require.ErrorIs(t, err, service.ErrSeatedPriceLocked, price)
+	}
+}
+
+func TestUpdateTicket_ShouldProtectInactiveSeatingPlan(t *testing.T) {
 	repo := newMockRepo()
 	svc := service.NewTicketService(repo, &mockPublisher{}, zap.NewNop(), &mockVenueClientInactiveCurrent{}, newMockSavedEventRepo())
 
@@ -721,7 +746,7 @@ func TestUpdateTicket_ShouldAllowReplacingInactiveSeatingPlan(t *testing.T) {
 		Version:       1,
 	}
 
-	ticket, err := svc.UpdateTicket(context.Background(), service.UpdateTicketInput{
+	_, err := svc.UpdateTicket(context.Background(), service.UpdateTicketInput{
 		ID:            "t1",
 		Title:         "Concert",
 		Price:         "100.00",
@@ -729,9 +754,20 @@ func TestUpdateTicket_ShouldAllowReplacingInactiveSeatingPlan(t *testing.T) {
 		SeatingPlanID: "plan-2",
 	})
 
+	require.ErrorIs(t, err, repository.ErrSeatingPlanAlreadyAttached)
+	assert.Equal(t, "plan-1", repo.tickets["t1"].SeatingPlanID)
+	assert.Equal(t, "SEATED_MANUAL", repo.tickets["t1"].TicketType)
+
+	linked, err := svc.UpdateTicket(context.Background(), service.UpdateTicketInput{
+		ID: "t1", Title: "Concert", Price: "100.00", UserID: "user-1", SeatingPlanID: "replacement",
+	})
 	require.NoError(t, err)
-	assert.Equal(t, "plan-2", ticket.SeatingPlanID)
-	assert.Equal(t, "SEATED_MANUAL", ticket.TicketType)
+	assert.Equal(t, "replacement", linked.SeatingPlanID)
+	assert.Equal(t, "SEATED_MANUAL", linked.TicketType)
+	_, err = svc.UpdateTicket(context.Background(), service.UpdateTicketInput{
+		ID: "t1", Title: "Concert", Price: "101.00", UserID: "user-1",
+	})
+	require.ErrorIs(t, err, service.ErrSeatedPriceLocked)
 }
 
 func TestUpdateTicket_ShouldReturnUnavailableWhenVenueServiceUnreachable(t *testing.T) {
@@ -1150,4 +1186,82 @@ func TestCreateTicket_ShouldPersistCategoryAndDefaultToOther(t *testing.T) {
 
 	require.NoError(t, err)
 	assert.Equal(t, "OTHER", ticket2.Category)
+}
+
+type pricePlan struct{ status string }
+
+func (p pricePlan) GetSeatingPlan(_ context.Context, req *venuev1.GetSeatingPlanRequest, _ ...grpc.CallOption) (*venuev1.GetSeatingPlanResponse, error) {
+	return &venuev1.GetSeatingPlanResponse{PlanId: req.PlanId, Status: p.status, AssignmentMode: "manual"}, nil
+}
+
+func TestSeatedBasePriceCannotChangeAfterOpening(t *testing.T) {
+	for _, state := range []string{"active", "inactive", "draft"} {
+		repo := newMockRepo()
+		svc := service.NewTicketService(repo, &mockPublisher{}, zap.NewNop(), pricePlan{state}, newMockSavedEventRepo())
+		repo.tickets["t1"] = &repository.Ticket{ID: "t1", UserID: "owner", Title: "Concert", Price: "10.00", SeatingPlanID: "plan"}
+		input := service.UpdateTicketInput{ID: "t1", UserID: "owner", Title: "Renamed", Price: "10.00"}
+		_, err := svc.UpdateTicket(context.Background(), input)
+		require.NoError(t, err)
+		input.Price = "20.00"
+		_, err = svc.UpdateTicket(context.Background(), input)
+		if state == "draft" {
+			require.NoError(t, err)
+			assert.Equal(t, "20.00", repo.tickets["t1"].Price)
+			continue
+		}
+		require.ErrorContains(t, err, "price cannot change", state)
+		assert.Equal(t, "10.00", repo.tickets["t1"].Price)
+	}
+}
+
+type replacementVenue struct {
+	mockVenueClient
+	plan *venuev1.GetSeatingPlanResponse
+}
+
+func (v *replacementVenue) GetSeatingPlan(context.Context, *venuev1.GetSeatingPlanRequest, ...grpc.CallOption) (*venuev1.GetSeatingPlanResponse, error) {
+	return v.plan, nil
+}
+
+func TestUpdateTicketRetriesRecordedReplacement(t *testing.T) {
+	for _, status := range []string{"draft", "active", "inactive"} {
+		for _, tc := range []struct {
+			name, planID, ticketID, sourceID string
+		}{
+			{"recorded", "next", "t1", "source"},
+			{"unrelated", "next", "t1", ""},
+			{"wrong ticket", "next", "t2", "source"},
+			{"wrong source", "next", "t1", "other"},
+			{"wrong successor", "other", "t1", "source"},
+		} {
+			t.Run(status+"/"+tc.name, func(t *testing.T) {
+				repo := newMockRepo()
+				repo.tickets["t1"] = &repository.Ticket{
+					ID: "t1", UserID: "owner", Title: "Show", Price: "50.00",
+					SeatingPlanID: "source", TicketType: "SEATED_AUTO", Version: 1,
+				}
+				venue := &replacementVenue{plan: &venuev1.GetSeatingPlanResponse{
+					PlanId: tc.planID, TicketId: tc.ticketID, ReplacesPlanId: tc.sourceID,
+					Status: status, AssignmentMode: "auto",
+				}}
+				svc := service.NewTicketService(repo, &mockPublisher{}, zap.NewNop(), venue, newMockSavedEventRepo())
+				input := service.UpdateTicketInput{
+					ID: "t1", UserID: "owner", Title: "Show", Price: "50.00",
+					SeatingPlanID: "next", TicketType: "SEATED_MANUAL",
+				}
+				_, err := svc.UpdateTicket(context.Background(), input)
+				if tc.name != "recorded" {
+					require.ErrorIs(t, err, repository.ErrSeatingPlanAlreadyAttached)
+					require.Equal(t, "source", repo.tickets["t1"].SeatingPlanID)
+					return
+				}
+				require.NoError(t, err)
+				// The first reply may also have been lost.
+				_, err = svc.UpdateTicket(context.Background(), input)
+				require.NoError(t, err)
+				require.Equal(t, "next", repo.tickets["t1"].SeatingPlanID)
+				require.Equal(t, "SEATED_AUTO", repo.tickets["t1"].TicketType)
+			})
+		}
+	}
 }

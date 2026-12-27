@@ -1,3 +1,4 @@
+import { ApiError } from "@/lib/api-error";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 const revalidatePathMock = vi.fn();
@@ -414,46 +415,49 @@ describe("ticket server actions", () => {
     expect(redirectMock).not.toHaveBeenCalled();
   });
 
-  it("replaceInactivePlan creates a replacement plan and re-links the ticket", async () => {
-    executeMutationMock
-      .mockResolvedValueOnce({ createSeatingPlan: { id: "plan-new", status: "DRAFT", assignmentMode: "MANUAL" } })
-      .mockResolvedValueOnce({ updateTicket: { id: "ticket-9", title: "Concert", price: 3500, priceDecimal: "35.00" } });
-    const fetchMock = vi.fn().mockResolvedValueOnce({
-      ok: true,
-      json: vi.fn().mockResolvedValue({
-        id: "plan-old",
-        ticketId: "ticket-9",
-        venueId: "11111111-1111-1111-1111-111111111111",
-        name: "Main Floor",
-        status: "inactive",
-        assignmentMode: "manual",
-        pricingMode: "section",
-        maxSeatsPerOrder: 6,
-      }),
-    });
-    vi.stubGlobal("fetch", fetchMock);
+  it("creates a replacement through the guarded endpoint and relinks the ticket", async () => {
+    serverApiMock.mockResolvedValueOnce({ id: "plan-new" });
+    executeMutationMock.mockResolvedValueOnce({ updateTicket: { id: "ticket-9" } });
 
-    await replaceInactivePlan("ticket-9", "plan-old", {}, new FormData());
+    await replaceInactivePlan("ticket-9", "plan-old");
 
-    expect(fetchMock).toHaveBeenCalledTimes(1);
-    expect(fetchMock.mock.calls[0]?.[0]).toBe("http://localhost:8080/api/seating-plans/plan-old");
-    expect(executeMutationMock.mock.calls[0]?.[1]).toMatchObject({
-      input: {
-        ticketId: "ticket-9",
-        venueId: "11111111-1111-1111-1111-111111111111",
-        name: "Main Floor Replacement",
-        assignmentMode: "MANUAL",
-        maxSeatsPerOrder: 6,
-        pricingMode: "section",
-      },
+    expect(serverApiMock).toHaveBeenCalledWith("/api/seating-plans/plan-old/replacement", {
+      method: "POST", body: JSON.stringify({ ticketId: "ticket-9" }),
     });
-    expect(executeMutationMock.mock.calls[1]?.[1]).toEqual({
-      id: "ticket-9",
-      input: { seatingPlanId: "plan-new" },
+    expect(executeMutationMock.mock.calls[0]?.[1]).toEqual({
+      id: "ticket-9", input: { seatingPlanId: "plan-new" },
     });
     expect(revalidatePathMock).toHaveBeenCalledWith("/tickets/ticket-9");
     expect(revalidatePathMock).toHaveBeenCalledWith("/tickets/ticket-9/plans/plan-old");
     expect(revalidatePathMock).toHaveBeenCalledWith("/tickets/ticket-9/plans/plan-new");
     expect(redirectMock).toHaveBeenCalledWith("/tickets/ticket-9/plans/plan-new");
+  });
+
+  it("retries a failed link from the original paused plan", async () => {
+    serverApiMock.mockResolvedValueOnce({ id: "next" }).mockResolvedValueOnce({ id: "next" });
+    executeMutationMock.mockRejectedValueOnce(new Error("timeout"))
+      .mockResolvedValueOnce({ updateTicket: { id: "ticket" } });
+
+    const result = await replaceInactivePlan("ticket", "source");
+    expect(result?.error).toContain("Create Replacement Plan");
+    expect(redirectMock).not.toHaveBeenCalled();
+    await replaceInactivePlan("ticket", "source");
+
+    expect(serverApiMock.mock.calls.map(([url]) => url)).toEqual([
+      "/api/seating-plans/source/replacement", "/api/seating-plans/source/replacement",
+    ]);
+    expect(executeMutationMock.mock.calls.map(([, variables]) => variables)).toEqual([
+      { id: "ticket", input: { seatingPlanId: "next" } },
+      { id: "ticket", input: { seatingPlanId: "next" } },
+    ]);
+    expect(redirectMock).toHaveBeenCalledWith("/tickets/ticket/plans/next");
+  });
+
+  it("keeps the existing ticket link when the plan has a hold or order", async () => {
+    serverApiMock.mockRejectedValueOnce(new ApiError(409, "Conflict"));
+    const result = await replaceInactivePlan("ticket-9", "plan-old");
+    expect(result?.error).toMatch(/holds or order history/);
+    expect(executeMutationMock).not.toHaveBeenCalled();
+    expect(redirectMock).not.toHaveBeenCalled();
   });
 });
