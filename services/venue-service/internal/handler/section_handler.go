@@ -86,6 +86,7 @@ func (h *SectionHandler) authorizePlan(c echo.Context, organizerID, planID strin
 // RegisterRoutes attaches section and price-tier routes to the given plan group.
 // Expects to be registered under /api/seating-plans/:planId.
 func (h *SectionHandler) RegisterRoutes(g *echo.Group) {
+	g.POST("/replacement", h.ReplacePausedPlan)
 	g.POST("/sections", h.CreateSection)
 	g.GET("/sections", h.ListSections)
 	g.GET("/sections/:sectionId/seats", h.ZoneSeats)

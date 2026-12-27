@@ -233,7 +233,7 @@ var ErrSeatedPriceLocked = errors.New("the ticket price cannot change after sale
 // Seating plan logic:
 //   - if a new non-empty different seatingPlanId is provided and current ticket has none,
 //     calls venueServiceClient.GetSeatingPlan and sets TicketType
-//   - if current ticket already has a different non-empty seatingPlanId, returns ErrSeatingPlanAlreadyAttached
+//   - a different plan must be a replacement issued by venue-service for the current plan
 //   - if same id is resent, treats as idempotent (no-op)
 func (s *TicketService) UpdateTicket(ctx context.Context, input UpdateTicketInput) (*repository.Ticket, error) {
 	ticket, err := s.repo.FindByID(ctx, input.ID)
@@ -260,9 +260,6 @@ func (s *TicketService) UpdateTicket(ctx context.Context, input UpdateTicketInpu
 	// An inactive plan is paused, so replacing it could strand outstanding
 	// holds or change assignment mode. Unpriced seats use the ticket price.
 	if ticket.SeatingPlanID != "" {
-		if input.SeatingPlanID != "" && input.SeatingPlanID != ticket.SeatingPlanID {
-			return nil, repository.ErrSeatingPlanAlreadyAttached
-		}
 		if input.Price != ticket.Price {
 			plan, err := s.venueServiceClient.GetSeatingPlan(ctx, &venuev1.GetSeatingPlanRequest{
 				PlanId: ticket.SeatingPlanID,
@@ -270,7 +267,7 @@ func (s *TicketService) UpdateTicket(ctx context.Context, input UpdateTicketInpu
 			if err != nil {
 				return nil, fmt.Errorf("check seating plan before price change: %w", err)
 			}
-			if plan.GetStatus() != "draft" {
+			if plan.GetStatus() != "draft" || plan.GetReplacesPlanId() != "" {
 				return nil, ErrSeatedPriceLocked
 			}
 		}
@@ -301,6 +298,15 @@ func (s *TicketService) UpdateTicket(ctx context.Context, input UpdateTicketInpu
 				}
 				// Fallback for any other error (shouldn't happen with resilient client, but be defensive)
 				return nil, fmt.Errorf("venue-service lookup failed: %w", err)
+			}
+
+			// Only venue-service can issue this link, after locking the source
+			// against reactivation and checking its holds and order history.
+			if ticket.SeatingPlanID != "" || planResp.ReplacesPlanId != "" {
+				if planResp.ReplacesPlanId != ticket.SeatingPlanID || planResp.TicketId != ticket.ID ||
+					planResp.PlanId != input.SeatingPlanID || planResp.Status != "draft" {
+					return nil, repository.ErrSeatingPlanAlreadyAttached
+				}
 			}
 
 			// Determine ticketType based on assignmentMode

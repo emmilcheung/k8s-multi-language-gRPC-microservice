@@ -34,6 +34,7 @@ func TestLivePlan(t *testing.T) {
 			testLiveChanges(t, pool, paused)
 		})
 	}
+	t.Run("replacement", func(t *testing.T) { testReplacement(t, pool) })
 	t.Run("hold through pause", func(t *testing.T) { testPause(t, pool) })
 	for _, auto := range []bool{false, true} {
 		for _, closeFirst := range []bool{false, true} {
@@ -304,4 +305,66 @@ func testClosureRace(t *testing.T, pool *pgxpool.Pool, auto, closeFirst bool) {
 	}
 	assert.Equal(t, 1, f.count("SELECT count(*) FROM seats WHERE id=$1 AND status=$2", seat, want))
 	assert.Equal(t, records, f.count("SELECT count(*) FROM seat_reservation_items WHERE seat_id=$1", seat))
+}
+
+// The existing organizer lifecycle permits a fresh draft for an unused
+// paused plan. This must not detach a buyer or reset the ticket mode.
+func testReplacement(t *testing.T, pool *pgxpool.Pool) {
+	ctx := context.Background()
+	for _, state := range []string{"held", "reserved", "released", "unused"} {
+		t.Run(state, func(t *testing.T) {
+			f := newZoneFixture(t, pool)
+			plan := f.plan("single")
+			p, err := f.plans.FindByID(ctx, plan)
+			require.NoError(t, err)
+			_, err = pool.Exec(ctx, `INSERT INTO venue_sections(venue_id,name,row_count,column_count) VALUES ($1,'Floor',2,3)`, p.VenueID)
+			require.NoError(t, err)
+			z := f.zone(plan, fmt.Sprintf(seated, "A", 1, 1))
+			seats, err := f.sections.FindSeatsBySection(ctx, z)
+			require.NoError(t, err)
+			ids := []string{seats[0].ID}
+			path := plan + "/replacement"
+			body := fmt.Sprintf(`{"ticketId":"%s"}`, p.TicketID)
+			f.expect(409, "POST", path, body)
+			f.expect(200, "POST", plan+"/activate", "")
+			f.expect(409, "POST", path, body)
+			repo := pgrepo.NewReservationRepo(pool)
+			switch state {
+			case "held":
+				require.NoError(t, f.sections.HoldSeats(ctx, plan, ids, uuid.NewString(), time.Now().Add(time.Hour), 0))
+			case "reserved", "released":
+				res := &repository.SeatReservation{ID: uuid.NewString(), PlanID: plan, UserID: uuid.NewString(), TicketID: p.TicketID, Status: repository.ReservationStatusReserved}
+				require.NoError(t, repo.AtomicReserveAndCreate(ctx, ids, res, "10", 0))
+				if state == "released" {
+					require.NoError(t, repo.ReleaseReservation(ctx, res.ID, "cancelled"))
+				}
+			}
+			f.expect(200, "POST", plan+"/deactivate", "")
+			code, _ := f.serve(f.echo, uuid.NewString(), "POST", "/api/seating-plans/"+path, body)
+			require.Equal(t, 403, code)
+			f.expect(404, "POST", path, `{"ticketId":"other"}`)
+			if state != "unused" {
+				f.expect(409, "POST", path, body)
+				require.Equal(t, 1, f.count("SELECT count(*) FROM seating_plans WHERE ticket_id=$1", p.TicketID))
+				f.expect(200, "POST", plan+"/activate", "")
+				return
+			}
+			id := f.expect(200, "POST", path, body)["id"].(string)
+			require.NotEqual(t, plan, id)
+			require.Equal(t, id, f.expect(200, "POST", path, body)["id"])
+			require.Equal(t, 6, f.count("SELECT count(*) FROM seats WHERE plan_id=$1", id))
+			server := grpcserver.NewVenueGrpcServer(repo, f.sections, f.plans, &stubTicketClient{}, zap.NewNop())
+			replacement, err := server.GetSeatingPlan(ctx, &venuev1.GetSeatingPlanRequest{PlanId: id})
+			require.NoError(t, err)
+			require.Equal(t, plan, replacement.ReplacesPlanId)
+			require.Equal(t, p.TicketID, replacement.TicketId)
+			require.Equal(t, "draft", replacement.Status)
+			require.Equal(t, p.AssignmentMode, replacement.AssignmentMode)
+			require.Equal(t, p.PricingMode, replacement.PricingMode)
+			f.expect(409, "PUT", id, `{"name":"Changed","assignmentMode":"auto"}`)
+			f.expect(409, "PUT", id, `{"name":"Changed","pricingMode":"section"}`)
+			f.expect(409, "POST", plan+"/activate", "")
+			f.expect(200, "POST", id+"/activate", "")
+		})
+	}
 }

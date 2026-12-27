@@ -10,6 +10,8 @@ import (
 // own price and its seats change together.
 
 var (
+	ErrReplacementUnsafe  = errors.New("only a paused plan without holds or order history can be replaced. Edit the current plan instead")
+	ErrPlanReplaced       = errors.New("this plan has been replaced. Open its replacement to resume sales")
 	ErrPlanNotDraft       = errors.New("existing zone prices cannot change after sales open; add a new zone")
 	ErrModeLocked         = errors.New("ticket and pricing modes cannot change after sales open")
 	ErrZonePositionLocked = errors.New("a zone with sold or reserved seats cannot be renamed or moved")
@@ -129,6 +131,7 @@ type ZoneChanges struct {
 // that locks the plan row, so it cannot interleave with activation. A zone
 // named under the wrong plan is ErrSectionNotFound.
 type ZoneRepository interface {
+	ReplacePausedPlan(ctx context.Context, planID, ticketID string) (string, error)
 	ZoneSeats(ctx context.Context, planID, sectionID string) ([]ZoneSeat, error)
 	SetClosed(ctx context.Context, planID, sectionID string, ids []string, all, closed bool) (SeatChanges, error)
 	CreateZone(ctx context.Context, z NewZone) (*Section, error)

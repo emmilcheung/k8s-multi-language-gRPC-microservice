@@ -410,6 +410,8 @@ func (h *PlanHandler) Activate(c echo.Context) error {
 			return c.JSON(http.StatusUnprocessableEntity, errorResponse(err.Error()))
 		case errors.Is(err, repository.ErrPlanNotFound):
 			return c.JSON(http.StatusNotFound, errorResponse("seating plan not found"))
+		case errors.Is(err, repository.ErrPlanReplaced):
+			return c.JSON(http.StatusConflict, errorResponse(err.Error()))
 		case errors.Is(err, repository.ErrPlanAlreadyActive):
 			return c.JSON(http.StatusConflict, errorResponse("plan is already active"))
 		case errors.Is(err, repository.ErrPlanHasNoSections):

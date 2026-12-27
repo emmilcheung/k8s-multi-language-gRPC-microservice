@@ -1,3 +1,4 @@
+import { ApiError } from "@/lib/api-error";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 const revalidatePathMock = vi.fn();
@@ -41,6 +42,7 @@ vi.mock("@/lib/api", async () => {
 import {
   createTicket,
   fetchTicketPageViaGraphQL,
+  replaceInactivePlan,
   updateTicket,
 } from "@/app/actions/tickets";
 
@@ -410,6 +412,32 @@ describe("ticket server actions", () => {
     expect(revalidatePathMock).toHaveBeenCalledWith("/tickets/ticket-2");
     expect(revalidatePathMock).toHaveBeenCalledWith("/");
     expect(result).toEqual({ refreshed: true });
+    expect(redirectMock).not.toHaveBeenCalled();
+  });
+
+  it("creates a replacement through the guarded endpoint and relinks the ticket", async () => {
+    serverApiMock.mockResolvedValueOnce({ id: "plan-new" });
+    executeMutationMock.mockResolvedValueOnce({ updateTicket: { id: "ticket-9" } });
+
+    await replaceInactivePlan("ticket-9", "plan-old");
+
+    expect(serverApiMock).toHaveBeenCalledWith("/api/seating-plans/plan-old/replacement", {
+      method: "POST", body: JSON.stringify({ ticketId: "ticket-9" }),
+    });
+    expect(executeMutationMock.mock.calls[0]?.[1]).toEqual({
+      id: "ticket-9", input: { seatingPlanId: "plan-new" },
+    });
+    expect(revalidatePathMock).toHaveBeenCalledWith("/tickets/ticket-9");
+    expect(revalidatePathMock).toHaveBeenCalledWith("/tickets/ticket-9/plans/plan-old");
+    expect(revalidatePathMock).toHaveBeenCalledWith("/tickets/ticket-9/plans/plan-new");
+    expect(redirectMock).toHaveBeenCalledWith("/tickets/ticket-9/plans/plan-new");
+  });
+
+  it("keeps the existing ticket link when the plan has a hold or order", async () => {
+    serverApiMock.mockRejectedValueOnce(new ApiError(409, "Conflict"));
+    const result = await replaceInactivePlan("ticket-9", "plan-old");
+    expect(result?.error).toMatch(/holds or order history/);
+    expect(executeMutationMock).not.toHaveBeenCalled();
     expect(redirectMock).not.toHaveBeenCalled();
   });
 });

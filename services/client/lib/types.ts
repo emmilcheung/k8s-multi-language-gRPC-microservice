@@ -167,6 +167,7 @@ export interface LayoutNode {
 
 /** A seating plan from venue-service GET /api/seating-plans/:id */
 export interface SeatingPlan {
+  replacesPlanId?: string;
   id: string;
   venueId: string;
   ticketId?: string | null;

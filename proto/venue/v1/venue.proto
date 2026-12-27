@@ -84,4 +84,6 @@ message GetSeatingPlanResponse {
   string status = 3;
   string assignment_mode = 4; // "manual" or "auto"
   string pricing_mode = 5; // "single", "section" or "seat"
+  // Set only for a replacement created from a paused plan without buyers.
+  string replaces_plan_id = 6;
 }

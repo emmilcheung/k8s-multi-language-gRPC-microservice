@@ -133,6 +133,17 @@ func (r *SectionRepo) ProvisionFromVenue(ctx context.Context, planID, venueID st
 		return 0, nil
 	}
 
+	count, err := provisionSections(ctx, tx, planID, venueID)
+	if err != nil {
+		return 0, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return 0, err
+	}
+	return count, nil
+}
+
+func provisionSections(ctx context.Context, tx pgx.Tx, planID, venueID string) (int, error) {
 	// Fetch venue template sections ordered by display_order.
 	const vsQ = `
 		SELECT id, name, type, row_count, column_count, display_order
@@ -189,9 +200,6 @@ func (r *SectionRepo) ProvisionFromVenue(ctx context.Context, planID, venueID st
 		}
 	}
 
-	if err := tx.Commit(ctx); err != nil {
-		return 0, err
-	}
 	return len(templates), nil
 }
 

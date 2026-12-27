@@ -221,17 +221,18 @@ it("does not persist fallback positions after deleting a neighbouring zone", asy
   ]);
 });
 
-it("keeps a paused plan attached and directs organizers to edit it", () => {
+it("allows an unused paused plan to be replaced and explains a refusal", async () => {
   render(
     <DraftEditor
       {...saved}
       plan={{ ...plan, status: "inactive" }}
-      lifecycle={<ReplacePlanButton />}
+      lifecycle={<ReplacePlanButton action={async () => ({ error: 'Edit the current plan instead.' })} />}
     />,
   );
   const button = screen.getByRole("button", { name: "Create Replacement Plan" });
-  expect(button).toBeDisabled();
-  expect(button).toHaveAccessibleDescription(/edit the current plan/i);
+  expect(button).toBeEnabled();
+  fireEvent.click(button);
+  expect(await screen.findByRole("alert")).toHaveTextContent(/edit the current plan/i);
   expect(screen.getByRole("button", { name: "Reactivate Plan" })).toBeEnabled();
 });
 

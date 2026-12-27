@@ -1,14 +1,33 @@
-import { Button } from "@/components/ui/button";
+"use client";
 
-export function ReplacePlanButton() {
+import { useActionState } from "react";
+import { Button } from "@/components/ui/button";
+import { AlertCircle, CopyPlus, Loader2 } from "lucide-react";
+import type { TicketState } from "@/app/actions/tickets";
+
+interface ReplacePlanButtonProps {
+  action: (_prev: TicketState, formData: FormData) => Promise<TicketState>;
+}
+
+export function ReplacePlanButton({ action }: ReplacePlanButtonProps) {
+  const [state, formAction, pending] = useActionState(action, {});
+
   return (
-    <div className="flex flex-col gap-1 max-w-xs">
-      <Button variant="outline" disabled aria-describedby="replacement-reason">
-        Create Replacement Plan
+    <form action={formAction} className="flex flex-col gap-2">
+      {state?.error && (
+        <p role="alert" className="text-sm text-rose-200 max-w-xs flex items-center gap-1.5">
+          <AlertCircle className="w-4 h-4 shrink-0" />
+          {state.error}
+        </p>
+      )}
+      <Button type="submit" variant="outline" disabled={pending} className="gap-2 self-start">
+        {pending ? (
+          <Loader2 className="w-4 h-4 animate-spin" />
+        ) : (
+          <CopyPlus className="w-4 h-4" />
+        )}
+        {pending ? "Creating replacement…" : "Create Replacement Plan"}
       </Button>
-      <p id="replacement-reason" className="text-xs text-slate-200">
-        Edit the current plan to keep existing holds and orders linked during the pause.
-      </p>
-    </div>
+    </form>
   );
 }

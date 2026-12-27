@@ -57,6 +57,7 @@ func TestMigrations_ShouldApplyAllSchemas_WhenDBIsEmpty(t *testing.T) {
 	expectedTables := []string{
 		"venues",
 		"seating_plans",
+		"plan_replacements",
 		"sections",
 		"price_tiers",
 		"seats",

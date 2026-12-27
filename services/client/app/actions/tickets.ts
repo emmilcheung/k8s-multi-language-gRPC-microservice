@@ -409,3 +409,35 @@ export async function updateTicket(
   revalidatePath("/");
   return { refreshed: true };
 }
+
+export async function replaceInactivePlan(
+  ticketId: string,
+  currentPlanId: string,
+): Promise<TicketState> {
+  if (!ticketId || !currentPlanId) {
+    return { error: "Ticket and seating plan are required." };
+  }
+
+  let replacement: { id: string };
+  try {
+    replacement = await serverApi<{ id: string }>(
+      `/api/seating-plans/${encodeURIComponent(currentPlanId)}/replacement`,
+      { method: "POST", body: JSON.stringify({ ticketId }) },
+    );
+  } catch (err) {
+    if (err instanceof ApiError && err.status === 401) redirect("/auth/signin");
+    if (err instanceof ApiError && err.status === 409) {
+      return { error: "Only a paused plan without holds or order history can be replaced. Edit the current plan instead." };
+    }
+    return { error: "Could not confirm the replacement. Check your organizer account and retry." };
+  }
+
+  // A retry returns the same draft if the attachment or its reply was lost.
+  const updateError = await linkSeatingPlanToTicket(ticketId, replacement.id);
+  if (updateError) return { error: "Could not attach the replacement. Retry to finish linking the same draft." };
+
+  revalidatePath(`/tickets/${ticketId}`);
+  revalidatePath(`/tickets/${ticketId}/plans/${currentPlanId}`);
+  revalidatePath(`/tickets/${ticketId}/plans/${replacement.id}`);
+  redirect(`/tickets/${ticketId}/plans/${replacement.id}`);
+}

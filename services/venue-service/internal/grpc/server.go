@@ -468,6 +468,7 @@ func (s *VenueGrpcServer) GetSeatingPlan(ctx context.Context, req *venuev1.GetSe
 		Status:         string(plan.Status),
 		AssignmentMode: plan.AssignmentMode,
 		PricingMode:    plan.PricingMode,
+		ReplacesPlanId: plan.ReplacesPlanID,
 	}, nil
 }
 

@@ -370,6 +370,12 @@ func (*mockVenueClientInactiveCurrent) FinalizeSeatReservation(_ context.Context
 }
 
 func (*mockVenueClientInactiveCurrent) GetSeatingPlan(_ context.Context, req *venuev1.GetSeatingPlanRequest, _ ...grpc.CallOption) (*venuev1.GetSeatingPlanResponse, error) {
+	if req.PlanId == "replacement" {
+		return &venuev1.GetSeatingPlanResponse{
+			PlanId: req.PlanId, TicketId: "t1", ReplacesPlanId: "plan-1",
+			Status: "draft", AssignmentMode: "manual",
+		}, nil
+	}
 	if req.PlanId == "plan-1" {
 		return &venuev1.GetSeatingPlanResponse{
 			PlanId:         req.PlanId,
@@ -733,6 +739,17 @@ func TestUpdateTicket_ShouldProtectInactiveSeatingPlan(t *testing.T) {
 	require.ErrorIs(t, err, repository.ErrSeatingPlanAlreadyAttached)
 	assert.Equal(t, "plan-1", repo.tickets["t1"].SeatingPlanID)
 	assert.Equal(t, "SEATED_MANUAL", repo.tickets["t1"].TicketType)
+
+	linked, err := svc.UpdateTicket(context.Background(), service.UpdateTicketInput{
+		ID: "t1", Title: "Concert", Price: "100.00", UserID: "user-1", SeatingPlanID: "replacement",
+	})
+	require.NoError(t, err)
+	assert.Equal(t, "replacement", linked.SeatingPlanID)
+	assert.Equal(t, "SEATED_MANUAL", linked.TicketType)
+	_, err = svc.UpdateTicket(context.Background(), service.UpdateTicketInput{
+		ID: "t1", Title: "Concert", Price: "101.00", UserID: "user-1",
+	})
+	require.ErrorIs(t, err, service.ErrSeatedPriceLocked)
 }
 
 func TestUpdateTicket_ShouldReturnUnavailableWhenVenueServiceUnreachable(t *testing.T) {

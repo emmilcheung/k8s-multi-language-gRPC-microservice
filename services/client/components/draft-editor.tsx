@@ -236,7 +236,7 @@ export function DraftEditor({
         <div className="flex flex-wrap items-center gap-x-4 gap-y-2">
           <select
             aria-label="Pricing"
-            disabled={published}
+            disabled={published || !!initial.plan.replacesPlanId}
             value={mode}
             onChange={(e) => pricing(e.target.value as Mode)}
             className={selectStyle + " max-w-48"}

@@ -53,7 +53,8 @@ func (r *PlanRepo) Create(ctx context.Context, p *repository.SeatingPlan) error 
 func (r *PlanRepo) FindByID(ctx context.Context, id string) (*repository.SeatingPlan, error) {
 	const q = `
 		SELECT id, venue_id, COALESCE(ticket_id::text, ''), organizer_id, name,
-		       status, max_seats_per_order, layout_json, version, assignment_mode, pricing_mode, created_at, updated_at
+		       status, max_seats_per_order, layout_json, version, assignment_mode, pricing_mode, created_at, updated_at,
+		       COALESCE((SELECT source_id::text FROM plan_replacements WHERE replacement_id = $1), '')
 		FROM seating_plans
 		WHERE id = $1`
 
@@ -61,7 +62,7 @@ func (r *PlanRepo) FindByID(ctx context.Context, id string) (*repository.Seating
 	err := conn(ctx, r.pool).QueryRow(ctx, q, id).Scan(
 		&p.ID, &p.VenueID, &p.TicketID, &p.OrganizerID, &p.Name,
 		&p.Status, &p.MaxSeatsPerOrder, &p.LayoutJSON, &p.Version, &p.AssignmentMode, &p.PricingMode,
-		&p.CreatedAt, &p.UpdatedAt,
+		&p.CreatedAt, &p.UpdatedAt, &p.ReplacesPlanID,
 	)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
@@ -219,6 +220,15 @@ func (r *PlanRepo) Activate(ctx context.Context, planID string, expectedVersion 
 		if p.status == repository.PlanStatusActive {
 			return repository.ErrPlanAlreadyActive
 		}
+		if p.status == repository.PlanStatusInactive {
+			var replaced bool
+			if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM plan_replacements WHERE source_id = $1)`, planID).Scan(&replaced); err != nil {
+				return err
+			}
+			if replaced {
+				return repository.ErrPlanReplaced
+			}
+		}
 		zones, err := listSections(ctx, tx, planID)
 		if err != nil {
 			return err
@@ -314,6 +324,16 @@ func (r *PlanRepo) Update(ctx context.Context, planID, organizerID string, c rep
 			return err
 		}
 		if after.Status == repository.PlanStatusDraft {
+			if after.AssignmentMode == previous.AssignmentMode && after.PricingMode == previous.PricingMode {
+				return nil
+			}
+			var replacement bool
+			if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM plan_replacements WHERE replacement_id = $1)`, planID).Scan(&replacement); err != nil {
+				return err
+			}
+			if replacement {
+				return repository.ErrModeLocked
+			}
 			return nil
 		}
 		if after.PricingMode == "section" && previous.PricingMode != "section" {

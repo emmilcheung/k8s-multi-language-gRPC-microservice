@@ -93,6 +93,7 @@ const (
 // SeatingPlan links a set of sections to a specific ticket.
 // ticket_id is required and must be set at creation (ticket-first model).
 type SeatingPlan struct {
+	ReplacesPlanID   string     `db:"-" json:"replacesPlanId,omitempty"`
 	ID               string     `db:"id"               json:"id"`
 	VenueID          string     `db:"venue_id"         json:"venueId"`
 	TicketID         string     `db:"ticket_id"        json:"ticketId"` // required at creation

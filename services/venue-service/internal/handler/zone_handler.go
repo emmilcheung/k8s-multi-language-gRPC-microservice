@@ -239,3 +239,32 @@ func (h *SectionHandler) SetClosed(c echo.Context) error {
 	}
 	return c.JSON(http.StatusOK, result)
 }
+
+func (h *SectionHandler) ReplacePausedPlan(c echo.Context) error {
+	planID, user, account, handled, err := h.authorizeZoneWrite(c)
+	if handled {
+		return err
+	}
+	var req struct {
+		TicketID string `json:"ticketId"`
+	}
+	if err := bindBody(c, &req); err != nil || req.TicketID == "" {
+		return c.JSON(http.StatusBadRequest, errorResponse("ticketId is required"))
+	}
+	ctx := c.Request().Context()
+	var id string
+	err = h.access.org.Audited(ctx, func() audit.Entry {
+		return service.ChangeEntry(ctx, user, account, service.ActionPlanCreate, "seating_plan:"+id, nil, map[string]any{"replacesPlanId": planID})
+	}, func(ctx context.Context) error {
+		var err error
+		id, err = h.zones.ReplacePausedPlan(ctx, planID, req.TicketID)
+		return err
+	})
+	if errors.Is(err, repository.ErrReplacementUnsafe) {
+		return c.JSON(http.StatusConflict, errorResponse(err.Error()))
+	}
+	if err != nil {
+		return h.zoneError(c, err, planID)
+	}
+	return c.JSON(http.StatusOK, map[string]string{"id": id})
+}
