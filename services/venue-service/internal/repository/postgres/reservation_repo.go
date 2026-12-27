@@ -546,10 +546,17 @@ func (r *ReservationRepo) AutoAssignAndCreate(ctx context.Context, res *reposito
 
 	// Read after the lock: this sees everything the previous holder committed.
 	// The chooser groups and ranks rows itself, independent of query order.
-	rows, err := tx.Query(ctx, `
+	q := `
 		SELECT id, row_label, column_number, status
 		FROM   seats
-		WHERE  section_id = $1 AND plan_id = $2 AND status = 'AVAILABLE'`, res.SectionID, res.PlanID)
+		WHERE  section_id = $1 AND plan_id = $2 AND status = 'AVAILABLE'`
+	args := []any{res.SectionID, res.PlanID}
+	if res.GAQuantity > 0 {
+		// Do not skip locks: a temporarily locked place is not a sale.
+		q += ` ORDER BY column_number LIMIT $3`
+		args = append(args, res.GAQuantity)
+	}
+	rows, err := tx.Query(ctx, q, args...)
 	if err != nil {
 		return err
 	}

@@ -187,17 +187,19 @@ type Seat struct {
 // SeatReservation is the durable reservation ledger entry for a group of seats.
 // This is the source of truth for idempotent operations.
 type SeatReservation struct {
-	ID        string                `db:"id"          json:"id"`
-	PlanID    string                `db:"plan_id"     json:"planId"`
-	TicketID  string                `db:"ticket_id"   json:"ticketId"`
-	OrderID   string                `db:"order_id"    json:"orderId,omitempty"` // set after order creation
-	UserID    string                `db:"user_id"     json:"userId"`
-	SectionID string                `db:"section_id"  json:"sectionId,omitempty"`
-	Status    ReservationStatus     `db:"status"      json:"status"`
-	ExpiresAt *time.Time            `db:"expires_at"  json:"expiresAt,omitempty"`
-	CreatedAt time.Time             `db:"created_at"  json:"createdAt"`
-	UpdatedAt time.Time             `db:"updated_at"  json:"updatedAt"`
-	Items     []SeatReservationItem `db:"-"       json:"items,omitempty"`
+	// GAQuantity bounds automatic standing selection. Zero keeps seated block selection.
+	GAQuantity int32                 `db:"-" json:"-"`
+	ID         string                `db:"id"          json:"id"`
+	PlanID     string                `db:"plan_id"     json:"planId"`
+	TicketID   string                `db:"ticket_id"   json:"ticketId"`
+	OrderID    string                `db:"order_id"    json:"orderId,omitempty"` // set after order creation
+	UserID     string                `db:"user_id"     json:"userId"`
+	SectionID  string                `db:"section_id"  json:"sectionId,omitempty"`
+	Status     ReservationStatus     `db:"status"      json:"status"`
+	ExpiresAt  *time.Time            `db:"expires_at"  json:"expiresAt,omitempty"`
+	CreatedAt  time.Time             `db:"created_at"  json:"createdAt"`
+	UpdatedAt  time.Time             `db:"updated_at"  json:"updatedAt"`
+	Items      []SeatReservationItem `db:"-"       json:"items,omitempty"`
 }
 
 // SeatReservationItem is one seat row within a SeatReservation.

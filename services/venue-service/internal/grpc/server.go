@@ -192,15 +192,9 @@ func (s *VenueGrpcServer) ReserveHeldSeats(ctx context.Context, req *venuev1.Res
 // AutoAssignAndReserve selects the best available block of seats in the given
 // section and atomically reserves them.
 //
-// Algorithm (§10 of venue-seating-plan-design.md):
-//  1. Validate required fields.
-//  2. Idempotency: if reservationId already exists and is RESERVED, return success.
-//  3. Load all AVAILABLE seats in the section via GetAvailableSeatsInSection.
-//  4. Refuse at once if the section is already too small.
-//  5. Choose and reserve in one step via AutoAssignAndCreate, one request per
-//     section at a time, so simultaneous buyers do not pick the same block.
-//  6. Return success, reservationId, and snapshotted seat details, or
-//     success=false when the section cannot supply the quantity.
+// Seated requests preflight the section before queuing for best-block selection.
+// Standing places are interchangeable, so only read the requested quantity
+// once the section's turn arrives. Both paths share the same reservation ledger.
 func (s *VenueGrpcServer) AutoAssignAndReserve(ctx context.Context, req *venuev1.AutoAssignAndReserveRequest) (*venuev1.AutoAssignAndReserveResponse, error) {
 	if req.PlanId == "" || req.TicketId == "" || req.SectionId == "" || req.ReservationId == "" || req.UserId == "" {
 		return nil, status.Error(codes.InvalidArgument,
@@ -215,26 +209,41 @@ func (s *VenueGrpcServer) AutoAssignAndReserve(ctx context.Context, req *venuev1
 		return resp, err
 	}
 
-	// Refuse a section that is already too small straight away, without the
-	// ticket lookup or a place in the section's queue.
-	availableSeats, err := s.sectionRepo.GetAvailableSeatsInSection(ctx, req.SectionId)
-	if err != nil {
-		if err == repository.ErrSectionNotFound {
-			return nil, status.Errorf(codes.NotFound, "section not found: %s", req.SectionId)
-		}
-		s.log.Error("AutoAssignAndReserve: GetAvailableSeatsInSection failed", zap.Error(err),
-			zap.String("sectionId", req.SectionId))
-		return nil, status.Error(codes.Internal, "internal error")
+	section, err := s.sectionRepo.FindSectionByID(ctx, req.SectionId)
+	if err != nil && !errors.Is(err, repository.ErrSectionNotFound) {
+		return nil, status.Error(codes.Internal, "section lookup failed")
 	}
+	var gaQuantity int32
 	choose := func(seats []*repository.Seat) ([]string, error) {
 		return autoassign.FindBestBlock(seats, int(req.Quantity))
 	}
-	if _, err := choose(availableSeats); err != nil {
-		if err == autoassign.ErrNotEnoughSeats {
-			return s.refuseAutoAssign(ctx, req.ReservationId)
+	if section != nil && section.Type == repository.SectionTypeGA {
+		gaQuantity = req.Quantity
+		choose = func(seats []*repository.Seat) ([]string, error) {
+			if len(seats) < int(req.Quantity) {
+				return nil, autoassign.ErrNotEnoughSeats
+			}
+			ids := make([]string, req.Quantity)
+			for i := range ids {
+				ids[i] = seats[i].ID
+			}
+			return ids, nil
 		}
-		s.log.Error("AutoAssignAndReserve: FindBestBlock failed", zap.Error(err))
-		return nil, status.Error(codes.Internal, "internal error")
+	} else {
+		// Keep the existing availability response for missing or empty sections.
+		available, err := s.sectionRepo.GetAvailableSeatsInSection(ctx, req.SectionId)
+		if errors.Is(err, repository.ErrSectionNotFound) {
+			return nil, status.Errorf(codes.NotFound, "section not found: %s", req.SectionId)
+		}
+		if err != nil {
+			s.log.Error("AutoAssignAndReserve: GetAvailableSeatsInSection failed", zap.Error(err))
+			return nil, status.Error(codes.Internal, "internal error")
+		}
+		if _, err := choose(available); errors.Is(err, autoassign.ErrNotEnoughSeats) {
+			return s.refuseAutoAssign(ctx, req.ReservationId)
+		} else if err != nil {
+			return nil, status.Error(codes.Internal, "seat selection failed")
+		}
 	}
 
 	// Build reservation domain object.
@@ -245,13 +254,14 @@ func (s *VenueGrpcServer) AutoAssignAndReserve(ctx context.Context, req *venuev1
 	}
 
 	res := &repository.SeatReservation{
-		ID:        req.ReservationId,
-		PlanID:    req.PlanId,
-		TicketID:  req.TicketId,
-		UserID:    req.UserId,
-		SectionID: req.SectionId,
-		Status:    repository.ReservationStatusReserved,
-		ExpiresAt: expiresAt,
+		ID:         req.ReservationId,
+		PlanID:     req.PlanId,
+		TicketID:   req.TicketId,
+		UserID:     req.UserId,
+		SectionID:  req.SectionId,
+		GAQuantity: gaQuantity,
+		Status:     repository.ReservationStatusReserved,
+		ExpiresAt:  expiresAt,
 	}
 
 	// Fetch ticket price from ticket-service for price fallback resolution.
