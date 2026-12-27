@@ -129,7 +129,7 @@ describe("TicketForm", () => {
 
 it("creates zoned GA through automatic assignment with a separate buyer limit", async () => {
   const user = userEvent.setup();
-  const action = vi.fn(async (_prev: TicketState, _data: FormData) => ({}));
+  const action = vi.fn(async () => ({}));
   render(<TicketForm action={action} defaultTitle="Gig" defaultPrice={20} />);
   await user.click(screen.getByRole("button", { name: /general admission/i }));
   await user.click(screen.getByLabelText("GA zones"));
