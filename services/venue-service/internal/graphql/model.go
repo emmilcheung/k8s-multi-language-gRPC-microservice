@@ -52,10 +52,12 @@ type Query struct {
 }
 
 type Seat struct {
-	ID     string     `json:"id"`
-	Label  string     `json:"label"`
-	Price  int        `json:"price"`
-	Status SeatStatus `json:"status"`
+	RowLabel     string     `json:"rowLabel"`
+	ColumnNumber int        `json:"columnNumber"`
+	ID           string     `json:"id"`
+	Label        string     `json:"label"`
+	Price        int        `json:"price"`
+	Status       SeatStatus `json:"status"`
 }
 
 type SeatHoldResult struct {

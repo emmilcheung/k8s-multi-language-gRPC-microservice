@@ -100,13 +100,13 @@ it("disables blocked seats with their API label", () => {
   render(
     <SeatGrid
       seats={[
-        { id: "x", row: "A", number: 1, label: "Box-1", status: "blocked" },
+        { id: "x", row: "A", number: "1", label: "Box-1", status: "blocked" },
       ]}
     />,
   );
   expect(
     screen.getByRole("button", {
-      name: "Seat A·1, blocked",
+      name: "Seat Box-1, blocked",
       description: "Box-1",
     }),
   ).toBeDisabled();
@@ -162,19 +162,19 @@ it("shows blocked seats separately from sold in the buyer map using API labels",
   );
   expect(
     screen.getByRole("button", {
-      name: "Seat B·1, blocked",
+      name: "Seat Box-2, blocked",
       description: "Box-2",
     }),
   ).toBeDisabled();
   expect(
     screen.getByRole("button", {
-      name: "Seat B·2, sold",
+      name: "Seat Box-3, sold",
       description: "Box-3",
     }),
   ).toBeDisabled();
   expect(
     screen.getByRole("button", {
-      name: "Seat A·1, available",
+      name: "Seat Box-0, available",
       description: "Box-0",
     }),
   ).toBeEnabled();

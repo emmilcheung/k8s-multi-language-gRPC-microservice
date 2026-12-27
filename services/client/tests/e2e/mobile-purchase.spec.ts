@@ -229,12 +229,13 @@ test.describe("buying on a phone", () => {
       await submitAuthForm(page, email, /sign in/i);
       await page.waitForURL((url) => url.pathname === `${ticket}/seats`);
 
-      await page.getByRole("button", { name: /seat A·1,/i }).tap();
+      await page.getByRole("button", { name: /seat R1S1,/i }).tap();
       const reserve = page.getByRole("button", { name: "Reserve", exact: true });
       await expect(reserve).toBeEnabled();
       await expectNothingBehindBars(page);
       await reserve.tap();
       await page.waitForURL(/\/orders\/.+/);
+      await expect(page.getByText("R1S1", { exact: true })).toBeVisible();
       await page.context().close();
     });
   }

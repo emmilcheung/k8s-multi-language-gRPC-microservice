@@ -1,3 +1,4 @@
+import { compareRows } from "@/lib/seat-label";
 import { cn } from "@/lib/utils";
 import { ADAGlyph } from "./ada-glyph";
 
@@ -6,9 +7,10 @@ export type SeatStatus = "available" | "selected" | "held" | "sold" | "blocked";
 export type SeatGridSeat = {
   id: string;
   row: string;
-  label?: string;
-  number: number;
+  label: string;
+  number: string;
   status: SeatStatus;
+  showFullLabel?: boolean;
   accessible?: boolean;
   priceCents?: number;
 };
@@ -37,11 +39,11 @@ export function SeatGrid({
     rowMap.get(seat.row)!.push(seat);
   });
 
-  // Sort rows alphabetically and seats by number
-  const sortedRows = Array.from(rowMap.keys()).sort();
+  // Availability can arrive in any order, including from older venue servers.
+  const sortedRows = Array.from(rowMap.keys()).sort(compareRows);
   const rows = sortedRows.map((row) => ({
     row,
-    seats: rowMap.get(row)!.sort((a, b) => a.number - b.number),
+    seats: rowMap.get(row)!.sort((a, b) => compareRows(a.number, b.number)),
   }));
 
   const getStatusClasses = (status: SeatStatus) => {
@@ -93,17 +95,18 @@ export function SeatGrid({
                     disabled={seat.status === "held" || seat.status === "sold" || seat.status === "blocked"}
                     className={cn(
                       "inline-flex items-center justify-center size-7 rounded-sm text-[10px] font-mono tabular-nums transition-colors relative",
+                      seat.showFullLabel && "w-auto min-w-7 px-1",
                       getStatusClasses(seat.status)
                     )}
                     title={seat.label}
-                    aria-label={`Seat ${row}·${seat.number}${seat.accessible ? " accessible" : ""}, ${seat.status}`}
+                    aria-label={`Seat ${seat.label}${seat.accessible ? " accessible" : ""}, ${seat.status}`}
                     aria-pressed={
                       seat.status === "available" || seat.status === "selected"
                         ? seat.status === "selected"
                         : undefined
                     }
                   >
-                    {seat.status === "blocked" ? "×" : seat.number}
+                    {seat.status === "blocked" ? "×" : seat.showFullLabel || seat.number === "—" ? seat.label : seat.number}
                     {seat.accessible && (
                       <ADAGlyph
                         className="size-2.5 absolute -top-0.5 -right-0.5 text-accent"

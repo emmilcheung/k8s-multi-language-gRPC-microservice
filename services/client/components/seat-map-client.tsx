@@ -43,17 +43,18 @@ import { Card, CardContent } from "@/components/ui/card";
 import { MobileActionBar } from "@/components/mobile-action-bar";
 import { SeatGrid } from "@/components/system/seat-grid";
 import { HoldTimerRibbon } from "@/components/system/hold-timer";
+import { seatName, seatParts } from "@/lib/seat-label";
 
-// ─── types ────────────────────────────────────────────────────────────────────
-
-type SeatEntry = { status: SeatStatus; sectionId: string; label: string };
 
 interface SeatCell {
   id: string;
   label: string;
   row: string;
-  number: number;
+  number: string;
+  showFullLabel: boolean;
   status: SeatStatus;
+  sectionId: string;
+  sectionName: string;
 }
 
 interface Props {
@@ -79,20 +80,30 @@ export function SeatMapClient({ ticketId, planId, plan, basePrice, priceTiers = 
   });
   const loadError = availError ? "Could not load seat availability. Please refresh." : null;
 
-  // Flat seatId → { status, sectionId } map built from the GraphQL response.
-  const seatMap = useMemo<Record<string, SeatEntry>>(() => {
-    const map: Record<string, SeatEntry> = {};
+  // Keep every section's labels so switching tabs never changes a selection.
+  const seatMap = useMemo(() => {
+    const map: Record<string, SeatCell> = {};
+    const names = new Map(plan.sections?.map((section) => [section.id, section.name]));
     for (const section of availData?.seatingPlan?.sections ?? []) {
       for (const seat of section.seats) {
+        const showFullLabel = !seat.label.trim();
+        const [row, number] = showFullLabel
+          ? [seat.rowLabel, String(seat.columnNumber)]
+          : seatParts(seat.label);
         map[seat.id] = {
+          id: seat.id,
+          label: showFullLabel ? `${row}·${number}` : seat.label,
+          row,
+          number,
+          showFullLabel,
           status: seat.status.toLowerCase() as SeatStatus,
           sectionId: section.id,
-          label: seat.label,
+          sectionName: names.get(section.id) ?? "",
         };
       }
     }
     return map;
-  }, [availData]);
+  }, [availData, plan.sections]);
 
   // Hold/release mutations through Kong /graphql.
   const [, executeHoldSeats] = useMutation(HoldSeatsDocument);
@@ -249,47 +260,11 @@ export function SeatMapClient({ ticketId, planId, plan, basePrice, priceTiers = 
 
   // ── grid building ─────────────────────────────────────────────────────────
 
-  /** Build seat cells for the active section from the availability map. */
-  const buildGrid = (): SeatCell[][] => {
-    if (!activeSection) return [];
-
-    const rows: SeatCell[][] = [];
-    // Filter availability entries to only those belonging to the active section.
-    const seatEntries = Object.entries(seatMap).filter(
-      ([, entry]) => entry.sectionId === activeSection.id
-    );
-
-    // If active section is GA, rowCount may be 0 in data model; treat as single row.
-    const isGA = activeSection.type === "ga";
-    const rowCount = isGA ? 1 : activeSection.rowCount;
-    const columnCount = isGA
-      ? Math.max(1, seatEntries.length)
-      : activeSection.columnCount;
-
-    // Build rows × columnCount grid by index, filling seat IDs from filtered entries.
-    const totalSeats = rowCount * columnCount;
-    const relevantSeats = seatEntries.slice(0, totalSeats);
-
-    for (let r = 0; r < rowCount; r++) {
-      const row: SeatCell[] = [];
-      for (let s = 0; s < columnCount; s++) {
-        const idx = r * columnCount + s;
-        if (idx >= relevantSeats.length) break;
-        const [id, entry] = relevantSeats[idx];
-        row.push({
-          id,
-          label: entry.label,
-          row: isGA ? "GA" : String.fromCharCode(65 + r),
-          number: s + 1,
-          status: entry.status,
-        });
-      }
-      if (row.length > 0) rows.push(row);
-    }
-    return rows;
+  const grid = Object.values(seatMap).filter((seat) => seat.sectionId === activeSection?.id);
+  const selectionName = (id: string) => {
+    const seat = seatMap[id];
+    return seat ? seatName(seat.label, seat.sectionName) : "Seat unavailable";
   };
-
-  const grid = buildGrid();
 
   // Build sectionId → price string map from price tiers.
   const sectionPriceMap = useMemo<Record<string, string>>(() => {
@@ -449,7 +424,7 @@ export function SeatMapClient({ ticketId, planId, plan, basePrice, priceTiers = 
               </p>
             ) : (
               <SeatGrid
-                seats={grid.flat().map((seat) => {
+                seats={grid.map((seat) => {
                   // Determine the displayed status:
                   // Blocked seats always win over stale selections.
                   // 1. If selected by current user → "selected"
@@ -473,9 +448,10 @@ export function SeatMapClient({ ticketId, planId, plan, basePrice, priceTiers = 
 
                   return {
                     id: seat.id,
+                    label: seat.label,
                     row: seat.row,
                     number: seat.number,
-                    label: seat.label,
+                    showFullLabel: seat.showFullLabel,
                     status: displayStatus,
                   };
                 })}
@@ -621,11 +597,11 @@ export function SeatMapClient({ ticketId, planId, plan, basePrice, priceTiers = 
                     <ul className="flex flex-col gap-1">
                       {selectedArray.map((id) => (
                         <li key={id} className="flex items-center justify-between text-xs">
-                          <span className="font-mono tabular-nums text-mute">{seatMap[id]?.label ?? id.slice(0, 8) + "…"}</span>
+                          <span className="font-mono tabular-nums text-mute">{selectionName(id)}</span>
                           <button
                             onClick={() => toggleSeat(id)}
                             className="text-mute hover:text-bad transition-colors"
-                            aria-label={`Remove seat ${id}`}
+                            aria-label={`Remove ${selectionName(id)}`}
                           >
                             <X className="w-3.5 h-3.5" />
                           </button>
@@ -738,10 +714,7 @@ export function SeatMapClient({ ticketId, planId, plan, basePrice, priceTiers = 
                   <p className="text-xs text-mute uppercase tracking-wider font-medium">View from seat</p>
                   <p className="text-xs text-mute">Coming soon</p>
                   <div className="text-sm font-mono tabular-nums text-ink bg-subtle rounded-sm p-2 text-center">
-                    {(() => {
-                      const singleId = selectedArray[0];
-                      return seatMap[singleId]?.label ?? singleId.slice(0, 8);
-                    })()}
+                    {selectionName(selectedArray[0])}
                   </div>
                 </div>
               </CardContent>

@@ -1,9 +1,11 @@
 package postgres
 
 import (
+	"cmp"
 	"context"
 	"database/sql"
 	"fmt"
+	"slices"
 	"time"
 
 	"github.com/acme/venue-service/internal/repository"
@@ -239,6 +241,20 @@ func (r *SectionRepo) UpsertSeat(ctx context.Context, seat *repository.Seat) err
 	).Scan(&seat.ID, &seat.Status, &seat.Version, &seat.CreatedAt, &seat.UpdatedAt)
 }
 
+func (r *SectionRepo) orderedSectionSeats(ctx context.Context, q, sectionID string) ([]*repository.Seat, error) {
+	seats, err := r.scanSeats(ctx, q, sectionID)
+	if err != nil {
+		return nil, err
+	}
+	slices.SortFunc(seats, func(a, b *repository.Seat) int {
+		if a.RowLabel == b.RowLabel {
+			return cmp.Compare(a.ColumnNumber, b.ColumnNumber)
+		}
+		return repository.CompareRows(a.RowLabel, b.RowLabel)
+	})
+	return seats, nil
+}
+
 // FindSeatsBySection returns all seats in a section, ordered by row+column.
 func (r *SectionRepo) FindSeatsBySection(ctx context.Context, sectionID string) ([]*repository.Seat, error) {
 	const q = `
@@ -246,9 +262,8 @@ func (r *SectionRepo) FindSeatsBySection(ctx context.Context, sectionID string) 
 		       column_number, status, COALESCE(held_by::text,''), held_until,
 		       attributes::text, version, created_at, updated_at
 		FROM seats
-		WHERE section_id = $1
-		ORDER BY row_label ASC, column_number ASC`
-	return r.scanSeats(ctx, q, sectionID)
+		WHERE section_id = $1`
+	return r.orderedSectionSeats(ctx, q, sectionID)
 }
 
 // FindSeatsByPlan returns every seat in the plan's sections in one statement,
@@ -287,9 +302,8 @@ func (r *SectionRepo) GetAvailableSeatsInSection(ctx context.Context, sectionID 
 		       column_number, status, COALESCE(held_by::text,''), held_until,
 		       attributes::text, version, created_at, updated_at
 		FROM seats
-		WHERE section_id = $1 AND status = 'AVAILABLE'
-		ORDER BY row_label ASC, column_number ASC`
-	return r.scanSeats(ctx, q, sectionID)
+		WHERE section_id = $1 AND status = 'AVAILABLE'`
+	return r.orderedSectionSeats(ctx, q, sectionID)
 }
 
 // HoldSeats atomically transitions seats AVAILABLE (or HELD with an expired

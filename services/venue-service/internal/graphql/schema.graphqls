@@ -39,6 +39,8 @@ type Section {
 }
 
 type Seat {
+  rowLabel: String!
+  columnNumber: Int!
   id: ID!
   label: String!
   price: Int!

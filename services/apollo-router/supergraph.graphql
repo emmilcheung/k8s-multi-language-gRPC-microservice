@@ -785,6 +785,8 @@ type ScanValidationResult
 type Seat
   @join__type(graph: VENUES)
 {
+  rowLabel: String!
+  columnNumber: Int!
   id: ID!
   label: String!
   price: Int!
