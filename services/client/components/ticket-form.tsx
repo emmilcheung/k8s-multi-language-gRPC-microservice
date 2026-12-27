@@ -48,6 +48,7 @@ interface TicketFormProps {
   defaultQuota?: number;
   defaultMaxPerUser?: number;
   hasStandingZones?: boolean;
+  fixedStandingLimit?: number;
   defaultTicketType?: TicketType;
    defaultVenueId?: string;
    defaultSeatingPlanId?: string;
@@ -135,6 +136,7 @@ export function TicketForm({
   defaultQuota,
   defaultMaxPerUser,
   hasStandingZones,
+  fixedStandingLimit,
   defaultTicketType,
   defaultVenueId,
   defaultSeatingPlanId,
@@ -193,22 +195,26 @@ export function TicketForm({
   const gaZones = ticketType === "GA" && zoned;
   const automatic = gaZones || ticketType === "SEATED_AUTO";
   const usePlan = gaZones || ticketType?.startsWith("SEATED");
-  const checking = automatic && !defaultTicketType && !!selectedVenueId && template?.id !== selectedVenueId;
+  const checking = automatic && !gaZones && !defaultTicketType && !!selectedVenueId && template?.id !== selectedVenueId;
   const standing = gaZones || (automatic && (hasStandingZones ?? (template?.id === selectedVenueId && template?.ga)));
   useEffect(() => {
-    if (!automatic || defaultTicketType || !selectedVenueId) return;
+    if (!automatic || gaZones || defaultTicketType || !selectedVenueId) return;
     let cancelled = false;
     fetchVenueSections(selectedVenueId).then((sections) => {
-      if (!cancelled) setTemplate({ id: selectedVenueId, ga: sections.some(s => s.type === "ga") });
+      if (cancelled) return;
+      const ga = sections.some(s => s.type === "ga");
+      setTemplate({ id: selectedVenueId, ga });
+      if (ga) setFormData(prev => prev.pricingMode === "seat" ? { ...prev, pricingMode: "single" } : prev);
     }).catch(() => {
       if (!cancelled) setError("Could not check this venue. Select it again to retry.");
     });
     return () => { cancelled = true; };
-  }, [automatic, defaultTicketType, selectedVenueId]);
+  }, [automatic, gaZones, defaultTicketType, selectedVenueId]);
 
   const handleTypeSelect = (type: TicketType) => {
     setTicketType(type);
-    setFormData((prev) => ({ ...prev, ticketType: type }));
+    setZoned(false);
+    setFormData((prev) => ({ ...prev, ticketType: type, pricingMode: "single" }));
     setError("");
     setStep("details");
   };
@@ -324,7 +330,7 @@ export function TicketForm({
   // ── Step 1: Select ticket type ────────────────────────────────────────────
   if (step === "type") {
     return (
-      <div className="w-full max-w-4xl rounded-3xl border border-line/70 bg-card/95 p-8 md:p-10 shadow-[0_20px_60px_-40px_rgba(0,0,0,0.65)] flex flex-col gap-8">
+      <div className="w-full max-w-4xl rounded-3xl border border-line/70 bg-card/95 p-4 sm:p-8 md:p-10 shadow-[0_20px_60px_-40px_rgba(0,0,0,0.65)] flex flex-col gap-8">
         <div className="flex flex-col gap-2">
           <h2 className="text-2xl font-semibold tracking-tight text-ink">Create your event listing</h2>
           <p className="text-sm text-mute">
@@ -395,7 +401,7 @@ export function TicketForm({
         </div>
       </aside>
 
-      <div className="min-w-0 rounded-3xl border border-line/70 bg-card/95 p-8 md:p-10 shadow-[0_20px_60px_-40px_rgba(0,0,0,0.65)] flex flex-col gap-6">
+      <div className="min-w-0 rounded-3xl border border-line/70 bg-card/95 p-4 sm:p-8 md:p-10 shadow-[0_20px_60px_-40px_rgba(0,0,0,0.65)] flex flex-col gap-6">
       <div className="flex items-start justify-between gap-4">
         <div className="flex flex-col gap-1">
           <p className="text-[11px] uppercase tracking-[0.12em] font-semibold text-mute">
@@ -408,7 +414,7 @@ export function TicketForm({
             Configure pricing, limits, and event metadata.
           </p>
         </div>
-        <span className="inline-flex h-8 items-center rounded-full border border-accent/25 bg-accent-soft px-3 text-xs font-medium text-accent-foreground">
+        <span className="inline-flex h-8 items-center rounded-full border border-accent/25 bg-accent-soft px-3 text-xs font-medium text-accent">
           {typeLabel}
         </span>
       </div>
@@ -485,7 +491,7 @@ export function TicketForm({
           </div>
 
           <div className="flex gap-4">
-            <div className="flex flex-col gap-1.5 flex-1">
+            <div className="flex min-w-0 flex-col gap-1.5 flex-1">
               <Label htmlFor="quota" className="text-xs font-medium text-mute uppercase tracking-wider">
                 Capacity
               </Label>
@@ -510,7 +516,7 @@ export function TicketForm({
               </div>
             </div>
 
-            <div className="flex flex-col gap-1.5 flex-1">
+            <div className="flex min-w-0 flex-col gap-1.5 flex-1">
               <Label htmlFor="maxPerUser" className="text-xs font-medium text-mute uppercase tracking-wider">
                 Max / Buyer
               </Label>
@@ -552,10 +558,11 @@ export function TicketForm({
               </div>
             ) : venues.length > 0 ? (
               <Select
+                items={venues.map(venue => ({ value: venue.id, label: venue.name }))}
                 value={formData.venueId ?? ""}
                 onValueChange={(val) => setFormData((prev) => ({ ...prev, venueId: val !== null ? val : undefined }))}
               >
-                <SelectTrigger className="w-full h-10">
+                <SelectTrigger aria-label="Venue Template" className="w-full h-10">
                   <SelectValue placeholder="Select a venue…" />
                 </SelectTrigger>
                 <SelectContent>
@@ -608,18 +615,18 @@ export function TicketForm({
               }}
               className="w-full"
             >
-              <ToggleGroupItem value="single" variant="outline" className="w-full justify-start gap-2 text-sm font-normal">
+              <ToggleGroupItem value="single" variant="outline" className="h-auto min-h-10 w-full flex-wrap justify-start gap-1 whitespace-normal py-2 text-sm font-normal">
                 Single Price
-                <span className="text-xs text-mute ml-1">all seats cost the same</span>
+                <span className="text-xs text-mute ml-1">{standing ? "all zones cost the same" : "all seats cost the same"}</span>
               </ToggleGroupItem>
-              <ToggleGroupItem value="section" variant="outline" className="w-full justify-start gap-2 text-sm font-normal">
+              <ToggleGroupItem value="section" variant="outline" className="h-auto min-h-10 w-full flex-wrap justify-start gap-1 whitespace-normal py-2 text-sm font-normal">
                 Section Pricing
                 <span className="text-xs text-mute ml-1">different prices per section</span>
               </ToggleGroupItem>
-              <ToggleGroupItem disabled={!!standing} value="seat" variant="outline" className="w-full justify-start gap-2 text-sm font-normal">
+              {!standing && <ToggleGroupItem value="seat" variant="outline" className="h-auto min-h-10 w-full flex-wrap justify-start gap-1 whitespace-normal py-2 text-sm font-normal">
                 Seat Pricing
                 <span className="text-xs text-mute ml-1">configured in plan editor</span>
-              </ToggleGroupItem>
+              </ToggleGroupItem>}
             </ToggleGroup>
           </div>
 
@@ -644,7 +651,7 @@ export function TicketForm({
                   className="pl-9"
                 />
               </div>
-              <p className="text-xs text-mute">Price for all seats in this event.</p>
+              <p className="text-xs text-mute">{standing ? "Price for all zones in this event." : "Price for all seats in this event."}</p>
             </div>
           )}
 
@@ -671,7 +678,7 @@ export function TicketForm({
           {standing ? (
             <div className="space-y-2">
               {defaultTicketType ? (
-                <p className="text-sm">GA limit per buyer is fixed at creation.</p>
+                <p className="text-sm">GA places per buyer · {fixedStandingLimit ?? "Unlimited"}. Fixed at creation.</p>
               ) : (
                 <>
                   <Label htmlFor="standingLimit">GA places per buyer</Label>
@@ -713,7 +720,7 @@ export function TicketForm({
       {/* ── Event Details ── */}
       <Separator />
 
-      <div className="grid gap-4 md:grid-cols-2">
+      <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
         <p className="text-sm font-semibold md:col-span-2">Event Details</p>
 
         <div className="flex flex-col gap-1.5 md:col-span-2">
@@ -735,8 +742,8 @@ export function TicketForm({
           <p className="text-xs text-mute">Defaults to ticket title if left blank.</p>
         </div>
 
-        <div className="flex gap-4 md:col-span-2">
-          <div className="flex flex-col gap-1.5 flex-1">
+        <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 md:col-span-2">
+          <div className="flex min-w-0 flex-col gap-1.5 flex-1">
             <Label htmlFor="startsAt" className="text-xs font-medium text-mute uppercase tracking-wider">
               Starts <span className="text-destructive">*</span>
             </Label>
@@ -753,7 +760,7 @@ export function TicketForm({
             </div>
           </div>
 
-          <div className="flex flex-col gap-1.5 flex-1">
+          <div className="flex min-w-0 flex-col gap-1.5 flex-1">
             <Label htmlFor="endsAt" className="text-xs font-medium text-mute uppercase tracking-wider">
               Ends <span className="text-mute font-normal">(opt.)</span>
             </Label>
@@ -804,8 +811,8 @@ export function TicketForm({
           <p className="text-xs text-mute">Shown as a banner on the ticket page.</p>
         </div>
 
-        <div className="flex gap-4 md:col-span-2">
-          <div className="flex flex-col gap-1.5 flex-1">
+        <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 md:col-span-2">
+          <div className="flex min-w-0 flex-col gap-1.5 flex-1">
             <Label htmlFor="venueName" className="text-xs font-medium text-mute uppercase tracking-wider">
               Venue <span className="text-mute font-normal">(opt.)</span>
             </Label>
@@ -823,7 +830,7 @@ export function TicketForm({
             </div>
           </div>
 
-          <div className="flex flex-col gap-1.5 flex-1">
+          <div className="flex min-w-0 flex-col gap-1.5 flex-1">
             <Label htmlFor="venueAddress" className="text-xs font-medium text-mute uppercase tracking-wider">
               Address <span className="text-mute font-normal">(opt.)</span>
             </Label>

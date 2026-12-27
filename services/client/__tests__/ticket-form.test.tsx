@@ -138,3 +138,10 @@ it("creates zoned GA through automatic assignment with a separate buyer limit", 
   expect(screen.queryByLabelText(/Max seats per buyer/i)).toBeNull();
   expect(screen.getByText("Venue Template")).toBeVisible();
 });
+
+it("shows a fixed GA limit on edit without an ineffective input", () => {
+  render(<TicketForm action={async () => ({})} defaultTicketType="SEATED_AUTO" hasStandingZones fixedStandingLimit={4} />);
+  expect(screen.getByText(/GA places per buyer · 4/)).toBeVisible();
+  expect(screen.queryByLabelText("GA places per buyer")).toBeNull();
+  expect(screen.queryByLabelText(/Max seats per buyer/i)).toBeNull();
+});

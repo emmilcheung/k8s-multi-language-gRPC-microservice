@@ -280,7 +280,7 @@ export function DraftEditor({
             {zones.length} {zones.length === 1 ? "zone" : "zones"}
           </span>
           {published && (
-            <span>Max {initial.plan.maxSeatsPerOrder} seats per order</span>
+            <span>Max {initial.plan.maxSeatsPerOrder} {ga ? "places" : "seats"} per order</span>
           )}
           {mode === "section" && !!unpriced.length && (
             <span className="text-amber-200">
@@ -431,13 +431,13 @@ export function DraftEditor({
                     <option value="seated">Seated</option>
                     <option
                       value="ga"
-                      disabled={mode === "seat" || (!automatic && (published || mode === "section")) || (mode === "single" && !!z.price)}
+                      disabled={mode === "seat" || (!automatic && (published || mode === "section")) || (!published && mode === "single" && !!z.price)}
                     >
                       Standing · GA
                     </option>
                   </select>
                 </label>
-                {(mode === "section" || (published && z.type === "seated")) && (
+                {(mode === "section" || published) && (
                   <label>
                     Zone price ($)
                     <Input
