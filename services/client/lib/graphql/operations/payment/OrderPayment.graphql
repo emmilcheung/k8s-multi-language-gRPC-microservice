@@ -1,0 +1,9 @@
+query OrderPayment($id: ID!) {
+  order(id: $id) {
+    payment {
+      orderId
+      amount
+      status
+    }
+  }
+}
