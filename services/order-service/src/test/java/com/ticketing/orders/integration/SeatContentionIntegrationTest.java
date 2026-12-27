@@ -134,4 +134,28 @@ class SeatContentionIntegrationTest {
         assertThat(errors.path(0).path("extensions").path("code").asString()).isEqualTo("SEATS_CONTENDED");
         assertThat(orderRepository.count()).isZero();
     }
+
+    @Test
+    void buyerLimitSurvivesCircuitBreakerAndGraphQl() throws Exception {
+        UUID ticketId = UUID.randomUUID();
+        String planId = UUID.randomUUID().toString();
+        when(ticketServiceClient.getTicket(ticketId)).thenReturn(GetTicketResponse.newBuilder()
+                .setTicketId(ticketId.toString()).setSeatingPlanId(planId)
+                .setTitle("Concert").setPrice("10.00").setVersion(1).build());
+        when(venueStub.withDeadlineAfter(anyLong(), any(TimeUnit.class))).thenReturn(venueStub);
+        when(venueStub.getSeatingPlan(any(GetSeatingPlanRequest.class)))
+                .thenReturn(GetSeatingPlanResponse.newBuilder().setAssignmentMode("auto").setStatus("active")
+                        .setTicketId(ticketId.toString()).setPlanId(planId).build());
+        when(venueStub.autoAssignAndReserve(any(AutoAssignAndReserveRequest.class)))
+                .thenThrow(Status.FAILED_PRECONDITION.withDescription("per-buyer seat limit reached").asRuntimeException());
+        var order = Map.of("ticketId", ticketId.toString(), "planId", planId,
+                "sectionId", UUID.randomUUID().toString(), "quantity", 2);
+
+        JsonNode errors = post("/graphql", Map.of("query", MUTATION, "variables", Map.of("input", order)), 200)
+                .path("errors");
+        assertThat(errors.size()).as("errors in %s", errors).isEqualTo(1);
+        assertThat(errors.path(0).path("message").asString()).isEqualTo("Purchase limit exceeded for this ticket");
+        assertThat(errors.path(0).path("extensions").path("code").asString()).isEqualTo("PURCHASE_LIMIT");
+        assertThat(orderRepository.count()).isZero();
+    }
 }

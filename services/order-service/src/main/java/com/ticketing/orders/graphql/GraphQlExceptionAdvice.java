@@ -2,6 +2,7 @@ package com.ticketing.orders.graphql;
 
 import com.ticketing.orders.exception.BadRequestException;
 import com.ticketing.orders.exception.ConflictException;
+import com.ticketing.orders.exception.PurchaseLimitException;
 import com.ticketing.orders.exception.SeatContentionException;
 import graphql.GraphQLError;
 import graphql.GraphqlErrorBuilder;
@@ -28,6 +29,15 @@ public class GraphQlExceptionAdvice {
                 .errorType(ErrorType.BAD_REQUEST)
                 .message(ex.getMessage())
                 .extensions(Map.of("code", "BAD_REQUEST"))
+                .build();
+    }
+
+    @GraphQlExceptionHandler
+    public GraphQLError handlePurchaseLimit(PurchaseLimitException ex, DataFetchingEnvironment env) {
+        return GraphqlErrorBuilder.newError(env)
+                .errorType(ErrorType.BAD_REQUEST)
+                .message(ex.getReason())
+                .extensions(Map.of("code", "PURCHASE_LIMIT"))
                 .build();
     }
 
