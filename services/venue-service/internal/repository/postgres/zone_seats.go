@@ -1,7 +1,9 @@
 package postgres
 
 import (
+	"cmp"
 	"context"
+	"slices"
 
 	"github.com/acme/venue-service/internal/repository"
 	"github.com/google/uuid"
@@ -14,11 +16,22 @@ func (r *SectionRepo) ZoneSeats(ctx context.Context, planID, sectionID string) (
 		return nil, err
 	}
 	rows, err := conn(ctx, r.pool).Query(ctx, `SELECT id, seat_label, row_label, column_number, status
-		FROM seats WHERE section_id = $1 AND plan_id = $2 ORDER BY row_label, column_number`, z.ID, planID)
+		FROM seats WHERE section_id = $1 AND plan_id = $2`, z.ID, planID)
 	if err != nil {
 		return nil, err
 	}
-	return pgx.CollectRows(rows, pgx.RowToStructByPos[repository.ZoneSeat])
+	seats, err := pgx.CollectRows(rows, pgx.RowToStructByPos[repository.ZoneSeat])
+	if err != nil {
+		return nil, err
+	}
+	// The organizer selects ranges in the order returned here.
+	slices.SortFunc(seats, func(a, b repository.ZoneSeat) int {
+		if a.RowLabel == b.RowLabel {
+			return cmp.Compare(a.ColumnNumber, b.ColumnNumber)
+		}
+		return repository.CompareRows(a.RowLabel, b.RowLabel)
+	})
+	return seats, nil
 }
 
 func (r *SectionRepo) SetClosed(ctx context.Context, planID, sectionID string, ids []string, all, closed bool) (repository.SeatChanges, error) {

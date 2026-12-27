@@ -149,6 +149,28 @@ func TestZoneEditing(t *testing.T) {
 	pool := startBackfillPool(t)
 	ctx := context.Background()
 
+	t.Run("organizer range from row 2 through 4 follows physical order", func(t *testing.T) {
+		f := newZoneFixture(t, pool)
+		plan := f.plan("single")
+		zone := f.zone(plan, fmt.Sprintf(seated, "A", 12, 2))
+		seats, err := f.sections.ZoneSeats(ctx, plan, zone)
+		require.NoError(t, err)
+		require.Len(t, seats, 24)
+		for i, seat := range seats {
+			require.Equal(t, fmt.Sprintf("R%d", i/2+1), seat.RowLabel)
+			require.Equal(t, i%2+1, seat.ColumnNumber)
+		}
+		var ids []string
+		for _, seat := range seats[2:8] {
+			ids = append(ids, seat.ID)
+		}
+		result, err := f.sections.SetClosed(ctx, plan, zone, ids, false, true)
+		require.NoError(t, err)
+		require.Equal(t, 6, result.Changed)
+		require.Equal(t, 6, f.count(`SELECT count(*) FROM seats WHERE section_id = $1
+			AND row_label IN ('R2', 'R3', 'R4') AND status = 'BLOCKED'`, zone))
+	})
+
 	t.Run("seats follow every change of size and type", func(t *testing.T) {
 		f := newZoneFixture(t, pool)
 		plan := f.plan("single")

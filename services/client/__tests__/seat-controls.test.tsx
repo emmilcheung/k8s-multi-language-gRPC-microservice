@@ -133,6 +133,30 @@ it("preserves legacy nodes and absent nodes when moving another zone", async () 
     JSON.parse(String(api.mock.calls[2][1]?.body)).layoutJson.nodes,
   ).toEqual([node, expect.objectContaining({ id: "c" })]);
 });
+it("closes only rows 2 through 4 of a twelve-row zone", async () => {
+  const rows = Array.from({ length: 12 }, (_, i) => ({
+    id: `seat-${i + 1}`,
+    label: `R${i + 1}S1`,
+    rowLabel: `R${i + 1}`,
+    columnNumber: 1,
+    status: "AVAILABLE",
+  }));
+  api.mockReset().mockResolvedValueOnce(rows)
+    .mockResolvedValueOnce({ changed: 3, skipped: [] })
+    .mockResolvedValueOnce(rows);
+  render(<DraftEditor {...saved} sections={[{ ...section, rowCount: 12, columnCount: 1 }]} />);
+  fireEvent.click(screen.getByText("Manage seats"));
+  fireEvent.click(await screen.findByText("Select range"));
+  fireEvent.click(screen.getByLabelText("R2S1 · AVAILABLE"));
+  fireEvent.click(screen.getByLabelText("R4S1 · AVAILABLE"));
+  fireEvent.click(screen.getByText("Close selected"));
+  expect(await screen.findByText(/3 seats closed/)).toBeVisible();
+  expect(JSON.parse(String(api.mock.calls[1][1]?.body))).toEqual({
+    closed: true,
+    seatIds: ["seat-2", "seat-3", "seat-4"],
+  });
+});
+
 it("reopens a range by server seat IDs", async () => {
   api
     .mockReset()
