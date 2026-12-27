@@ -266,3 +266,30 @@ it("allows a different price on a new zone when others use the event price", () 
   expect(screen.getByLabelText("Zone price ($)")).toBeEnabled();
   expect(screen.getByLabelText("Zone price ($)")).not.toBeRequired();
 });
+
+const skipped = [
+  { ...seats[0], label: "  ", rowLabel: "R2", columnNumber: 1, status: "HELD" },
+  seats[1],
+];
+const skippedNotice = "Skipped R2·1 (HELD), Box-1 (RESERVED).";
+
+it.each(["Close selected", "Close zone"])("identifies skipped seats after %s", async (action) => {
+  api.mockReset().mockResolvedValueOnce(seats)
+    .mockResolvedValueOnce({ changed: 0, skipped })
+    .mockResolvedValueOnce(seats);
+  render(<DraftEditor {...saved} />);
+  fireEvent.click(screen.getByText("Manage seats"));
+  const seat = await screen.findByLabelText("Box-0 · AVAILABLE");
+  if (action === "Close selected") fireEvent.click(seat);
+  fireEvent.click(screen.getByText(action));
+  expect(await screen.findByText(/Skipped/)).toHaveTextContent(skippedNotice);
+});
+
+it("identifies skipped seats after reducing rows", async () => {
+  api.mockReset().mockResolvedValueOnce(plan)
+    .mockResolvedValueOnce({ sections: [section] })
+    .mockResolvedValueOnce({ ...section, skipped })
+    .mockResolvedValueOnce(plan);
+  const result = await saveDraft(saved, [{ ...restore(saved)[0], rowCount: 1 }], "section", false);
+  expect(result.notice).toContain(skippedNotice);
+});

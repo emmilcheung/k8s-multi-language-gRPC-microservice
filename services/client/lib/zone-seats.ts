@@ -1,10 +1,18 @@
-export type SeatResult = { id: string; label: string; status: string };
-export type ZoneSeat = SeatResult & { rowLabel: string; columnNumber: number };
+import { seatDisplayLabel } from "@/lib/seat-label";
+
+export type ZoneSeat = {
+  id: string;
+  label: string;
+  status: string;
+  rowLabel: string;
+  columnNumber: number;
+};
+export type SeatResult = ZoneSeat;
 
 export function skippedMessage(skipped: SeatResult[]) {
   return skipped.length
     ? "Skipped " +
-        skipped.map((s) => s.label + " (" + s.status + ")").join(", ") +
+        skipped.map((s) => seatDisplayLabel(s) + " (" + s.status + ")").join(", ") +
         "."
     : "";
 }
