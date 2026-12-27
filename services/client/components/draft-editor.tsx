@@ -51,7 +51,8 @@ export function DraftEditor({
   const z = zones[index];
   const existing = saved.sections.find((s) => s.id === z?.id);
   const ga = zones.some((s) => s.type === "ga");
-  const pricedStanding = zones.find((s) => s.type === "ga" && s.price);
+  const automatic = initial.plan.assignmentMode === "auto";
+  const pricedStanding = mode === "single" && zones.find((s) => s.type === "ga" && s.price);
   const unpriced = zones.filter((s) => !s.price);
   useDraftNavigation(dirty);
   // Back and Forward show pages from the router's memory, however old. Once a
@@ -242,7 +243,7 @@ export function DraftEditor({
             className={selectStyle + " max-w-48"}
           >
             <option value="single">One event price</option>
-            <option disabled={ga} value="section">
+            <option disabled={ga && !automatic} value="section">
               Price per zone
             </option>
             {initial.plan.pricingMode === "seat" && (
@@ -258,7 +259,7 @@ export function DraftEditor({
                 ? "Clear the price override on " +
                   pricedStanding.name +
                   " before activating."
-                : ga
+                : ga && !automatic
                   ? "Standing zones require one event price."
                   : mode === "single"
                     ? "Zones without a price use the event price."
@@ -308,7 +309,7 @@ export function DraftEditor({
                 !zones.length ||
                 dirty ||
                 !!pricedStanding ||
-                (ga && mode !== "single")
+                (ga && mode !== "single" && (!automatic || mode === "seat"))
               }
               onClick={() => save(true)}
             >
@@ -418,7 +419,7 @@ export function DraftEditor({
                   Zone type
                   <select
                     className={selectStyle}
-                    disabled={published}
+                    disabled={published && !!existing}
                     value={z.type}
                     onChange={(e) =>
                       update({
@@ -430,13 +431,13 @@ export function DraftEditor({
                     <option value="seated">Seated</option>
                     <option
                       value="ga"
-                      disabled={mode !== "single" || !!z.price}
+                      disabled={mode === "seat" || (!automatic && (published || mode === "section")) || (mode === "single" && !!z.price)}
                     >
-                      Standing · event price only
+                      Standing · GA
                     </option>
                   </select>
                 </label>
-                {(mode === "section" || published) && z.type === "seated" && (
+                {(mode === "section" || (published && z.type === "seated")) && (
                   <label>
                     Zone price ($)
                     <Input
@@ -478,7 +479,6 @@ export function DraftEditor({
                     <Input
                       type="number"
                       min={1}
-                      disabled={published && z.type === "ga"}
                       value={z.columnCount || ""}
                       onChange={(e) =>
                         update({ columnCount: Number(e.target.value) })
@@ -488,7 +488,9 @@ export function DraftEditor({
                 </div>
                 <p className="text-xs text-mute font-normal">
                   {published
-                    ? "Reducing counts closes surplus seats and keeps physical dimensions. Only zones without order history or live holds can be deleted."
+                    ? z.type === "ga"
+                      ? "You can reduce capacity only to the number of held, reserved and sold places."
+                      : "Reducing counts closes surplus seats and keeps physical dimensions. Only zones without order history or live holds can be deleted."
                     : "Changing type or capacity regenerates seats on save."}
                 </p>
                 <div className="flex items-center gap-2 border-t border-line pt-4">
@@ -515,7 +517,7 @@ export function DraftEditor({
                 <div className="flex gap-2">
                   <Button
                     variant="outline"
-                    disabled={published && z.type === "ga"}
+                    disabled={published && z.type === "ga" && !automatic}
                     onClick={() => add(z)}
                   >
                     <Copy />

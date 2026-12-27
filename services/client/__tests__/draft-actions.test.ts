@@ -676,3 +676,18 @@ describe("zones created at the same time", () => {
     expect(names(server)).toEqual(["Floor", "Terrace"]);
   });
 });
+
+it("reports the actual standing capacity protected by reservations", async () => {
+  const live = { ...plan, status: "active", assignmentMode: "auto", pricingMode: "section" } as SeatingPlan;
+  const floor = { ...a, type: "ga", rowCount: 1, price: "10" } as Section;
+  const snapshot = { plan: live, sections: [floor] };
+  api.mockReset().mockResolvedValueOnce(live).mockResolvedValueOnce({ sections: [floor] })
+    .mockResolvedValueOnce({ ...floor, columnCount: 6 }).mockResolvedValueOnce(live);
+  const zones = restore(snapshot);
+  zones[0].columnCount = 2;
+  const result = await saveDraft(snapshot, zones, "section", false);
+  expect(result.error).toBe("");
+  expect(JSON.parse(String(api.mock.calls[2][1]?.body))).toEqual({ columnCount: 2 });
+  expect(result.zones[0].columnCount).toBe(6);
+  expect(result.notice).toMatch(/Capacity is now 6.*reserved/);
+});
