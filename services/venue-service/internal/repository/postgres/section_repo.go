@@ -210,6 +210,22 @@ func (r *SectionRepo) FindSectionByID(ctx context.Context, id string) (*reposito
 		`SELECT `+sectionColumns+` `+sectionFrom+` WHERE s.id = $1`, id))
 }
 
+// ListSectionAvailability reads names and counts in one snapshot. Count
+// only available places, keeping sold-out zones in the usual display order.
+func (r *SectionRepo) ListSectionAvailability(ctx context.Context, planID string) ([]repository.SectionAvailability, error) {
+	rows, err := conn(ctx, r.pool).Query(ctx, `
+		SELECT z.id, z.name, count(s.section_id)
+		FROM sections z
+		LEFT JOIN seats s ON s.section_id = z.id AND s.status = 'AVAILABLE'
+		WHERE z.plan_id = $1
+		GROUP BY z.id
+		ORDER BY z.display_order, z.created_at, z.id`, planID)
+	if err != nil {
+		return nil, err
+	}
+	return pgx.CollectRows(rows, pgx.RowToStructByPos[repository.SectionAvailability])
+}
+
 // ListSectionsByPlan returns all sections for a seating plan in display order.
 func (r *SectionRepo) ListSectionsByPlan(ctx context.Context, planID string) ([]*repository.Section, error) {
 	return listSections(ctx, conn(ctx, r.pool), planID)

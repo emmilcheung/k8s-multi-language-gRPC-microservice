@@ -140,6 +140,13 @@ type VenueSection struct {
 	UpdatedAt    time.Time   `db:"updated_at"    json:"updatedAt"`
 }
 
+// SectionAvailability is the buyer's zone summary without individual places.
+type SectionAvailability struct {
+	ID             string
+	Name           string
+	AvailableSeats int
+}
+
 // Section is a named group of seats inside a seating plan.
 type Section struct {
 	Skipped     []ZoneSeat  `db:"-" json:"skipped,omitempty"`

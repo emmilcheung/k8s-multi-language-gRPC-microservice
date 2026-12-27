@@ -5,6 +5,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/99designs/gqlgen/graphql"
 	"github.com/acme/venue-service/internal/hold"
 	"github.com/acme/venue-service/internal/repository"
 	"github.com/acme/venue-service/internal/security"
@@ -126,9 +127,45 @@ func mapSectionToGQL(sec *repository.Section, seats []*Seat) *Section {
 	}
 }
 
-// loadSections fetches all sections for a plan and their seats, returning
-// fully-populated []*Section ready for the GraphQL response.
+type availabilityReader interface {
+	ListSectionAvailability(context.Context, string) ([]repository.SectionAvailability, error)
+}
+
+// Use the direct availability query's selections, including fragments, aliases
+// and directives. Federated plan-loader entries are shared between callers
+// with potentially different selections and must retain their full maps.
+func wantsSeatMap(ctx context.Context) bool {
+	field := graphql.GetFieldContext(ctx)
+	if field == nil || field.Field.Name != "seatingPlan" {
+		return true
+	}
+	op := graphql.GetOperationContext(ctx)
+	for _, planField := range graphql.CollectFieldsCtx(ctx, []string{"SeatingPlan"}) {
+		if planField.Name != "sections" {
+			continue
+		}
+		for _, sectionField := range graphql.CollectFields(op, planField.Selections, []string{"Section"}) {
+			if sectionField.Name == "seats" {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// loadSections uses counts for buyers who don't need a seat map.
 func loadSections(ctx context.Context, sectionRepo repository.SectionRepository, planID string) ([]*Section, error) {
+	if reader, ok := sectionRepo.(availabilityReader); ok && !wantsSeatMap(ctx) {
+		counts, err := reader.ListSectionAvailability(ctx, planID)
+		if err != nil {
+			return nil, err
+		}
+		sections := make([]*Section, len(counts))
+		for i, c := range counts {
+			sections[i] = &Section{ID: c.ID, Name: c.Name, AvailableSeats: c.AvailableSeats}
+		}
+		return sections, nil
+	}
 	dbSections, err := sectionRepo.ListSectionsByPlan(ctx, planID)
 	if err != nil {
 		return nil, err
