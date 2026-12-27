@@ -20,9 +20,6 @@ import (
 // uuidRE matches a canonical UUID v4 string (case-insensitive).
 var uuidRE = regexp.MustCompile(`(?i)^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
 
-// decimalPriceRE matches a positive decimal string with up to 15 integer digits and 4 decimal places.
-var decimalPriceRE = regexp.MustCompile(`^\d{1,15}(\.\d{1,4})?$`)
-
 // TicketHandler handles HTTP requests for ticket operations.
 type TicketHandler struct {
 	svc                *service.TicketService
@@ -198,7 +195,7 @@ func validatePrice(raw string) (string, error) {
 	if raw == "" {
 		return "", errors.New("price is required")
 	}
-	if !decimalPriceRE.MatchString(raw) {
+	if !service.ValidPrice(raw) {
 		return "", errors.New("price must be a positive decimal number with up to 15 integer digits and 4 decimal places (e.g. \"9.99\")")
 	}
 	return raw, nil

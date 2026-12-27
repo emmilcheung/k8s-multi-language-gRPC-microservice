@@ -5,7 +5,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"regexp"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/acme/ticket-service/internal/audit"
@@ -227,6 +229,24 @@ func (s *TicketService) ListTickets(ctx context.Context, p repository.Pagination
 
 var ErrSeatedPriceLocked = errors.New("the ticket price cannot change after sales open; add a zone with its own price")
 
+var decimalPriceRE = regexp.MustCompile(`^\d{1,15}(\.\d{1,4})?$`)
+
+// ValidPrice checks the decimal format accepted by the ticket API.
+func ValidPrice(raw string) bool {
+	return decimalPriceRE.MatchString(raw)
+}
+
+// Compare exact amounts without rounding away any of the four fractional digits.
+func samePrice(a, b string) bool {
+	if !ValidPrice(a) || !ValidPrice(b) {
+		return false
+	}
+	wholeA, fractionA, _ := strings.Cut(a, ".")
+	wholeB, fractionB, _ := strings.Cut(b, ".")
+	return strings.TrimLeft(wholeA, "0") == strings.TrimLeft(wholeB, "0") &&
+		strings.TrimRight(fractionA, "0") == strings.TrimRight(fractionB, "0")
+}
+
 // UpdateTicket updates a ticket's title and price, and optionally attaches a seating plan.
 // Enforces ownership and reservation checks.
 //
@@ -260,7 +280,7 @@ func (s *TicketService) UpdateTicket(ctx context.Context, input UpdateTicketInpu
 	// An inactive plan is paused, so replacing it could strand outstanding
 	// holds or change assignment mode. Unpriced seats use the ticket price.
 	if ticket.SeatingPlanID != "" {
-		if input.Price != ticket.Price {
+		if !samePrice(input.Price, ticket.Price) {
 			plan, err := s.venueServiceClient.GetSeatingPlan(ctx, &venuev1.GetSeatingPlanRequest{
 				PlanId: ticket.SeatingPlanID,
 			})

@@ -712,6 +712,24 @@ func TestUpdateTicket_ShouldAllowIdempotentSeatingPlanReattachment(t *testing.T)
 	assert.Equal(t, "150.00", ticket.Price)
 }
 
+func TestUpdateTicketAllowsEquivalentSeatedPrices(t *testing.T) {
+	repo := newMockRepo()
+	svc := service.NewTicketService(repo, &mockPublisher{}, zap.NewNop(), &mockVenueClientInactiveCurrent{}, newMockSavedEventRepo())
+	repo.tickets["t1"] = &repository.Ticket{
+		ID: "t1", Title: "Concert", Price: "50", UserID: "user-1",
+		SeatingPlanID: "plan-1", TicketType: "SEATED_MANUAL", Quota: 1, MaxPerUser: 1, Version: 1,
+	}
+	input := service.UpdateTicketInput{ID: "t1", Title: "Encore", Price: "50.00", UserID: "user-1"}
+	updated, err := svc.UpdateTicket(context.Background(), input)
+	require.NoError(t, err)
+	assert.Equal(t, "Encore", updated.Title)
+	for _, price := range []string{"50.0001", "50.invalid", "50.00000"} {
+		input.Price = price
+		_, err = svc.UpdateTicket(context.Background(), input)
+		require.ErrorIs(t, err, service.ErrSeatedPriceLocked, price)
+	}
+}
+
 func TestUpdateTicket_ShouldProtectInactiveSeatingPlan(t *testing.T) {
 	repo := newMockRepo()
 	svc := service.NewTicketService(repo, &mockPublisher{}, zap.NewNop(), &mockVenueClientInactiveCurrent{}, newMockSavedEventRepo())
