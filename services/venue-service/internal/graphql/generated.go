@@ -72,10 +72,12 @@ type ComplexityRoot struct {
 	}
 
 	Seat struct {
-		ID     func(childComplexity int) int
-		Label  func(childComplexity int) int
-		Price  func(childComplexity int) int
-		Status func(childComplexity int) int
+		ColumnNumber func(childComplexity int) int
+		ID           func(childComplexity int) int
+		Label        func(childComplexity int) int
+		Price        func(childComplexity int) int
+		RowLabel     func(childComplexity int) int
+		Status       func(childComplexity int) int
 	}
 
 	SeatHoldResult struct {
@@ -375,6 +377,12 @@ func (e *executableSchema) Complexity(ctx context.Context, typeName, field strin
 
 		return e.ComplexityRoot.Query.__resolve_entities(childComplexity, args["representations"].([]map[string]any)), true
 
+	case "Seat.columnNumber":
+		if e.ComplexityRoot.Seat.ColumnNumber == nil {
+			break
+		}
+
+		return e.ComplexityRoot.Seat.ColumnNumber(childComplexity), true
 	case "Seat.id":
 		if e.ComplexityRoot.Seat.ID == nil {
 			break
@@ -393,6 +401,12 @@ func (e *executableSchema) Complexity(ctx context.Context, typeName, field strin
 		}
 
 		return e.ComplexityRoot.Seat.Price(childComplexity), true
+	case "Seat.rowLabel":
+		if e.ComplexityRoot.Seat.RowLabel == nil {
+			break
+		}
+
+		return e.ComplexityRoot.Seat.RowLabel(childComplexity), true
 	case "Seat.status":
 		if e.ComplexityRoot.Seat.Status == nil {
 			break
@@ -2128,6 +2142,64 @@ func (ec *executionContext) fieldContext_Query___schema(_ context.Context, field
 	return fc, nil
 }
 
+func (ec *executionContext) _Seat_rowLabel(ctx context.Context, field graphql.CollectedField, obj *Seat) (ret graphql.Marshaler) {
+	return graphql.ResolveField(
+		ctx,
+		ec.OperationContext,
+		field,
+		ec.fieldContext_Seat_rowLabel,
+		func(ctx context.Context) (any, error) {
+			return obj.RowLabel, nil
+		},
+		nil,
+		ec.marshalNString2string,
+		true,
+		true,
+	)
+}
+
+func (ec *executionContext) fieldContext_Seat_rowLabel(_ context.Context, field graphql.CollectedField) (fc *graphql.FieldContext, err error) {
+	fc = &graphql.FieldContext{
+		Object:     "Seat",
+		Field:      field,
+		IsMethod:   false,
+		IsResolver: false,
+		Child: func(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
+			return nil, errors.New("field of type String does not have child fields")
+		},
+	}
+	return fc, nil
+}
+
+func (ec *executionContext) _Seat_columnNumber(ctx context.Context, field graphql.CollectedField, obj *Seat) (ret graphql.Marshaler) {
+	return graphql.ResolveField(
+		ctx,
+		ec.OperationContext,
+		field,
+		ec.fieldContext_Seat_columnNumber,
+		func(ctx context.Context) (any, error) {
+			return obj.ColumnNumber, nil
+		},
+		nil,
+		ec.marshalNInt2int,
+		true,
+		true,
+	)
+}
+
+func (ec *executionContext) fieldContext_Seat_columnNumber(_ context.Context, field graphql.CollectedField) (fc *graphql.FieldContext, err error) {
+	fc = &graphql.FieldContext{
+		Object:     "Seat",
+		Field:      field,
+		IsMethod:   false,
+		IsResolver: false,
+		Child: func(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
+			return nil, errors.New("field of type Int does not have child fields")
+		},
+	}
+	return fc, nil
+}
+
 func (ec *executionContext) _Seat_id(ctx context.Context, field graphql.CollectedField, obj *Seat) (ret graphql.Marshaler) {
 	return graphql.ResolveField(
 		ctx,
@@ -2510,6 +2582,10 @@ func (ec *executionContext) fieldContext_Section_seats(_ context.Context, field 
 		IsResolver: false,
 		Child: func(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
 			switch field.Name {
+			case "rowLabel":
+				return ec.fieldContext_Seat_rowLabel(ctx, field)
+			case "columnNumber":
+				return ec.fieldContext_Seat_columnNumber(ctx, field)
 			case "id":
 				return ec.fieldContext_Seat_id(ctx, field)
 			case "label":
@@ -5251,6 +5327,16 @@ func (ec *executionContext) _Seat(ctx context.Context, sel ast.SelectionSet, obj
 		switch field.Name {
 		case "__typename":
 			out.Values[i] = graphql.MarshalString("Seat")
+		case "rowLabel":
+			out.Values[i] = ec._Seat_rowLabel(ctx, field, obj)
+			if out.Values[i] == graphql.Null {
+				out.Invalids++
+			}
+		case "columnNumber":
+			out.Values[i] = ec._Seat_columnNumber(ctx, field, obj)
+			if out.Values[i] == graphql.Null {
+				out.Invalids++
+			}
 		case "id":
 			out.Values[i] = ec._Seat_id(ctx, field, obj)
 			if out.Values[i] == graphql.Null {

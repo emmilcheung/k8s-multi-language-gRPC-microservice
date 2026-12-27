@@ -1,0 +1,116 @@
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import SeatsPage from "@/app/tickets/[ticketId]/seats/page";
+import { HoldSeatsDocument } from "@/lib/graphql/generated";
+
+const hold = vi.fn();
+const manual = vi.fn();
+const auto = vi.fn();
+const release = vi.fn();
+const sections = [
+  { id: "floor", name: "Floor", type: "seated", rowCount: 12, columnCount: 2 },
+  { id: "box", name: "Box", type: "seated", rowCount: 3, columnCount: 1 },
+];
+const plan = { id: "plan", name: "Hall", status: "active", sections, maxSeatsPerOrder: 4, assignmentMode: "manual" };
+const seat = (label: string, id = label) => ({ id, label, status: "AVAILABLE" });
+// The order returned by older venue servers. Seat IDs are opaque to the map.
+const floor = Array.from({ length: 12 }, (_, i) => String(i + 1)).sort()
+  .flatMap((row) => [1, 2].map((col) => seat(`R${row}S${col}`, `id-${row}-${col}`)));
+const data = { seatingPlan: { sections: [
+  { id: "floor", seats: floor },
+  { id: "box", seats: [seat("Z1"), seat("AA-1"), seat("A1")] },
+] } };
+
+vi.mock("next/headers", () => ({ cookies: async () => ({ get: () => ({ value: "buyer" }) }) }));
+vi.mock("@/lib/graphql/execute", () => ({
+  executeQuery: async () => ({ ticket: { id: "ticket", title: "Show", priceDecimal: "20", seatingPlan: { id: "plan" } } }),
+}));
+vi.mock("@/lib/api", () => ({ serverApi: async () => plan }));
+vi.mock("@/app/actions/venues", () => ({ fetchPriceTiers: async () => [] }));
+vi.mock("@/app/_lib/urql-client", () => ({ UrqlProvider: ({ children }: React.PropsWithChildren) => children }));
+vi.mock("urql", () => ({
+  useQuery: () => [{ data }, vi.fn()],
+  useMutation: (doc: unknown) => [{}, doc === HoldSeatsDocument ? hold : release],
+}));
+vi.mock("@/app/actions/orders", () => ({
+  createManualSeatedOrder: (...args: unknown[]) => manual(...args),
+  createAutoAssignSeatedOrder: (...args: unknown[]) => auto(...args),
+}));
+
+async function openMap() {
+  render(await SeatsPage({ params: Promise.resolve({ ticketId: "ticket" }) }));
+}
+const buttons = () => within(screen.getByRole("grid")).getAllByRole("button");
+beforeEach(() => {
+  vi.clearAllMocks();
+  plan.assignmentMode = "manual";
+  hold.mockImplementation(async ({ seatIds }) => ({ data: { holdSeats: { held: seatIds } } }));
+  manual.mockResolvedValue({});
+  auto.mockResolvedValue({});
+});
+afterEach(cleanup);
+
+it("holds and submits the second row of a twelve-row map by its stored seat ID", async () => {
+  await openMap();
+  const seats = buttons();
+  fireEvent.click(seats[2]);
+  await waitFor(() => expect(hold).toHaveBeenCalledWith({ planId: "plan", seatIds: ["id-2-1"] }));
+  for (let row = 1; row <= 12; row++) {
+    expect(seats[2 * row - 2]).toHaveAccessibleName(new RegExp(`Seat R${row}S1,`));
+  }
+  expect(screen.getByRole("listitem")).toHaveTextContent("Floor · Seat R2S1");
+  fireEvent.click(screen.getByRole("button", { name: "Reserve 1 Seat" }));
+  await waitFor(() => expect(manual).toHaveBeenCalledOnce());
+  expect(manual.mock.calls[0][3].get("seatIds")).toBe('["id-2-1"]');
+});
+
+it("keeps names across sections and preserves lexical letter rows beyond Z", async () => {
+  await openMap();
+  fireEvent.click(buttons()[18]);
+  fireEvent.click(screen.getByRole("button", { name: /Box/ }));
+  expect(screen.getByRole("listitem")).toHaveTextContent("Floor · Seat R10S1");
+  expect(buttons().map((button) => button.getAttribute("aria-label"))).toEqual([
+    "Seat A1, available", "Seat AA-1, available", "Seat Z1, available",
+  ]);
+  fireEvent.click(buttons()[1]);
+  await waitFor(() => expect(hold).toHaveBeenLastCalledWith({ planId: "plan", seatIds: ["AA-1"] }));
+  expect(screen.getAllByRole("listitem")[1]).toHaveTextContent("Box · Seat AA-1");
+});
+
+it("offers the same numbered map in automatic mode and submits only section and quantity", async () => {
+  plan.assignmentMode = "auto";
+  await openMap();
+  expect(buttons()[2]).toHaveAccessibleName("Seat R2S1, available");
+  fireEvent.click(buttons()[2]);
+  expect(hold).not.toHaveBeenCalled();
+  fireEvent.change(screen.getByLabelText("Number of seats"), { target: { value: "2" } });
+  fireEvent.click(screen.getByRole("button", { name: "Find Best Seats" }));
+  await waitFor(() => expect(auto).toHaveBeenCalledOnce());
+  expect(Object.fromEntries(auto.mock.calls[0][3])).toEqual({ sectionId: "floor", quantity: "2" });
+});
+
+it("names blank seats by stored coordinates and submits the corresponding ID", async () => {
+  const original = data.seatingPlan.sections[0].seats;
+  data.seatingPlan.sections[0].seats = [12, 2].map((columnNumber) => ({
+    ...seat(columnNumber === 2 ? "" : "  ", `legacy-${columnNumber}`),
+    rowLabel: "AA", columnNumber,
+  }));
+  try {
+    await openMap();
+    const seats = buttons();
+    for (const [index, label] of ["AA·2", "AA·12"].entries()) {
+      expect(seats[index]).toHaveTextContent(label);
+      expect(seats[index]).toHaveAccessibleName(`Seat ${label}, available`);
+      expect(seats[index]).toHaveAttribute("title", label);
+    }
+    fireEvent.click(seats[1]);
+    await waitFor(() => expect(hold).toHaveBeenCalledWith({ planId: "plan", seatIds: ["legacy-12"] }));
+    expect(screen.getByRole("listitem")).toHaveTextContent("Floor · Seat AA·12");
+    expect(screen.getByRole("button", { name: "Remove Floor · Seat AA·12" })).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Reserve 1 Seat" }));
+    await waitFor(() => expect(manual).toHaveBeenCalled());
+    expect(manual.mock.calls[0][3].get("seatIds")).toBe('["legacy-12"]');
+  } finally {
+    data.seatingPlan.sections[0].seats = original;
+  }
+});

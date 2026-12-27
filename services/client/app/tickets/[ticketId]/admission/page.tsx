@@ -13,9 +13,9 @@ import {
   passesStillIssuing,
   passName,
   sameId,
-  seatLabelFor,
   seatParts,
 } from "@/lib/admission-passes";
+import { loadSeatNames, passesBySeat } from "@/lib/seat-names";
 import { PassCard } from "@/components/system";
 import { Badge } from "@/components/ui/badge";
 import { Card, CardContent } from "@/components/ui/card";
@@ -169,7 +169,11 @@ export default async function AdmissionPage({ params, searchParams }: Props) {
   // A pass named in the address is that pass or none: another code shown in its
   // place could be handed to the wrong person or used up by mistake.
   const requested = held.passes.find((entry) => sameId(entry.pass.id, requestedPassId));
+  const seatNamesFor = (id: string) => held.passes.some((entry) => entry.seatId)
+    ? loadSeatNames(id, order?.seats, cookie)
+    : null;
   if (requestedPassId && !requested) {
+    const nameFor = await seatNamesFor(held.passes[0].pass.ticketId);
     return (
       <PassNotice
         title="That pass is no longer in your account"
@@ -177,7 +181,7 @@ export default async function AdmissionPage({ params, searchParams }: Props) {
         orderId={order?.id}
       >
         <ul className="flex flex-col gap-2">
-          {held.passes.map((entry) => (
+          {passesBySeat(held.passes, nameFor).map((entry) => (
             <li key={entry.pass.id}>
               <Link href={passHref(entry.pass.id)} className={buttonVariants({ variant: "outline", size: "sm" })}>
                 Show {passName(entry)}
@@ -216,7 +220,10 @@ export default async function AdmissionPage({ params, searchParams }: Props) {
     qrToken: raw.qrToken ?? undefined,
   };
 
-  const ticketData = await executeQuery(TicketDetailDocument, { id: ticketId }, { cookie }).catch(() => null);
+  const [ticketData, nameFor] = await Promise.all([
+    executeQuery(TicketDetailDocument, { id: pass.ticketId }, { cookie }).catch(() => null),
+    seatNamesFor(pass.ticketId),
+  ]);
 
   const ticket = ticketData?.ticket;
   // Without the order (a pass sent to this account) only the passes held are known.
@@ -228,7 +235,8 @@ export default async function AdmissionPage({ params, searchParams }: Props) {
   const eventDateLabel = formatEventDateLabel(ticket?.event?.startsAt);
   const orderLabel = pass.orderId.slice(0, 8).toUpperCase();
   const isSeated = Boolean(selected.seatId) || Boolean(ticket?.ticketType?.startsWith("SEATED"));
-  const [rowLabel, seatNumber] = seatParts(seatLabelFor(order, selected));
+  const selectedSeat = nameFor?.(selected.seatId);
+  const [rowLabel, seatNumber] = seatParts(selectedSeat?.label);
 
   const qrDataUrl = pass.qrToken
     ? `data:image/svg+xml;utf8,${encodeURIComponent(
@@ -242,7 +250,7 @@ export default async function AdmissionPage({ params, searchParams }: Props) {
       {/* Browsers cannot set hardware brightness; keep pass contrast high via card styles only. */}
       <div className="flex flex-wrap items-center justify-between gap-3">
         <Link
-          href={`/tickets/${ticketId}`}
+          href={`/tickets/${pass.ticketId}`}
           className={cn(
             buttonVariants({ variant: "ghost", size: "sm" }),
             "gap-1.5 text-mute hover:text-ink self-start -ml-2 text-xs"
@@ -291,7 +299,7 @@ export default async function AdmissionPage({ params, searchParams }: Props) {
           eventDateLabel={eventDateLabel}
           title={eventTitle}
           subtitle={`${eventDescription} · ${venueName}`}
-          sectionLabel={isSeated ? "Seated ticket" : "General admission"}
+          sectionLabel={isSeated ? selectedSeat?.section ?? "Seated ticket" : "General admission"}
           rowLabel={isSeated ? rowLabel : "GA"}
           seatLabel={isSeated ? seatNumber : String(selected.number)}
           credentialLabel={`cred · ${pass.id.slice(0, 4)} · ${pass.id.slice(-4)}`}
@@ -358,10 +366,10 @@ export default async function AdmissionPage({ params, searchParams }: Props) {
               ) : null}
 
               <ul className="flex flex-col gap-2">
-                {held.passes.map((entry) => {
+                {passesBySeat(held.passes, nameFor).map((entry) => {
                   const name = passName(entry);
                   const isOpen = entry.pass.id === selected.pass.id;
-                  const seat = seatLabelFor(order, entry);
+                  const seat = nameFor?.(entry.seatId);
                   return (
                     <li
                       key={entry.pass.id}
@@ -376,7 +384,7 @@ export default async function AdmissionPage({ params, searchParams }: Props) {
                       <div className="min-w-0 flex-1">
                         <p className="text-sm font-medium text-ink">
                           {name}
-                          {seat ? ` · Seat ${seat}` : ""}
+                          {seat ? ` · ${seat.name}` : ""}
                         </p>
                         <p className="text-xs text-mute">
                           {severalOrders ? `Order ${entry.pass.orderId.slice(0, 8).toUpperCase()} · ` : ""}

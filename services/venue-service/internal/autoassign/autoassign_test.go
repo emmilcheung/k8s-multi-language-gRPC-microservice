@@ -176,3 +176,19 @@ func TestFindBestBlock_ReturnsErrNotEnoughSeats_WhenAllSeatsAreHeld(t *testing.T
 	require.Error(t, err)
 	assert.ErrorIs(t, err, autoassign.ErrNotEnoughSeats)
 }
+
+func TestFindBestBlock_TwelveRows(t *testing.T) {
+	seats := []*repository.Seat{seatHeld("R1-1", "R1", 1)}
+	for i := 2; i <= 12; i++ {
+		row := "R" + itoa(i)
+		seats = append(seats, seat(row+"-1", row, 1))
+	}
+
+	ids, err := autoassign.FindBestBlock(seats, 1)
+	require.NoError(t, err)
+	assert.Equal(t, []string{"R2-1"}, ids)
+
+	ids, err = autoassign.FindBestBlock(seats, 2)
+	require.NoError(t, err)
+	assert.Equal(t, []string{"R2-1", "R3-1"}, ids)
+}

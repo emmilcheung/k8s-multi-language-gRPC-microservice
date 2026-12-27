@@ -17,6 +17,7 @@ package autoassign
 import (
 	"errors"
 	"math"
+	"slices"
 	"sort"
 
 	"github.com/acme/venue-service/internal/repository"
@@ -161,13 +162,11 @@ func groupByRow(seats []*repository.Seat) map[string][]*repository.Seat {
 	return m
 }
 
-// sortedRowLabels returns row labels sorted lexicographically (A, B, C, …
-// which maps to front-of-venue first for standard layouts).
 func sortedRowLabels(byRow map[string][]*repository.Seat) []string {
 	labels := make([]string, 0, len(byRow))
 	for k := range byRow {
 		labels = append(labels, k)
 	}
-	sort.Strings(labels)
+	slices.SortFunc(labels, repository.CompareRows)
 	return labels
 }
