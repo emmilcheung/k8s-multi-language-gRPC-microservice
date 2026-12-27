@@ -396,7 +396,8 @@ func lockBuyerOnPlan(ctx context.Context, tx pgx.Tx, planID, userID string, maxP
 // checkSeatLimit fails with ErrSeatLimitExceeded when the buyer's seats on the
 // plan — live holds, reserved and sold, plus the requested ones — would exceed
 // maxPerUser. Seats are counted once, so re-holding or reserving a seat the
-// buyer already holds does not count it twice.
+// buyer already holds does not count it twice. On automatic plans standing
+// places have their own ticket-wide cap and do not use the seated allowance.
 func checkSeatLimit(ctx context.Context, tx pgx.Tx, planID, userID string, seatIDs []string, maxPerUser int) error {
 	if maxPerUser <= 0 {
 		return nil
@@ -412,7 +413,11 @@ func checkSeatLimit(ctx context.Context, tx pgx.Tx, planID, userID string, seatI
 			FROM   seat_reservations r
 			JOIN   seat_reservation_items i ON i.reservation_id = r.id
 			WHERE  r.plan_id = $1 AND r.user_id = $2 AND r.status IN ('RESERVED', 'SOLD')
-		) AS buyer_seats`
+		) AS buyer_seats
+		JOIN seats s ON s.id = buyer_seats.id
+		JOIN sections z ON z.id = s.section_id
+		JOIN seating_plans p ON p.id = s.plan_id
+		WHERE z.type = 'seated' OR p.assignment_mode = 'manual'`
 	var n int
 	if err := tx.QueryRow(ctx, q, planID, userID, seatIDs).Scan(&n); err != nil {
 		return err

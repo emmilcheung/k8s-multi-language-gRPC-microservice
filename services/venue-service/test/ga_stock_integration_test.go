@@ -13,6 +13,8 @@ import (
 	venuev1 "github.com/org/ticketing/libs/grpc-stubs/go/venue/v1"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/zap"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
@@ -194,4 +196,89 @@ func TestGALiveCapacity(t *testing.T) {
 	empty, err := srv.AutoAssignAndReserve(ctx, gaRequest(p, main, 1))
 	require.NoError(t, err)
 	require.False(t, empty.Success)
+}
+
+func TestGABuyerLimit(t *testing.T) {
+	f := newZoneFixture(t, startBackfillPool(t))
+	ctx := context.Background()
+	p := autoPlan(f, "section")
+	front := f.zone(p.ID, fmt.Sprintf(standing, "Front", 40, 30))
+	back := f.zone(p.ID, fmt.Sprintf(standing, "Back", 40, 20))
+	balcony := f.zone(p.ID, `{"name":"Balcony","type":"seated","rowCount":2,"columnCount":12,"price":"40"}`)
+	f.expect(200, "POST", p.ID+"/activate", "")
+	repo := pgrepo.NewReservationRepo(f.pool)
+	for _, switchOn := range []bool{false, true} {
+		buyer := uuid.NewString()
+		server := func(limit int32) *grpcserver.VenueGrpcServer {
+			s := grpcserver.NewVenueGrpcServer(pgrepo.NewReservationRepo(f.pool), f.sections, f.plans, &limitTicketClient{max: limit}, zap.NewNop())
+			if switchOn {
+				s.EnforceSeatLimit()
+			}
+			return s
+		}
+		request := func(zone string, qty int32) *venuev1.AutoAssignAndReserveRequest {
+			req := gaRequest(p, zone, qty)
+			req.UserId = buyer
+			return req
+		}
+		srv := server(3)
+		reserve := func(zone string, qty int32) string {
+			res, err := srv.AutoAssignAndReserve(ctx, request(zone, qty))
+			require.NoError(t, err)
+			require.True(t, res.Success)
+			return res.ReservationId
+		}
+		limited := func(err error) {
+			require.Equal(t, codes.FailedPrecondition, status.Code(err))
+			require.Equal(t, grpcserver.SeatLimitExceededMessage, status.Convert(err).Message())
+		}
+		sold := reserve(front, 1)
+		require.NoError(t, repo.FinalizeReservation(ctx, sold, uuid.NewString()))
+		// Force independent section turns and independent server instances.
+		type answer struct {
+			res *venuev1.AutoAssignAndReserveResponse
+			err error
+		}
+		answers := make(chan answer, 2)
+		gate := make(chan struct{})
+		for _, zone := range []string{front, back} {
+			go func() {
+				other := server(3)
+				<-gate
+				res, err := other.AutoAssignAndReserve(ctx, request(zone, 2))
+				answers <- answer{res, err}
+			}()
+		}
+		close(gate)
+		a, b := <-answers, <-answers
+		if a.err != nil {
+			a, b = b, a
+		}
+		require.NoError(t, a.err)
+		require.True(t, a.res.Success)
+		limited(b.err)
+		reserve(balcony, 3)
+		extra, err := srv.AutoAssignAndReserve(ctx, request(balcony, 1))
+		if switchOn {
+			limited(err)
+		} else {
+			require.NoError(t, err)
+			require.True(t, extra.Success)
+		}
+		require.NoError(t, repo.ReleaseReservation(ctx, a.res.ReservationId, "CANCELLED"))
+		req := request(back, 2)
+		req.ExpiresAt = timestamppb.New(time.Now().Add(-time.Minute))
+		pending, err := srv.AutoAssignAndReserve(ctx, req)
+		require.NoError(t, err)
+		require.True(t, pending.Success)
+		n, err := repo.SweepExpiredReservations(ctx)
+		require.NoError(t, err)
+		require.EqualValues(t, 1, n)
+		reserve(front, 2)
+		_, err = srv.AutoAssignAndReserve(ctx, request(back, 1))
+		limited(err)
+		unlimited, err := server(0).AutoAssignAndReserve(ctx, request(back, 4))
+		require.NoError(t, err)
+		require.True(t, unlimited.Success)
+	}
 }

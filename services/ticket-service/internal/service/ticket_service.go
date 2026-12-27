@@ -170,15 +170,16 @@ func (s *TicketService) CreateTicket(ctx context.Context, input CreateTicketInpu
 
 	// The id is chosen here so the history entry can name the event it created.
 	ticket := &repository.Ticket{
-		ID:         uuid.NewString(),
-		Title:      input.Title,
-		Price:      input.Price,
-		UserID:     input.UserID,
-		AccountID:  accountID,
-		Quota:      input.Quota,
-		MaxPerUser: input.MaxPerUser,
-		Category:   category,
-		Event:      input.Event,
+		ID:                  uuid.NewString(),
+		Title:               input.Title,
+		Price:               input.Price,
+		UserID:              input.UserID,
+		AccountID:           accountID,
+		Quota:               input.Quota,
+		MaxPerUser:          input.MaxPerUser,
+		DefaultedMaxPerUser: input.MaxPerUser == 0,
+		Category:            category,
+		Event:               input.Event,
 	}
 	created := repository.NewTicketOutboxEvent(repository.OutboxEventTypeTicketCreated, buildOutboxPayload(ticket))
 	created.RecordAudit(audit.Entry{
@@ -348,6 +349,10 @@ func (s *TicketService) UpdateTicket(ctx context.Context, input UpdateTicketInpu
 				}
 			}
 
+			if ticket.SeatingPlanID == "" && ticketType == "SEATED_AUTO" && ticket.DefaultedMaxPerUser {
+				// The catalogue's one-ticket default only applied before attachment.
+				ticket.MaxPerUser = 0
+			}
 			ticket.SeatingPlanID = input.SeatingPlanID
 			ticket.TicketType = ticketType
 		}

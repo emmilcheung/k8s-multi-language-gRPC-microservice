@@ -95,6 +95,10 @@ type Ticket struct {
 	Event         *TicketEvent        `bson:"event,omitempty"` // WS8: nullable; old tickets have nil
 	Outbox        []TicketOutboxEvent `bson:"outbox,omitempty" json:"-"`
 	PendingOutbox []TicketOutboxEvent `bson:"-" json:"-"`
+
+	// Tickets are created before their plan is attached. Preserve the difference
+	// between an explicit limit of one and the unzoned GA default across requests.
+	DefaultedMaxPerUser bool `bson:"defaultedMaxPerUser,omitempty" json:",omitempty"`
 }
 
 // OutboxEventType identifies the durable ticket event queued for relay.

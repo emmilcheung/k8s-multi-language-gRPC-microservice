@@ -282,10 +282,16 @@ func (s *VenueGrpcServer) AutoAssignAndReserve(ctx context.Context, req *venuev1
 		return nil, status.Error(codes.Internal, "internal error")
 	}
 
+	limit := s.seatLimit(ticketResp)
+	if gaQuantity > 0 {
+		// Standing zones share the event cap independently of the seated switch.
+		limit = int(ticketResp.MaxPerUser)
+	}
+
 	// Choose and reserve in one step. ticketResp.Price is passed for price
 	// fallback resolution.
 	for attempt := 1; ; attempt++ {
-		err = s.reservationRepo.AutoAssignAndCreate(ctx, res, ticketResp.Price, s.seatLimit(ticketResp), choose)
+		err = s.reservationRepo.AutoAssignAndCreate(ctx, res, ticketResp.Price, limit, choose)
 		if !errors.Is(err, repository.ErrSeatNotAvailable) || attempt == autoAssignAttempts {
 			break
 		}
