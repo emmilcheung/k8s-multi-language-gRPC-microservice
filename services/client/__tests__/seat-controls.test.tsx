@@ -1,3 +1,4 @@
+import { ReplacePlanButton } from "@/components/replace-plan-button";
 import { fireEvent, render, screen } from "@testing-library/react";
 import { it, expect, vi } from "vitest";
 import { DraftEditor } from "@/components/draft-editor";
@@ -218,4 +219,25 @@ it("does not persist fallback positions after deleting a neighbouring zone", asy
     undefined,
     "DELETE",
   ]);
+});
+
+it("keeps a paused plan attached and directs organizers to edit it", () => {
+  render(
+    <DraftEditor
+      {...saved}
+      plan={{ ...plan, status: "inactive" }}
+      lifecycle={<ReplacePlanButton />}
+    />,
+  );
+  const button = screen.getByRole("button", { name: "Create Replacement Plan" });
+  expect(button).toBeDisabled();
+  expect(button).toHaveAccessibleDescription(/edit the current plan/i);
+  expect(screen.getByRole("button", { name: "Reactivate Plan" })).toBeEnabled();
+});
+
+it("allows a different price on a new zone when others use the event price", () => {
+  render(<DraftEditor {...saved} plan={{ ...plan, pricingMode: "single" }} />);
+  fireEvent.click(screen.getByText("Add zone"));
+  expect(screen.getByLabelText("Zone price ($)")).toBeEnabled();
+  expect(screen.getByLabelText("Zone price ($)")).not.toBeRequired();
 });

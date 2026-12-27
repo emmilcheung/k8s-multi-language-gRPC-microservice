@@ -7,7 +7,6 @@ import { cookies } from "next/headers";
 import { redirect, notFound } from "next/navigation";
 import { ApiError, serverApi } from "@/lib/api";
 import { fetchPriceTiers } from "@/app/actions/venues";
-import { replaceInactivePlan } from "@/app/actions/tickets";
 import { DeactivatePlanButton } from "@/components/deactivate-plan-button";
 import { ReplacePlanButton } from "@/components/replace-plan-button";
 import type { SeatingPlan, Section, PriceTier } from "@/lib/types";
@@ -90,9 +89,7 @@ export default async function TicketPlanDetailPage({ params }: Props) {
         <>
           {plan.status === "active" && <DeactivatePlanButton planId={planId} />}
           {plan.status === "inactive" && (
-            <ReplacePlanButton
-              action={replaceInactivePlan.bind(null, ticketId, planId)}
-            />
+            <ReplacePlanButton />
           )}
         </>
       }

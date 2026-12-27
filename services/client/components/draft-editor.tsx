@@ -92,7 +92,7 @@ export function DraftEditor({
       type: source?.type ?? "seated",
       rowCount: source?.rowCount ?? 5,
       columnCount: source?.columnCount ?? 8,
-      price: published && mode !== "section" ? "" : (source?.price ?? ""),
+      price: source?.price ?? "",
       box,
     };
     edit([...zones, fresh]);
@@ -436,16 +436,16 @@ export function DraftEditor({
                     </option>
                   </select>
                 </label>
-                {mode === "section" && z.type === "seated" && (
+                {(mode === "section" || published) && z.type === "seated" && (
                   <label>
                     Zone price ($)
                     <Input
                       disabled={published && !!existing}
-                      required={published}
+                      required={published && mode === "section"}
                       ref={price}
                       inputMode="decimal"
                       aria-invalid={missing.some((m) => m.id === z.id)}
-                      placeholder="Needs price"
+                      placeholder={mode === "section" ? "Needs price" : "Event price"}
                       value={z.price}
                       onChange={(e) => update({ price: e.target.value })}
                     />

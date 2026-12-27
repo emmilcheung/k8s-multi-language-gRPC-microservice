@@ -4,7 +4,7 @@
 import { redirect } from "next/navigation";
 import { revalidatePath } from "next/cache";
 import { cookies } from "next/headers";
-import { base, authHeaders } from "@/lib/server-utils";
+import { base } from "@/lib/server-utils";
 import { executeQuery, executeMutation } from "@/lib/graphql/execute";
 import { ApiError, serverApi } from "@/lib/api";
 import {
@@ -408,65 +408,4 @@ export async function updateTicket(
   revalidatePath(`/tickets/${ticketId}`);
   revalidatePath("/");
   return { refreshed: true };
-}
-
-export async function replaceInactivePlan(
-  ticketId: string,
-  currentPlanId: string,
-  _prev: TicketState,
-  _formData: FormData
-): Promise<TicketState> {
-  void _prev;
-  void _formData;
-
-  if (!ticketId || !currentPlanId) {
-    return { error: "Ticket and seating plan are required." };
-  }
-
-  const planRes = await fetch(`${base()}/api/seating-plans/${currentPlanId}`, {
-    method: "GET",
-    cache: "no-store",
-    headers: await authHeaders(),
-  });
-
-  if (!planRes.ok) {
-    const errBody = await planRes.json().catch(() => ({}));
-    return { error: errBody?.error ?? "Failed to load the current seating plan." };
-  }
-
-  const currentPlan = (await planRes.json()) as SeatingPlan;
-  if (currentPlan.ticketId !== ticketId) {
-    return { error: "This seating plan is not attached to the current ticket." };
-  }
-  if (currentPlan.status !== "inactive") {
-    return { error: "Only inactive plans can be replaced." };
-  }
-
-  const assignmentMode = currentPlan.assignmentMode === "auto" ? "auto" : "manual";
-  const replacementName = currentPlan.name.includes("Replacement")
-    ? currentPlan.name
-    : `${currentPlan.name} Replacement`;
-
-  const replacementPlan = await createSeatingPlanForTicket(
-    ticketId,
-    currentPlan.venueId,
-    replacementName,
-    assignmentMode,
-    currentPlan.maxSeatsPerOrder,
-    currentPlan.pricingMode
-  );
-
-  if (!replacementPlan) {
-    return { error: "Failed to create a replacement seating plan." };
-  }
-
-  const updateError = await linkSeatingPlanToTicket(ticketId, replacementPlan.id);
-  if (updateError) {
-    return { error: updateError };
-  }
-
-  revalidatePath(`/tickets/${ticketId}`);
-  revalidatePath(`/tickets/${ticketId}/plans/${currentPlanId}`);
-  revalidatePath(`/tickets/${ticketId}/plans/${replacementPlan.id}`);
-  redirect(`/tickets/${ticketId}/plans/${replacementPlan.id}`);
 }
