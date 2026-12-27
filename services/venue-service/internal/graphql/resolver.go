@@ -148,10 +148,12 @@ func loadSections(ctx context.Context, sectionRepo repository.SectionRepository,
 				status = SeatStatusSold
 			}
 			gqlSeats[j] = &Seat{
-				ID:     seat.ID,
-				Label:  seat.SeatLabel,
-				Price:  0, // PriceTier lookup deferred
-				Status: status,
+				ID:           seat.ID,
+				Label:        seat.SeatLabel,
+				RowLabel:     seat.RowLabel,
+				ColumnNumber: seat.ColumnNumber,
+				Price:        0, // PriceTier lookup deferred
+				Status:       status,
 			}
 		}
 		result[i] = mapSectionToGQL(s, gqlSeats)

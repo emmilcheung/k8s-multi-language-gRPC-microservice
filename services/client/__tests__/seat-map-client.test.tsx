@@ -88,3 +88,29 @@ it("offers the same numbered map in automatic mode and submits only section and 
   await waitFor(() => expect(auto).toHaveBeenCalledOnce());
   expect(Object.fromEntries(auto.mock.calls[0][3])).toEqual({ sectionId: "floor", quantity: "2" });
 });
+
+it("names blank seats by stored coordinates and submits the corresponding ID", async () => {
+  const original = data.seatingPlan.sections[0].seats;
+  data.seatingPlan.sections[0].seats = [12, 2].map((columnNumber) => ({
+    ...seat(columnNumber === 2 ? "" : "  ", `legacy-${columnNumber}`),
+    rowLabel: "AA", columnNumber,
+  }));
+  try {
+    await openMap();
+    const seats = buttons();
+    for (const [index, label] of ["AA·2", "AA·12"].entries()) {
+      expect(seats[index]).toHaveTextContent(label);
+      expect(seats[index]).toHaveAccessibleName(`Seat ${label}, available`);
+      expect(seats[index]).toHaveAttribute("title", label);
+    }
+    fireEvent.click(seats[1]);
+    await waitFor(() => expect(hold).toHaveBeenCalledWith({ planId: "plan", seatIds: ["legacy-12"] }));
+    expect(screen.getByRole("listitem")).toHaveTextContent("Floor · Seat AA·12");
+    expect(screen.getByRole("button", { name: "Remove Floor · Seat AA·12" })).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Reserve 1 Seat" }));
+    await waitFor(() => expect(manual).toHaveBeenCalled());
+    expect(manual.mock.calls[0][3].get("seatIds")).toBe('["legacy-12"]');
+  } finally {
+    data.seatingPlan.sections[0].seats = original;
+  }
+});

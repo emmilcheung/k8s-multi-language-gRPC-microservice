@@ -48,6 +48,9 @@ import { seatName, seatParts } from "@/lib/seat-label";
 interface SeatCell {
   id: string;
   label: string;
+  row: string;
+  number: string;
+  showFullLabel: boolean;
   status: SeatStatus;
   sectionId: string;
   sectionName: string;
@@ -82,9 +85,16 @@ export function SeatMapClient({ ticketId, planId, plan, basePrice, priceTiers = 
     const names = new Map(plan.sections?.map((section) => [section.id, section.name]));
     for (const section of availData?.seatingPlan?.sections ?? []) {
       for (const seat of section.seats) {
+        const showFullLabel = !seat.label.trim();
+        const [row, number] = showFullLabel
+          ? [seat.rowLabel, String(seat.columnNumber)]
+          : seatParts(seat.label);
         map[seat.id] = {
           id: seat.id,
-          label: seat.label,
+          label: showFullLabel ? `${row}·${number}` : seat.label,
+          row,
+          number,
+          showFullLabel,
           status: seat.status.toLowerCase() as SeatStatus,
           sectionId: section.id,
           sectionName: names.get(section.id) ?? "",
@@ -426,12 +436,12 @@ export function SeatMapClient({ ticketId, planId, plan, basePrice, priceTiers = 
                     displayStatus = "sold";
                   }
 
-                  const [row, number] = seatParts(seat.label);
                   return {
                     id: seat.id,
                     label: seat.label,
-                    row,
-                    number,
+                    row: seat.row,
+                    number: seat.number,
+                    showFullLabel: seat.showFullLabel,
                     status: displayStatus,
                   };
                 })}

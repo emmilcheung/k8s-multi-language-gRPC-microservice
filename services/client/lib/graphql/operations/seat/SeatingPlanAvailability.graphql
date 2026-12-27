@@ -6,6 +6,8 @@ query SeatingPlanAvailability($id: ID!) {
       seats {
         id
         label
+        rowLabel
+        columnNumber
         status
       }
     }

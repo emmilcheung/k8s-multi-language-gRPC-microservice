@@ -10,6 +10,7 @@ export type SeatGridSeat = {
   label: string;
   number: string;
   status: SeatStatus;
+  showFullLabel?: boolean;
   accessible?: boolean;
   priceCents?: number;
 };
@@ -92,6 +93,7 @@ export function SeatGrid({
                     disabled={seat.status === "held" || seat.status === "sold"}
                     className={cn(
                       "inline-flex items-center justify-center size-7 rounded-sm text-[10px] font-mono tabular-nums transition-colors relative",
+                      seat.showFullLabel && "w-auto min-w-7 px-1",
                       getStatusClasses(seat.status)
                     )}
                     title={seat.label}
@@ -102,7 +104,7 @@ export function SeatGrid({
                         : undefined
                     }
                   >
-                    {seat.number === "—" ? seat.label : seat.number}
+                    {seat.showFullLabel || seat.number === "—" ? seat.label : seat.number}
                     {seat.accessible && (
                       <ADAGlyph
                         className="size-2.5 absolute -top-0.5 -right-0.5 text-accent"
