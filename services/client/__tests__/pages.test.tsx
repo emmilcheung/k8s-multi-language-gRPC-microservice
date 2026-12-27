@@ -932,6 +932,20 @@ describe("TicketDetailPage", () => {
 
   const params = Promise.resolve({ ticketId: "ticket-uuid-1" });
 
+  it("uses the lowest available zone price instead of the zero ticket placeholder", async () => {
+    const ticket = makeTicket({ price: "0", quota: 0, seatingPlanId: "plan" });
+    executePublicQueryMock.mockResolvedValueOnce({ ticket: makeTicketDetailGraphql(ticket) })
+      .mockResolvedValueOnce({ seatingPlan: { assignmentMode: "AUTO", status: "ACTIVE", sections: [
+        { id: "a", type: "GA", name: "Floor", price: "15", availableSeats: 0 },
+        { id: "b", type: "SEATED", name: "Balcony", price: "25", availableSeats: 2 },
+      ] } });
+    const { default: TicketDetailPage } = await import("@/app/tickets/[ticketId]/page");
+    render(await TicketDetailPage({ params }));
+    expect(screen.getByTestId("purchase-panel")).toHaveTextContent("$25.00");
+    expect(screen.getByText("Floor · GA")).toBeVisible();
+    expect(screen.getByRole("link", { name: "Choose a zone" })).toHaveAttribute("href", "/tickets/ticket-uuid-1/seats");
+  });
+
   it("shows ticket title and price", async () => {
     const ticket = makeTicket();
     executePublicQueryMock.mockResolvedValue({ ticket: makeTicketDetailGraphql(ticket) });

@@ -9,6 +9,7 @@ import { executeQuery, executeMutation } from "@/lib/graphql/execute";
 import { ApiError, serverApi } from "@/lib/api";
 import {
   TicketsBrowseDocument,
+  ZoneBalancesDocument,
   CreateTicketDocument,
   UpdateTicketDocument,
   UpdateSeatingPlanDocument,
@@ -32,22 +33,34 @@ export interface TicketPage {
 
 const PAGE_SIZE = 20;
 
-async function isPubliclyAvailableSeatedTicket(planId: string): Promise<boolean> {
+async function availablePlanTicket(ticket: Ticket, planId: string): Promise<Ticket | null> {
   const planRes = await fetch(`${base()}/api/seating-plans/${planId}`, {
     cache: "no-store",
   });
-  if (!planRes.ok) return false;
+  if (!planRes.ok) return null;
 
   const plan = await planRes.json() as SeatingPlan;
-  if (plan.status !== "active") return false;
+  if (plan.status !== "active") return null;
+
+  if (plan.assignmentMode === "auto" && plan.sections?.some(s => s.type === "ga")) {
+    const { seatingPlan } = await executeQuery(ZoneBalancesDocument, { id: planId });
+    if (seatingPlan?.status !== "ACTIVE") return null;
+    const selling = seatingPlan.sections.filter(s => s.availableSeats > 0);
+    if (!selling.length) return null;
+    return {
+      ...ticket,
+      price: Math.min(...selling.map(s => Number(s.price ?? ticket.price))).toFixed(2),
+      available: selling.reduce((sum, s) => sum + s.availableSeats, 0),
+    };
+  }
 
   const availabilityRes = await fetch(`${base()}/api/seating-plans/${planId}/availability`, {
     cache: "no-store",
   });
-  if (!availabilityRes.ok) return false;
+  if (!availabilityRes.ok) return null;
 
   const availability = await availabilityRes.json() as AvailabilitySnapshot;
-  return availability.counts.available > 0;
+  return availability.counts.available > 0 ? ticket : null;
 }
 
 /**
@@ -63,7 +76,7 @@ export async function fetchTicketPageViaGraphQL(after: string | null, filter?: T
     const visible = await Promise.all(
       tickets.map(async (ticket) => {
         if (!ticket.seatingPlanId) return ticket;
-        return (await isPubliclyAvailableSeatedTicket(ticket.seatingPlanId)) ? ticket : null;
+        return availablePlanTicket(ticket, ticket.seatingPlanId);
       })
     );
     return visible.filter((ticket): ticket is Ticket => ticket !== null);

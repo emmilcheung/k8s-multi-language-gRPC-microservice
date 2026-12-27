@@ -8,19 +8,18 @@ import type { SeatingPlan } from "@/lib/types";
 const refresh = vi.fn();
 const order = vi.fn();
 const balances = { status: "ACTIVE", sections: [
-  { id: "a", name: "Floor", availableSeats: 6 },
-  { id: "b", name: "Club", availableSeats: 0 },
-  { id: "c", name: "Balcony", availableSeats: 3 },
+  { id: "a", name: "Floor", type: "GA", price: "20", availableSeats: 6 },
+  { id: "b", name: "Club", type: "GA", price: "35", availableSeats: 0 },
+  { id: "c", name: "Balcony", type: "SEATED", price: null, availableSeats: 3 },
 ] };
 vi.mock("urql", () => ({ useQuery: () => [{ data: { seatingPlan: balances } }, refresh] }));
-vi.mock("next/navigation", () => ({ useRouter: () => ({ refresh: vi.fn() }) }));
 vi.mock("@/app/actions/orders", () => ({
   createAutoAssignSeatedOrder: (...args: unknown[]) => order(...args),
 }));
 const plan = { id: "p", maxSeatsPerOrder: 5, sections: [
   { id: "a", type: "ga", price: "20" }, { id: "b", type: "ga", price: "35" }, { id: "c", type: "seated" },
 ] } as SeatingPlan;
-const picker = <ZonePicker plan={plan} ticketId="t" limit={2} basePrice="40" priceTiers={[]} />;
+const picker = <ZonePicker plan={plan} ticketId="t" limit={2} basePrice="40" />;
 afterEach(() => { vi.useRealTimers(); balances.status = "ACTIVE"; });
 
 it("polls only counts and prices a mixed event without a seat grid", () => {

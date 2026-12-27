@@ -4,6 +4,7 @@ query TicketSeatNames($id: ID!, $includeSeats: Boolean!) {
       sections {
         id
         name
+        type
         seats @include(if: $includeSeats) {
           id
           label

@@ -110,6 +110,13 @@ func mapPlanToGQL(plan *repository.SeatingPlan, sections []*Section) *SeatingPla
 	}
 }
 
+func sectionKind(kind repository.SectionType) SectionType {
+	if kind == repository.SectionTypeGA {
+		return SectionTypeGa
+	}
+	return SectionTypeSeated
+}
+
 // mapSectionToGQL converts a domain Section + pre-loaded seats to the GraphQL
 // model, computing availableSeats inline.
 func mapSectionToGQL(sec *repository.Section, seats []*Seat) *Section {
@@ -120,6 +127,7 @@ func mapSectionToGQL(sec *repository.Section, seats []*Seat) *Section {
 		}
 	}
 	return &Section{
+		Type: sectionKind(sec.Type), Price: sec.Price,
 		ID:             sec.ID,
 		Name:           sec.Name,
 		Seats:          seats,
@@ -162,7 +170,7 @@ func loadSections(ctx context.Context, sectionRepo repository.SectionRepository,
 		}
 		sections := make([]*Section, len(counts))
 		for i, c := range counts {
-			sections[i] = &Section{ID: c.ID, Name: c.Name, AvailableSeats: c.AvailableSeats}
+			sections[i] = &Section{ID: c.ID, Name: c.Name, Type: sectionKind(c.Type), Price: c.Price, AvailableSeats: c.AvailableSeats}
 		}
 		return sections, nil
 	}

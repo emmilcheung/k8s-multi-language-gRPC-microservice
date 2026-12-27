@@ -32,6 +32,8 @@ type SeatingPlan @key(fields: "id") {
 }
 
 type Section {
+  type: SectionType!
+  price: String
   id: ID!
   name: String!
   seats: [Seat!]!

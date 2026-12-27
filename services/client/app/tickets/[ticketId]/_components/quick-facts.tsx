@@ -7,9 +7,11 @@ import type { Ticket } from "@/lib/types";
 interface QuickFactsProps {
   ticket: Ticket;
   gaRemaining: number | null;
+  zoned?: boolean;
+  paused?: boolean;
 }
 
-export function QuickFacts({ ticket, gaRemaining }: QuickFactsProps) {
+export function QuickFacts({ ticket, gaRemaining, zoned, paused }: QuickFactsProps) {
   const dateStr = ticket.event?.startsAt
     ? new Date(ticket.event.startsAt).toLocaleDateString("en-US", {
         weekday: "short",
@@ -47,7 +49,7 @@ export function QuickFacts({ ticket, gaRemaining }: QuickFactsProps) {
       {/* Price */}
       <div className="flex flex-col gap-2">
         <div className="text-xs text-mute uppercase tracking-wider font-medium">
-          Price
+          {zoned ? "From" : "Price"}
         </div>
         <span className="text-sm font-semibold text-ink font-mono tabular-nums">
           ${parseFloat(ticket.price).toFixed(2)}
@@ -65,7 +67,7 @@ export function QuickFacts({ ticket, gaRemaining }: QuickFactsProps) {
           </span>
         ) : (
           <Badge tone={(ticket.available ?? 0) > 0 ? "ok" : "bad"}>
-            {(ticket.available ?? 0) > 0 ? "On sale" : "Sold out"}
+            {paused ? "Sales paused" : (ticket.available ?? 0) > 0 ? "On sale" : "Sold out"}
           </Badge>
         )}
       </div>

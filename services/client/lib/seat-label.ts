@@ -32,6 +32,5 @@ export function standingPlace(label?: string) {
 }
 
 export function seatName(label: string, section?: string): string {
-  if (standingPlace(label)) return section || "General admission";
   return section ? `${section} · Seat ${label}` : `Seat ${label}`;
 }

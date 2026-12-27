@@ -10,12 +10,11 @@ import (
 	"errors"
 	"fmt"
 
-	"github.com/google/uuid"
-
 	"github.com/acme/venue-service/internal/audit"
 	"github.com/acme/venue-service/internal/hold"
 	"github.com/acme/venue-service/internal/repository"
 	"github.com/acme/venue-service/internal/service"
+	"github.com/google/uuid"
 )
 
 // CreateVenue is the resolver for the createVenue field.

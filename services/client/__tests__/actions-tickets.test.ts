@@ -475,3 +475,24 @@ describe("ticket server actions", () => {
     expect(redirectMock).not.toHaveBeenCalled();
   });
 });
+
+it("lists automatic GA events at the lowest available price without a seat-map read", async () => {
+  cookiesMock.mockResolvedValue({ toString: () => "" });
+  executeQueryMock.mockResolvedValueOnce({ ticketsConnection: {
+    edges: [{ node: { id: "gig", price: 0, seatingPlan: { id: "p" } } }],
+    pageInfo: { hasNextPage: false },
+  } }).mockResolvedValueOnce({ seatingPlan: { status: "ACTIVE", sections: [
+    { availableSeats: 0, price: "8" }, { availableSeats: 5, price: "24" }, { availableSeats: 2, price: "13.50" },
+  ] } });
+  const read = vi.fn().mockResolvedValueOnce({ ok: true, json: async () => ({
+    status: "active", assignmentMode: "auto", sections: [{ type: "ga" }],
+  }) });
+  vi.stubGlobal("fetch", read);
+  try {
+    const result = await fetchTicketPageViaGraphQL(null);
+    expect(result.tickets).toMatchObject([{ id: "gig", price: "13.50", available: 7 }]);
+    expect(read).toHaveBeenCalledTimes(1);
+  } finally {
+    vi.unstubAllGlobals();
+  }
+});

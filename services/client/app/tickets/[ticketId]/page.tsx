@@ -18,6 +18,7 @@ import { ApiError } from "@/lib/api-error";
 import { executePublicQuery } from "@/lib/graphql/execute-public";
 import {
   TicketDetailPublicDocument,
+  ZoneBalancesDocument,
   TicketsBrowseDocument,
 } from "@/lib/graphql/generated";
 import type { Ticket } from "@/lib/types";
@@ -103,6 +104,22 @@ export default async function TicketDetailPage({ params }: Props) {
   }
 
   const isSeated = Boolean(ticket.seatingPlanId);
+  // Zoned tickets store zero quota and may have a zero base price. Only the
+  // plan knows the actual supply and the prices shown at checkout.
+  const plan = ticket.seatingPlanId
+    ? await executePublicQuery(ZoneBalancesDocument, { id: ticket.seatingPlanId })
+        .then(data => data.seatingPlan).catch(() => null)
+    : null;
+  const zones = plan?.assignmentMode === "AUTO" && plan.sections.some(s => s.type === "GA")
+    ? plan.sections : null;
+  const paused = !!zones && plan?.status !== "ACTIVE";
+  const basePrice = ticket.price;
+  if (zones) {
+    const available = zones.reduce((sum, zone) => sum + zone.availableSeats, 0);
+    const selling = zones.filter(zone => zone.availableSeats > 0);
+    const price = Math.min(...(selling.length ? selling : zones).map(zone => Number(zone.price ?? basePrice)));
+    ticket = { ...ticket, price: price.toFixed(2), available, ticketType: "GA zones" };
+  }
 
   // GA max-per-order: honour maxPerUser if set; fall back to quota cap at 10; default 1.
   const gaMaxQuantity = ticket.quota
@@ -136,7 +153,7 @@ export default async function TicketDetailPage({ params }: Props) {
       ? Math.max(0, ticket.quota - (ticket.reserved ?? 0) - (ticket.sold ?? 0))
       : null;
 
-  const availability = coarseAvailability(isSeated ? null : gaRemaining);
+  const availability = coarseAvailability(zones ? ticket.available ?? null : isSeated ? null : gaRemaining);
 
   // GA purchase gate: only block when sold out / unavailable at the coarse level.
   // "isReserved" is not derivable without a cookie, so we skip that gate on the
@@ -151,7 +168,7 @@ export default async function TicketDetailPage({ params }: Props) {
         }
       : null;
 
-  const availabilityLabel =
+  const availabilityLabel = paused ? "Sales paused" :
     availability === "sold_out"
       ? "Sold out"
       : availability === "few_left"
@@ -242,7 +259,7 @@ export default async function TicketDetailPage({ params }: Props) {
           </div>
 
           {/* Quick facts strip */}
-          <QuickFacts ticket={ticket} gaRemaining={null} />
+          <QuickFacts ticket={ticket} gaRemaining={null} zoned={!!zones} paused={paused} />
 
           {/* About section */}
           {ticket.event?.description ? (
@@ -256,7 +273,23 @@ export default async function TicketDetailPage({ params }: Props) {
           )}
 
           {/* Ticket-content card (for all viewers) */}
-          {isSeated ? (
+          {zones ? (
+            <Card>
+              <CardHeader>
+                <CardTitle>Admission zones</CardTitle>
+                <p className="text-sm text-mute">{paused ? "Sales are paused." : "Check live availability when you choose a zone."}</p>
+              </CardHeader>
+              <CardContent className="grid gap-3">
+                {zones.map(zone => (
+                  <div key={zone.id} className="flex items-center justify-between gap-3 border-b border-line pb-3">
+                    <span className="min-w-0 break-words">{zone.name} · {zone.type === "GA" ? "GA" : "Seated"}</span>
+                    <span className="shrink-0 font-mono">${Number(zone.price ?? basePrice).toFixed(2)}</span>
+                  </div>
+                ))}
+                <Link href={`/tickets/${ticketId}/seats`} className={buttonVariants()}>Choose a zone</Link>
+              </CardContent>
+            </Card>
+          ) : isSeated ? (
             <Card>
               <CardHeader>
                 <CardTitle className="text-base">Pick your section</CardTitle>
@@ -356,6 +389,8 @@ export default async function TicketDetailPage({ params }: Props) {
           <PurchasePanel
             ticket={ticket}
             isSeated={isSeated}
+            zoned={!!zones}
+            paused={paused}
             gaMaxQuantity={gaMaxQuantity}
             purchaseGate={purchaseGate}
           />

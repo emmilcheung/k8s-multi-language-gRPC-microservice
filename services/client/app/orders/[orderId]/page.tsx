@@ -306,14 +306,14 @@ export default async function OrderDetailPage({ params }: Props) {
                   <div className="flex items-center justify-between">
                     <h3 className="text-sm font-semibold text-ink">Tickets</h3>
                     <span className="text-xs text-mute">
-                      {order.seats.length} {order.seats.some(s => standingPlace(s.seatLabel)) ? (order.seats.length === 1 ? "pass" : "passes") : order.seats.length === 1 ? "seat" : "seats"}
+                      {order.seats.length} {order.seats.some(s => nameFor?.(s.seatId)?.standing ?? standingPlace(s.seatLabel)) ? (order.seats.length === 1 ? "pass" : "passes") : order.seats.length === 1 ? "seat" : "seats"}
                     </span>
                   </div>
                   <div className="flex flex-col divide-y divide-line overflow-hidden rounded-xl border border-line">
                     {order.seats.toSorted((a, b) =>
                       a.sectionId.localeCompare(b.sectionId) || compareSeatLabels(a.seatLabel, b.seatLabel)
                     ).map((s, index, items) => {
-                      const standing = standingPlace(s.seatLabel);
+                      const standing = nameFor?.(s.seatId)?.standing ?? standingPlace(s.seatLabel);
                       const [row, seat] = seatParts(s.seatLabel);
                       const section = nameFor?.(s.seatId)?.section;
                       return (

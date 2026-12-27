@@ -214,11 +214,12 @@ func (r *SectionRepo) FindSectionByID(ctx context.Context, id string) (*reposito
 // only available places, keeping sold-out zones in the usual display order.
 func (r *SectionRepo) ListSectionAvailability(ctx context.Context, planID string) ([]repository.SectionAvailability, error) {
 	rows, err := conn(ctx, r.pool).Query(ctx, `
-		SELECT z.id, z.name, count(s.section_id)
+		SELECT z.type, t.price::text, z.id, z.name, count(s.section_id)
 		FROM sections z
+		LEFT JOIN price_tiers t ON t.id = z.price_tier_id
 		LEFT JOIN seats s ON s.section_id = z.id AND s.status = 'AVAILABLE'
 		WHERE z.plan_id = $1
-		GROUP BY z.id
+		GROUP BY z.id, t.price
 		ORDER BY z.display_order, z.created_at, z.id`, planID)
 	if err != nil {
 		return nil, err

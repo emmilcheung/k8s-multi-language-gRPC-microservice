@@ -159,7 +159,7 @@ export default async function SeatsPage({ params }: Props) {
 
   let priceTiers: PriceTier[] = [];
   try {
-    priceTiers = await fetchPriceTiers(planId);
+    if (!zoned) priceTiers = await fetchPriceTiers(planId);
   } catch {
     // Non-fatal — client will load price tiers separately.
   }
@@ -186,7 +186,7 @@ export default async function SeatsPage({ params }: Props) {
 
       <UrqlProvider>
         {zoned ? (
-          <ZonePicker ticketId={ticketId} plan={plan} basePrice={ticket.price} priceTiers={priceTiers} limit={ticket.maxPerUser} />
+          <ZonePicker ticketId={ticketId} plan={plan} basePrice={ticket.price} limit={ticket.maxPerUser} />
         ) : <SeatMapClient
           ticketId={ticketId}
           planId={planId}

@@ -14,6 +14,8 @@ import type { Ticket } from "@/lib/types";
 interface PurchasePanelProps {
   ticket: Ticket;
   isSeated: boolean;
+  zoned?: boolean;
+  paused?: boolean;
   gaMaxQuantity: number;
   purchaseGate: {
     label: string;
@@ -26,6 +28,8 @@ interface PurchasePanelProps {
 export function PurchasePanel({
   ticket,
   isSeated,
+  zoned,
+  paused,
   gaMaxQuantity,
   purchaseGate,
 }: PurchasePanelProps) {
@@ -53,7 +57,7 @@ export function PurchasePanel({
       return (
         <Link href={`/tickets/${ticket.id}/seats`} className="w-full">
           <Button variant="primary" className="w-full">
-            Continue to seat map
+            {zoned ? "Choose a zone" : "Continue to seat map"}
           </Button>
         </Link>
       );
@@ -79,7 +83,7 @@ export function PurchasePanel({
               <span className="text-xs text-mute">+ fees at checkout</span>
             </div>
           </div>
-          {(ticket.available ?? 0) > 0 && (
+          {!zoned && (ticket.available ?? 0) > 0 && (
             <Badge tone="warn" dot>{ticket.available} left</Badge>
           )}
         </div>
@@ -90,9 +94,9 @@ export function PurchasePanel({
           <div className="flex flex-wrap gap-2">
             <Badge tone="accent">{ticket.ticketType ?? "General"}</Badge>
             <Badge tone="neutral" dot>
-              {(ticket.available ?? 0) > 0 ? "On sale" : "Sold out"}
+              {paused ? "Sales paused" : (ticket.available ?? 0) > 0 ? "On sale" : "Sold out"}
             </Badge>
-            {isSeated && (
+            {isSeated && !zoned && (
               <Badge tone="accent">
                 <MapPin className="mr-1 h-3 w-3" />
                 Seated

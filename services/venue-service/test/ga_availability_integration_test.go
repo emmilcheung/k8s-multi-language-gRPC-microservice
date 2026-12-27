@@ -42,7 +42,7 @@ func TestGAAvailability(t *testing.T) {
 	srv.AddTransport(transport.POST{})
 	read := func(withSeats bool) []any {
 		const query = `query Availability($id:ID!,$full:Boolean!){
-		  seatingPlan(id:$id){sections{id name left:availableSeats ...Details}}
+		  seatingPlan(id:$id){sections{id name type price left:availableSeats ...Details}}
 		}
 		fragment Details on Section { places:seats @include(if:$full){id status} }`
 		body, err := json.Marshal(map[string]any{"query": query, "variables": map[string]any{"id": p.ID, "full": withSeats}})
@@ -55,8 +55,8 @@ func TestGAAvailability(t *testing.T) {
 	check := func(left int) {
 		t.Helper()
 		require.Equal(t, []any{
-			map[string]any{"id": floor, "name": "Floor", "left": float64(left)},
-			map[string]any{"id": balcony, "name": "Balcony", "left": float64(2)},
+			map[string]any{"id": floor, "name": "Floor", "type": "GA", "price": "25.00", "left": float64(left)},
+			map[string]any{"id": balcony, "name": "Balcony", "type": "SEATED", "price": nil, "left": float64(2)},
 		}, read(false))
 		require.Zero(t, sections.seatReads)
 	}

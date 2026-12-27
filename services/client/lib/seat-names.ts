@@ -4,7 +4,7 @@ import type { HeldPass } from "@/lib/admission-passes";
 import { compareSeatLabels, seatName, standingPlace } from "@/lib/seat-label";
 import type { Order } from "@/lib/types";
 
-type SeatName = { sectionId: string; label: string; section?: string };
+type SeatName = { sectionId: string; label: string; section?: string; standing?: boolean };
 
 // Keep the purchased label even if the live plan is unavailable. The section
 // disambiguates identical labels in different blocks. Only a pass without its
@@ -20,23 +20,26 @@ export async function loadSeatNames(ticketId: string, seats: Order["seats"], coo
     // A venue lookup must not prevent payment or displaying a valid pass.
   }
 
-  const sections = new Map<string, string>();
+  const sections = new Map<string, { section: string; standing?: boolean }>();
   for (const section of data?.ticket?.seatingPlan?.sections ?? []) {
-    sections.set(section.id.toLowerCase(), section.name);
+    const info = { section: section.name, standing: section.type ? section.type === "GA" : undefined };
+    sections.set(section.id.toLowerCase(), info);
     for (const seat of section.seats ?? []) {
-      names.set(seat.id.toLowerCase(), { sectionId: section.id.toLowerCase(), label: seat.label, section: section.name });
+      names.set(seat.id.toLowerCase(), { sectionId: section.id.toLowerCase(), label: seat.label, ...info });
     }
   }
   for (const seat of seats ?? []) {
     names.set(seat.seatId.toLowerCase(), {
       sectionId: seat.sectionId.toLowerCase(),
       label: seat.seatLabel,
-      section: sections.get(seat.sectionId.toLowerCase()),
+      ...sections.get(seat.sectionId.toLowerCase()),
     });
   }
   return (id?: string | null) => {
     const seat = id ? names.get(id.toLowerCase()) : undefined;
-    return seat && { ...seat, standing: standingPlace(seat.label), name: seatName(seat.label, seat.section) };
+    if (!seat) return undefined;
+    const standing = seat.standing ?? standingPlace(seat.label);
+    return { ...seat, standing, name: standing ? seat.section ?? "General admission" : seatName(seat.label, seat.section) };
   };
 }
 

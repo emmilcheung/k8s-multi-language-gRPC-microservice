@@ -97,7 +97,9 @@ type ComplexityRoot struct {
 		AvailableSeats func(childComplexity int) int
 		ID             func(childComplexity int) int
 		Name           func(childComplexity int) int
+		Price          func(childComplexity int) int
 		Seats          func(childComplexity int) int
+		Type           func(childComplexity int) int
 	}
 
 	Venue struct {
@@ -483,12 +485,24 @@ func (e *executableSchema) Complexity(ctx context.Context, typeName, field strin
 		}
 
 		return e.ComplexityRoot.Section.Name(childComplexity), true
+	case "Section.price":
+		if e.ComplexityRoot.Section.Price == nil {
+			break
+		}
+
+		return e.ComplexityRoot.Section.Price(childComplexity), true
 	case "Section.seats":
 		if e.ComplexityRoot.Section.Seats == nil {
 			break
 		}
 
 		return e.ComplexityRoot.Section.Seats(childComplexity), true
+	case "Section.type":
+		if e.ComplexityRoot.Section.Type == nil {
+			break
+		}
+
+		return e.ComplexityRoot.Section.Type(childComplexity), true
 
 	case "Venue.address":
 		if e.ComplexityRoot.Venue.Address == nil {
@@ -2497,6 +2511,10 @@ func (ec *executionContext) fieldContext_SeatingPlan_sections(_ context.Context,
 		IsResolver: false,
 		Child: func(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
 			switch field.Name {
+			case "type":
+				return ec.fieldContext_Section_type(ctx, field)
+			case "price":
+				return ec.fieldContext_Section_price(ctx, field)
 			case "id":
 				return ec.fieldContext_Section_id(ctx, field)
 			case "name":
@@ -2565,6 +2583,64 @@ func (ec *executionContext) fieldContext_SeatingPlan_status(_ context.Context, f
 		IsResolver: false,
 		Child: func(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
 			return nil, errors.New("field of type PlanStatus does not have child fields")
+		},
+	}
+	return fc, nil
+}
+
+func (ec *executionContext) _Section_type(ctx context.Context, field graphql.CollectedField, obj *Section) (ret graphql.Marshaler) {
+	return graphql.ResolveField(
+		ctx,
+		ec.OperationContext,
+		field,
+		ec.fieldContext_Section_type,
+		func(ctx context.Context) (any, error) {
+			return obj.Type, nil
+		},
+		nil,
+		ec.marshalNSectionType2githubᚗcomᚋacmeᚋvenueᚑserviceᚋinternalᚋgraphqlᚐSectionType,
+		true,
+		true,
+	)
+}
+
+func (ec *executionContext) fieldContext_Section_type(_ context.Context, field graphql.CollectedField) (fc *graphql.FieldContext, err error) {
+	fc = &graphql.FieldContext{
+		Object:     "Section",
+		Field:      field,
+		IsMethod:   false,
+		IsResolver: false,
+		Child: func(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
+			return nil, errors.New("field of type SectionType does not have child fields")
+		},
+	}
+	return fc, nil
+}
+
+func (ec *executionContext) _Section_price(ctx context.Context, field graphql.CollectedField, obj *Section) (ret graphql.Marshaler) {
+	return graphql.ResolveField(
+		ctx,
+		ec.OperationContext,
+		field,
+		ec.fieldContext_Section_price,
+		func(ctx context.Context) (any, error) {
+			return obj.Price, nil
+		},
+		nil,
+		ec.marshalOString2ᚖstring,
+		true,
+		false,
+	)
+}
+
+func (ec *executionContext) fieldContext_Section_price(_ context.Context, field graphql.CollectedField) (fc *graphql.FieldContext, err error) {
+	fc = &graphql.FieldContext{
+		Object:     "Section",
+		Field:      field,
+		IsMethod:   false,
+		IsResolver: false,
+		Child: func(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
+			return nil, errors.New("field of type String does not have child fields")
 		},
 	}
 	return fc, nil
@@ -5578,6 +5654,13 @@ func (ec *executionContext) _Section(ctx context.Context, sel ast.SelectionSet, 
 		switch field.Name {
 		case "__typename":
 			out.Values[i] = graphql.MarshalString("Section")
+		case "type":
+			out.Values[i] = ec._Section_type(ctx, field, obj)
+			if out.Values[i] == graphql.Null {
+				out.Invalids++
+			}
+		case "price":
+			out.Values[i] = ec._Section_price(ctx, field, obj)
 		case "id":
 			out.Values[i] = ec._Section_id(ctx, field, obj)
 			if out.Values[i] == graphql.Null {

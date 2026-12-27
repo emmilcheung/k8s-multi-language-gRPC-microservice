@@ -142,6 +142,8 @@ type VenueSection struct {
 
 // SectionAvailability is the buyer's zone summary without individual places.
 type SectionAvailability struct {
+	Type           SectionType
+	Price          *string
 	ID             string
 	Name           string
 	AvailableSeats int
