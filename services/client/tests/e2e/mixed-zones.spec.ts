@@ -66,15 +66,16 @@ test("one buyer can pay for and scan standing and seated passes at the same auto
     { name: "Floor", tab: /Floor • GA/, row: "GA", prefix: "GA", unit: "$20.00", cents: 4700 },
     { name: "Balcony", tab: /Balcony • SEATED/, row: "1", prefix: "R1S", unit: "$35.00", cents: 8000 },
   ]) {
+    const standing = zone.name === "Floor";
     await page.goto(`/tickets/${ticket}/seats`);
     await page.getByRole("button", { name: zone.tab }).click();
     await page.locator("#auto-quantity").fill("2");
-    await page.getByRole("button", { name: "Find Best Seats" }).click();
+    await page.getByRole("button", { name: standing ? "Continue to order" : "Find Best Seats" }).click();
     await page.waitForURL(/\/orders\/[0-9a-f-]+/, { timeout: 30_000 });
     const id = new URL(page.url()).pathname.split("/").at(-1)!;
     for (const seat of [1, 2]) {
-      const item = page.getByText(zone.prefix + seat, { exact: true }).locator("..");
-      await expect.soft(item).toContainText(`${zone.name} · Row ${zone.row} · Seat ${seat}`);
+      const item = page.getByText(standing ? `Pass ${seat} of 2` : zone.prefix + seat, { exact: true }).locator("..");
+      await expect.soft(item).toContainText(standing ? zone.name : `${zone.name} · Row ${zone.row} · Seat ${seat}`);
       await expect.soft(item).toContainText(zone.unit);
     }
     await expect.soft(page.getByText("Complete Payment", { exact: true }).locator("..")).toContainText(
@@ -102,7 +103,7 @@ test("one buyer can pay for and scan standing and seated passes at the same auto
     // The admission list sorts by seat label. Check the labels separately so
     // an incorrect name still lets us exercise the code at the scanner.
     for (const seat of [1, 2]) {
-      const place = `${zone.name} · Seat ${zone.prefix}${seat}`;
+      const place = standing ? `Pass 0${seat} · Floor` : `${zone.name} · Seat ${zone.prefix}${seat}`;
       const entry = rows.nth(seat - 1);
       if (!(await entry.count())) continue;
       await test.step(`Open ${place}`, async () => {
@@ -110,7 +111,11 @@ test("one buyer can pay for and scan standing and seated passes at the same auto
         const show = entry.getByRole("link", { name: /^Show Pass/ });
         await show.click();
         await expect(show).toHaveAttribute("aria-current", "true");
-        for (const [field, value] of [["Section", zone.name], ["Row", zone.row], ["Seat", String(seat)]]) {
+        if (standing) {
+          await expect.soft(page.getByText("GA zone", { exact: true }).locator("..")).toContainText(zone.name);
+          await expect.soft(page.getByText(`Pass ${seat} of 2`, { exact: true })).toBeVisible();
+          await expect.soft(page.getByText(/^(Row|Seat|GA[0-9]+)$/)).toHaveCount(0);
+        } else for (const [field, value] of [["Section", zone.name], ["Row", zone.row], ["Seat", String(seat)]]) {
           await expect.soft(page.getByText(field, { exact: true }).locator("..")).toHaveText(field + value);
         }
         const qr = page.getByAltText("Admission QR code");
@@ -136,6 +141,7 @@ test("one buyer can pay for and scan standing and seated passes at the same auto
       for (const result of [/^admitted$/i, /^already used$/i]) {
         await page.getByRole("button", { name: /check in attendee/i }).click();
         await expect.soft(page.locator("aside").getByText(result)).toBeVisible({ timeout: 15_000 });
+        if (place.endsWith(" · Floor")) await expect.soft(page.locator("aside").getByText("Floor", { exact: true })).toBeVisible();
       }
     });
   }

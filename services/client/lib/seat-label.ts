@@ -25,6 +25,13 @@ export function compareSeatLabels(a: string, b: string): number {
   return compareRows(rowA, rowB) || compareRows(seatA, seatB);
 }
 
+// Venue stock uses GA<number> for standing inventory and R<row>S<column>
+// for seated inventory. Never present the internal GA index as a location.
+export function standingPlace(label?: string) {
+  return /^GA[0-9]+$/.test(label ?? "");
+}
+
 export function seatName(label: string, section?: string): string {
+  if (standingPlace(label)) return section || "General admission";
   return section ? `${section} · Seat ${label}` : `Seat ${label}`;
 }

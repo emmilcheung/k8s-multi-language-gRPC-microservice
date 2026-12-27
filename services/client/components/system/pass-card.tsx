@@ -7,6 +7,7 @@ export interface PassCardProps {
   eventDateLabel?: string;
   title?: string;
   subtitle?: string;
+  standingPass?: string;
   sectionLabel?: string;
   rowLabel?: string;
   seatLabel?: string;
@@ -76,6 +77,7 @@ export function PassCard({
   eventDateLabel = "Admission pass",
   title = "Admission Pass",
   subtitle = "Show ready for entry",
+  standingPass,
   sectionLabel = "Section TBD",
   rowLabel = "—",
   seatLabel = "—",
@@ -170,6 +172,15 @@ export function PassCard({
         <p className="text-center text-xs text-white/70">{meta.helper}</p>
       </div>
 
+      {standingPass ? (
+        <div className="relative flex items-center justify-between gap-3 border-t border-white/10 px-5 py-4">
+          <div className="min-w-0 break-words">
+            <span className="block text-xs text-white/70">GA zone</span>
+            <strong>{sectionLabel}</strong>
+          </div>
+          <span className="shrink-0 font-mono text-sm">{standingPass}</span>
+        </div>
+      ) : (
       <div className="relative grid grid-cols-3 gap-3 border-t border-white/10 px-5 py-4">
         <div className="flex flex-col gap-1">
           <span className="text-[10px] uppercase tracking-[0.14em] text-white/55">Section</span>
@@ -184,6 +195,7 @@ export function PassCard({
           <span className="font-mono text-sm font-medium tabular-nums text-white">{seatLabel}</span>
         </div>
       </div>
+      )}
 
       <div className="relative flex items-center justify-between gap-3 border-t border-white/10 bg-black/20 px-5 py-3 text-[11px] text-white/65">
         <span className="font-mono tabular-nums">{credentialLabel}</span>

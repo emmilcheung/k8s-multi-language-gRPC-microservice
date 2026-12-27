@@ -8,7 +8,7 @@ import { executeQuery } from "@/lib/graphql/execute";
 import { OrderPageDocument } from "@/lib/graphql/generated";
 import type { Order, SavedPaymentMethod } from "@/lib/types";
 import { STATUS_LABEL, STATUS_BADGE, coerceOrderStatus } from "@/lib/order-status";
-import { compareSeatLabels, seatParts } from "@/lib/seat-label";
+import { compareSeatLabels, seatParts, standingPlace } from "@/lib/seat-label";
 import { loadSeatNames } from "@/lib/seat-names";
 import { calculateOrderTotal } from "@/lib/order-utils";
 import { Badge } from "@/components/ui/badge";
@@ -306,22 +306,23 @@ export default async function OrderDetailPage({ params }: Props) {
                   <div className="flex items-center justify-between">
                     <h3 className="text-sm font-semibold text-ink">Tickets</h3>
                     <span className="text-xs text-mute">
-                      {order.seats.length} {order.seats.length === 1 ? "seat" : "seats"}
+                      {order.seats.length} {order.seats.some(s => standingPlace(s.seatLabel)) ? (order.seats.length === 1 ? "pass" : "passes") : order.seats.length === 1 ? "seat" : "seats"}
                     </span>
                   </div>
                   <div className="flex flex-col divide-y divide-line overflow-hidden rounded-xl border border-line">
                     {order.seats.toSorted((a, b) =>
                       a.sectionId.localeCompare(b.sectionId) || compareSeatLabels(a.seatLabel, b.seatLabel)
-                    ).map((s) => {
+                    ).map((s, index, items) => {
+                      const standing = standingPlace(s.seatLabel);
                       const [row, seat] = seatParts(s.seatLabel);
                       const section = nameFor?.(s.seatId)?.section;
                       return (
                         <div key={s.seatId} className="flex items-center gap-3 px-4 py-3">
                           <span className="inline-flex h-8 min-w-10 items-center justify-center rounded-md bg-accent-soft px-2 font-mono text-xs font-semibold tabular-nums text-accent">
-                            {s.seatLabel}
+                            {standing ? `Pass ${index + 1} of ${items.length}` : s.seatLabel}
                           </span>
                           <span className="flex-1 text-sm font-medium text-ink">
-                            {section && `${section} · `}{seat !== "—" ? `Row ${row} · Seat ${seat}` : row}
+                            {standing ? section ?? "General admission" : <>{section && `${section} · `}{seat !== "—" ? `Row ${row} · Seat ${seat}` : row}</>}
                           </span>
                           <span className="font-mono text-sm tabular-nums text-ink">
                             ${parseFloat(s.price).toFixed(2)}

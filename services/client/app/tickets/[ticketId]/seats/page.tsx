@@ -14,6 +14,7 @@ import { UrqlProvider } from "@/app/_lib/urql-client";
 import { buttonVariants } from "@/components/ui/button-variants";
 import { cn } from "@/lib/utils";
 import { ArrowLeft } from "lucide-react";
+import { ZonePicker } from "@/components/zone-picker";
 import { SeatMapClient } from "@/components/seat-map-client";
 
 interface Props {
@@ -132,6 +133,7 @@ export default async function SeatsPage({ params }: Props) {
     );
   }
 
+  const zoned = plan.assignmentMode === "auto" && plan.sections?.some(s => s.type === "ga");
   if (plan.status !== "active") {
     return (
       <div className="flex flex-col gap-8 max-w-4xl mx-auto">
@@ -148,7 +150,7 @@ export default async function SeatsPage({ params }: Props) {
         <div className="glass rounded-2xl p-8 text-center">
           <p className="text-destructive font-semibold">Ticket unavailable</p>
           <p className="text-sm text-mute mt-1">
-            This seating plan is not active, so seats cannot be selected right now.
+            {zoned ? "Sales are paused. Check back later." : "This seating plan is not active, so seats cannot be selected right now."}
           </p>
         </div>
       </div>
@@ -178,19 +180,21 @@ export default async function SeatsPage({ params }: Props) {
       <div className="flex flex-col gap-1">
         <h1 className="text-2xl font-bold tracking-tight">{ticket.title}</h1>
         <p className="text-sm text-mute">
-          {plan.name} — select your seats below
+          {zoned ? "Choose a zone and quantity" : plan.name + " — select your seats below"}
         </p>
       </div>
 
       <UrqlProvider>
-        <SeatMapClient
+        {zoned ? (
+          <ZonePicker ticketId={ticketId} plan={plan} basePrice={ticket.price} priceTiers={priceTiers} limit={ticket.maxPerUser} />
+        ) : <SeatMapClient
           ticketId={ticketId}
           planId={planId}
           plan={plan}
           basePrice={ticket.price}
           priceTiers={priceTiers}
           assignmentMode={plan.assignmentMode ?? "manual"}
-        />
+        />}
       </UrqlProvider>
     </div>
   );
