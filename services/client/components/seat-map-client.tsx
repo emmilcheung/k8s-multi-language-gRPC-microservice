@@ -88,11 +88,11 @@ export function SeatMapClient({ ticketId, planId, plan, basePrice, priceTiers = 
       for (const seat of section.seats) {
         const showFullLabel = !seat.label.trim();
         const [row, number] = showFullLabel
-          ? [seat.rowLabel, String(seat.columnNumber)]
+          ? [seat.rowLabel.replace(/^R(\d+)$/i, "$1"), String(seat.columnNumber)]
           : seatParts(seat.label);
         map[seat.id] = {
           id: seat.id,
-          label: showFullLabel ? `${row}·${number}` : seat.label,
+          label: showFullLabel ? `${seat.rowLabel}·${number}` : seat.label,
           row,
           number,
           showFullLabel,
