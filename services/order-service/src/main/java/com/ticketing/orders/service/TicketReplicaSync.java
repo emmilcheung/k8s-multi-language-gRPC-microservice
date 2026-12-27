@@ -149,7 +149,10 @@ public class TicketReplicaSync {
     }
 
     private void fill(UUID ticketId) {
-        GetTicketResponse ticket = ticketServiceClient.getTicket(ticketId);
+        applySnapshot(ticketId, ticketServiceClient.getTicket(ticketId));
+    }
+
+    void applySnapshot(UUID ticketId, GetTicketResponse ticket) {
         int version = Math.toIntExact(ticket.getVersion());
         if (version < 1) {
             throw new IllegalStateException("ticket-service returned no version for ticket " + ticketId);

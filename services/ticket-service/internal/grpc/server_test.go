@@ -128,7 +128,7 @@ type accountRepo struct {
 	accountID string
 }
 
-func (r *accountRepo) FindByID(context.Context, string) (*repository.Ticket, error) {
+func (r *accountRepo) FindByIDUncached(context.Context, string) (*repository.Ticket, error) {
 	return &repository.Ticket{ID: "t1", AccountID: r.accountID}, nil
 }
 
@@ -150,5 +150,26 @@ func TestReserveQuota_OwnFenceRow_IsInternal(t *testing.T) {
 	})
 	if status.Code(err) != codes.Internal {
 		t.Fatalf("want Internal, got %v", err)
+	}
+}
+
+type attachedRepo struct{ dupRepo }
+
+func (*attachedRepo) FindByIDUncached(context.Context, string) (*repository.Ticket, error) {
+	return &repository.Ticket{ID: "t1", SeatingPlanID: "attached"}, nil
+}
+
+func TestOrderGuardsUseCurrentAttachmentEvenWhenCacheSaysGA(t *testing.T) {
+	s := NewTicketGrpcServer(&attachedRepo{}, zap.NewNop())
+	ctx := context.Background()
+	ticket, err := s.GetTicket(ctx, &v1.GetTicketRequest{TicketId: "t1"})
+	if err != nil || ticket.GetSeatingPlanId() != "attached" {
+		t.Errorf("expected current plan, got %v, %v", ticket, err)
+	}
+	_, err = s.ReserveQuota(ctx, &v1.ReserveQuotaRequest{
+		TicketId: "t1", ReservationId: "r1", UserId: "u1", Quantity: 1,
+	})
+	if status.Code(err) != codes.FailedPrecondition {
+		t.Errorf("expected GA rejection, got %v", err)
 	}
 }

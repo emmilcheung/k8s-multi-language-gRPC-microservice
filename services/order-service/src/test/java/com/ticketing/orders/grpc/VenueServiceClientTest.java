@@ -1,5 +1,6 @@
 package com.ticketing.orders.grpc;
 
+import com.ticketing.orders.exception.ConflictException;
 import io.grpc.Status;
 import io.grpc.StatusRuntimeException;
 import org.junit.jupiter.api.Test;
@@ -38,6 +39,13 @@ class VenueServiceClientTest {
                 .withDescription("reservation r was already released"));
 
         assertThatThrownBy(() -> reserve(client)).isInstanceOf(ReservationReleasedException.class);
+    }
+
+    @Test
+    void pauseDuringReservationIsAConflict() {
+        var client = clientFailingWith(Status.FAILED_PRECONDITION.withDescription("seating plan is not active"));
+        assertThatThrownBy(() -> reserve(client)).isInstanceOf(ConflictException.class)
+                .hasMessage("Seating plan is not active");
     }
 
     @Test

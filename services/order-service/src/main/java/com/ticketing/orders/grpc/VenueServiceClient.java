@@ -5,6 +5,7 @@ import io.github.resilience4j.circuitbreaker.CallNotPermittedException;
 import io.github.resilience4j.circuitbreaker.annotation.CircuitBreaker;
 import io.grpc.Status;
 import io.grpc.StatusRuntimeException;
+import com.ticketing.orders.exception.ConflictException;
 import com.ticketing.orders.exception.SeatContentionException;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -227,6 +228,9 @@ public class VenueServiceClient {
             // exact phrase (venue-service internal/grpc/server.go ReservationReleasedSuffix);
             // order-service turns it into IDEMPOTENCY_KEY_EXHAUSTED.
             case FAILED_PRECONDITION -> {
+                if ("seating plan is not active".equals(description)) {
+                    yield new ConflictException("Seating plan is not active");
+                }
                 if (description != null && description.contains("was already released")) {
                     yield new ReservationReleasedException(description);
                 }
@@ -271,6 +275,13 @@ public class VenueServiceClient {
     @SuppressWarnings("unused")
     private ReserveHeldSeatsResponse reserveHeldSeatsFallback(
             String planId, String ticketId, UUID reservationId, UUID userId,
+            List<String> seatIds, Instant expiresAt, ConflictException ex) {
+        throw ex;
+    }
+
+    @SuppressWarnings("unused")
+    private ReserveHeldSeatsResponse reserveHeldSeatsFallback(
+            String planId, String ticketId, UUID reservationId, UUID userId,
             List<String> seatIds, Instant expiresAt, Throwable ex) {
         log.warn("Circuit breaker fallback for venue-service reserveHeldSeats planId={} reason={}",
                 planId, ex.getMessage());
@@ -298,6 +309,13 @@ public class VenueServiceClient {
     private AutoAssignAndReserveResponse autoAssignAndReserveFallback(
             String planId, String ticketId, String sectionId, UUID reservationId,
             UUID userId, int quantity, Instant expiresAt, ReservationReleasedException ex) {
+        throw ex;
+    }
+
+    @SuppressWarnings("unused")
+    private AutoAssignAndReserveResponse autoAssignAndReserveFallback(
+            String planId, String ticketId, String sectionId, UUID reservationId,
+            UUID userId, int quantity, Instant expiresAt, ConflictException ex) {
         throw ex;
     }
 

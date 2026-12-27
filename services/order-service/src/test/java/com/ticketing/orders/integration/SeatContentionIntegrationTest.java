@@ -3,6 +3,8 @@ package com.ticketing.orders.integration;
 import com.ticketing.orders.grpc.AutoAssignAndReserveRequest;
 import com.ticketing.orders.grpc.GetSeatingPlanRequest;
 import com.ticketing.orders.grpc.GetSeatingPlanResponse;
+import com.ticketing.orders.grpc.GetTicketResponse;
+import com.ticketing.orders.grpc.TicketServiceClient;
 import com.ticketing.orders.grpc.VenueServiceGrpc;
 import com.ticketing.orders.repository.OrderRepository;
 import io.grpc.Status;
@@ -79,6 +81,9 @@ class SeatContentionIntegrationTest {
     @MockitoBean(name = "venueServiceStub")
     VenueServiceGrpc.VenueServiceBlockingStub venueStub;
 
+    @MockitoBean
+    TicketServiceClient ticketServiceClient;
+
     @Autowired
     OrderRepository orderRepository;
 
@@ -101,12 +106,18 @@ class SeatContentionIntegrationTest {
 
     @Test
     void contendedSeatsAskTheBuyerToTryAgainAndLeaveNoOrder() throws Exception {
+        UUID ticketId = UUID.randomUUID();
+        String planId = UUID.randomUUID().toString();
+        when(ticketServiceClient.getTicket(ticketId)).thenReturn(GetTicketResponse.newBuilder()
+                .setTicketId(ticketId.toString()).setSeatingPlanId(planId)
+                .setTitle("Concert").setPrice("10.00").setVersion(1).build());
         when(venueStub.withDeadlineAfter(anyLong(), any(TimeUnit.class))).thenReturn(venueStub);
         when(venueStub.getSeatingPlan(any(GetSeatingPlanRequest.class)))
-                .thenReturn(GetSeatingPlanResponse.newBuilder().setAssignmentMode("auto").build());
+                .thenReturn(GetSeatingPlanResponse.newBuilder().setAssignmentMode("auto").setStatus("active")
+                        .setTicketId(ticketId.toString()).setPlanId(planId).build());
         when(venueStub.autoAssignAndReserve(any(AutoAssignAndReserveRequest.class)))
                 .thenThrow(Status.ABORTED.asRuntimeException());
-        var order = Map.of("ticketId", UUID.randomUUID().toString(), "planId", UUID.randomUUID().toString(),
+        var order = Map.of("ticketId", ticketId.toString(), "planId", planId,
                 "sectionId", UUID.randomUUID().toString(), "quantity", 2);
 
         // More calls than the breaker's window: contention must not open it.

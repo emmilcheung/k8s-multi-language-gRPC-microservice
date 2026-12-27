@@ -21,6 +21,7 @@ import com.ticketing.orders.exception.IdempotencyKeyExhaustedException;
 import com.ticketing.orders.exception.IdempotencyKeyReusedException;
 import com.ticketing.orders.exception.NotFoundException;
 import com.ticketing.orders.grpc.AutoAssignAndReserveResponse;
+import com.ticketing.orders.grpc.GetTicketResponse;
 import com.ticketing.orders.grpc.ReserveHeldSeatsResponse;
 import com.ticketing.orders.grpc.ReservationReleasedException;
 import com.ticketing.orders.grpc.ReserveQuotaResponse;
@@ -30,14 +31,18 @@ import com.ticketing.orders.kafka.KafkaTraceContext;
 import com.ticketing.orders.repository.OrderRepository;
 import com.ticketing.orders.repository.OrderSeatRepository;
 import com.ticketing.orders.repository.OutboxRepository;
+import io.grpc.Status;
+import io.grpc.StatusRuntimeException;
 import io.micrometer.core.instrument.MeterRegistry;
 import jakarta.persistence.EntityManager;
 import jakarta.persistence.PersistenceContext;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Value;
+import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.web.server.ResponseStatusException;
 
 import java.time.Duration;
 import java.time.Instant;
@@ -303,6 +308,9 @@ public class OrderService {
 
         // WS4: Fetch plan and validate assignment mode matches the order type.
         String planId = request.getPlanId();
+        if (planId == null || orderType == OrderType.GA) {
+            throw new BadRequestException("A seated order requires a seating plan and seats or a section");
+        }
         var planResponse = venueServiceClient.getSeatingPlan(planId);
         String assignmentMode = planResponse.getAssignmentMode();
 
@@ -316,7 +324,33 @@ public class OrderService {
                     "This seating plan requires manual seat selection. Use the manual flow with specific seat IDs.");
         }
 
-        ticketReplicaSync.refresh(ticketId);
+        if (!"auto".equals(assignmentMode) && !"manual".equals(assignmentMode)) {
+            throw new BadRequestException("Unknown seating plan assignment mode");
+        }
+        if (!planId.equals(planResponse.getPlanId()) || !ticketId.toString().equals(planResponse.getTicketId())) {
+            throw new BadRequestException("Seating plan does not belong to this ticket");
+        }
+        // Only venue-service can atomically verify an existing manual hold during a pause.
+        boolean checkHeldSeats = orderType == OrderType.MANUAL_SEATED && "inactive".equals(planResponse.getStatus());
+        if (!"active".equals(planResponse.getStatus()) && !checkHeldSeats) {
+            throw new ConflictException("Seating plan is not active");
+        }
+
+        // A ticket can replace an inactive plan. Check the reverse link too, using
+        // the same snapshot we use for the order copy, before reserving any seats.
+        GetTicketResponse snapshot;
+        try {
+            snapshot = ticketServiceClient.getTicket(ticketId);
+        } catch (StatusRuntimeException e) {
+            if (e.getStatus().getCode() == Status.Code.NOT_FOUND) {
+                throw new NotFoundException("Ticket not found");
+            }
+            throw new ResponseStatusException(HttpStatus.SERVICE_UNAVAILABLE, "Cannot verify seating plan", e);
+        }
+        if (!ticketId.toString().equals(snapshot.getTicketId()) || !planId.equals(snapshot.getSeatingPlanId())) {
+            throw new BadRequestException("Seating plan is not attached to this ticket");
+        }
+        ticketReplicaSync.applySnapshot(ticketId, snapshot);
 
         if (orderType == OrderType.MANUAL_SEATED) {
             List<String> seatIds = request.getSeatIds();

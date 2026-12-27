@@ -3,6 +3,8 @@ package com.ticketing.orders.integration;
 import com.google.protobuf.InvalidProtocolBufferException;
 import com.ticketing.orders.grpc.AutoAssignAndReserveResponse;
 import com.ticketing.orders.grpc.GetSeatingPlanResponse;
+import com.ticketing.orders.grpc.GetTicketResponse;
+import com.ticketing.orders.grpc.TicketServiceClient;
 import com.ticketing.orders.grpc.VenueServiceClient;
 import com.ticketing.orders.repository.OrderRepository;
 import org.junit.jupiter.api.Test;
@@ -92,6 +94,9 @@ class SeatingModeMismatchIntegrationTest {
     @MockitoBean
     VenueServiceClient venueServiceClient;
 
+    @MockitoBean
+    TicketServiceClient ticketServiceClient;
+
     @Autowired
     OrderRepository orderRepository;
 
@@ -179,20 +184,29 @@ class SeatingModeMismatchIntegrationTest {
 
     @Test
     void refusedAutomaticAssignmentIsAConflictOverRestAndGraphQl() throws Exception {
-        when(venueServiceClient.getSeatingPlan(anyString())).thenReturn(autoPlan());
+        UUID ticketId = UUID.randomUUID();
+        String planId = UUID.randomUUID().toString();
+        when(ticketServiceClient.getTicket(ticketId)).thenReturn(GetTicketResponse.newBuilder()
+                .setTicketId(ticketId.toString()).setSeatingPlanId(planId)
+                .setTitle("Concert").setPrice("10.00").setVersion(1).build());
+        var request = sectionOnly();
+        request.put("ticketId", ticketId.toString());
+        request.put("planId", planId);
+        when(venueServiceClient.getSeatingPlan(anyString())).thenReturn(autoPlan().toBuilder()
+                .setTicketId(ticketId.toString()).setPlanId(planId).build());
         when(venueServiceClient.autoAssignAndReserve(anyString(), anyString(), anyString(),
                 any(UUID.class), any(UUID.class), anyInt(), any(Instant.class)))
                 .thenReturn(AutoAssignAndReserveResponse.newBuilder().setSuccess(false).build());
         String message = "Not enough seats are available in this section";
 
-        var rest = post("/api/orders/seated", sectionOnly());
+        var rest = post("/api/orders/seated", request);
         assertThat(rest.statusCode()).isEqualTo(409);
         JsonNode restError = mapper.readTree(rest.body()).path("error");
         assertThat(restError.path("code").asString()).isEqualTo("CONFLICT");
         assertThat(restError.path("message").asString()).isEqualTo(message);
 
         var graphql = post("/graphql",
-                Map.of("query", MUTATION, "variables", Map.of("input", sectionOnly())));
+                Map.of("query", MUTATION, "variables", Map.of("input", request)));
         JsonNode errors = mapper.readTree(graphql.body()).path("errors");
         assertThat(errors.size()).as("errors in %s", errors).isEqualTo(1);
         assertThat(errors.path(0).path("message").asString()).isEqualTo(message);
