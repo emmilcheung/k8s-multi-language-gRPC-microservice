@@ -133,3 +133,29 @@ it("names blank seats by stored coordinates and submits the corresponding ID", a
     data.seatingPlan.sections[0].seats = original;
   }
 });
+
+it("groups custom and blank labels by stored row before letter rows", async () => {
+  const section = data.seatingPlan.sections[0];
+  const original = section.seats;
+  const physicalSeat = (label: string, rowLabel: string, columnNumber: number) => ({
+    ...seat(label, rowLabel + "-" + columnNumber), rowLabel, columnNumber,
+  });
+  section.seats = [
+    physicalSeat("A-1", "A", 1),
+    physicalSeat("R10S1", "R10", 1),
+    physicalSeat("", "R2", 2),
+    physicalSeat("Box-1", "R2", 1),
+  ];
+  try {
+    await openMap();
+    const [box, blank, tenth, letter] = buttons();
+    expect(box).toHaveAccessibleName("Seat Box-1, available");
+    expect(box).toHaveTextContent(/^1$/);
+    expect(blank).toHaveAccessibleName("Seat R2·2, available");
+    expect(blank.parentElement).toBe(box.parentElement);
+    expect(tenth).toHaveAccessibleName("Seat R10S1, available");
+    expect(letter).toHaveAccessibleName("Seat A-1, available");
+  } finally {
+    section.seats = original;
+  }
+});

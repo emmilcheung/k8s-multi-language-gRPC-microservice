@@ -43,7 +43,7 @@ import { Card, CardContent } from "@/components/ui/card";
 import { MobileActionBar } from "@/components/mobile-action-bar";
 import { SeatGrid } from "@/components/system/seat-grid";
 import { HoldTimerRibbon } from "@/components/system/hold-timer";
-import { seatName, seatParts } from "@/lib/seat-label";
+import { seatDisplayLabel, seatName, seatParts } from "@/lib/seat-label";
 
 
 interface SeatCell {
@@ -87,14 +87,12 @@ export function SeatMapClient({ ticketId, planId, plan, basePrice, priceTiers = 
     for (const section of availData?.seatingPlan?.sections ?? []) {
       for (const seat of section.seats) {
         const showFullLabel = !seat.label.trim();
-        const [row, number] = showFullLabel
-          ? [seat.rowLabel.replace(/^R(\d+)$/i, "$1"), String(seat.columnNumber)]
-          : seatParts(seat.label);
+        const [labelRow, labelNumber] = seatParts(seat.label);
         map[seat.id] = {
           id: seat.id,
-          label: showFullLabel ? `${seat.rowLabel}·${number}` : seat.label,
-          row,
-          number,
+          label: seatDisplayLabel(seat),
+          row: seat.rowLabel?.replace(/^R(\d+)$/i, "$1") || labelRow,
+          number: showFullLabel ? String(seat.columnNumber) : labelNumber,
           showFullLabel,
           status: seat.status.toLowerCase() as SeatStatus,
           sectionId: section.id,
