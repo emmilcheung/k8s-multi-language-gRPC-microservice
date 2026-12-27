@@ -103,6 +103,7 @@ enum ScanCheckInOutcome {
 type ScanCheckInResult {
   outcome: ScanCheckInOutcome!
   credentialId: ID
+  seatId: ID
 }
 
 # eventId is the event the scanning station is admitting for.

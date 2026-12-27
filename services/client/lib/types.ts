@@ -295,6 +295,7 @@ export interface ScannerRequest {
 }
 
 export interface ScannerResponse {
+  zone?: string;
   result: ScannerResultClass;
   credentialId?: string;
   eventId?: string;

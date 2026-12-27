@@ -460,6 +460,12 @@ function EventScanner({ eventId, eventTitle, venueName }: ScannerClientProps) {
                 <span className="text-mute">Event</span>
                 <span className="text-right text-ink">{eventLabel}</span>
               </div>
+              {result?.zone && (
+                <div className="flex items-start justify-between gap-4">
+                  <span className="text-mute">GA zone</span>
+                  <strong className="break-words text-right">{result.zone}</strong>
+                </div>
+              )}
               <div className="flex items-start justify-between gap-4">
                 <span className="text-mute">Credential</span>
                 <span className="text-right font-mono text-xs text-ink">

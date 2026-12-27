@@ -645,6 +645,7 @@ type Query
   venues: [Venue!]! @join__field(graph: VENUES)
   venue(id: ID!): Venue @join__field(graph: VENUES)
   seatingPlans(venueId: ID!): [SeatingPlan!]! @join__field(graph: VENUES)
+  standingZone(ticketId: ID!, seatId: ID!): String @join__field(graph: VENUES)
   seatingPlan(id: ID!): SeatingPlan @join__field(graph: VENUES)
 }
 
@@ -770,6 +771,7 @@ type ScanCheckInResult
 {
   outcome: ScanCheckInOutcome!
   credentialId: ID
+  seatId: ID
 }
 
 type ScanValidationResult

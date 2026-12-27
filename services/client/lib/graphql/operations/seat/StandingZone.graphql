@@ -1,0 +1,3 @@
+query StandingZone($ticketId: ID!, $seatId: ID!) {
+  standingZone(ticketId: $ticketId, seatId: $seatId)
+}

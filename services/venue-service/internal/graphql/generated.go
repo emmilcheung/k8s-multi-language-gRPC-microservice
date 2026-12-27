@@ -65,6 +65,7 @@ type ComplexityRoot struct {
 	Query struct {
 		SeatingPlan        func(childComplexity int, id string) int
 		SeatingPlans       func(childComplexity int, venueID string) int
+		StandingZone       func(childComplexity int, ticketID string, seatID string) int
 		Venue              func(childComplexity int, id string) int
 		Venues             func(childComplexity int) int
 		__resolve__service func(childComplexity int) int
@@ -141,6 +142,7 @@ type MutationResolver interface {
 	ReleaseSeats(ctx context.Context, planID string, seatIds []string) (bool, error)
 }
 type QueryResolver interface {
+	StandingZone(ctx context.Context, ticketID string, seatID string) (*string, error)
 	Venues(ctx context.Context) ([]*Venue, error)
 	Venue(ctx context.Context, id string) (*Venue, error)
 	SeatingPlans(ctx context.Context, venueID string) ([]*SeatingPlan, error)
@@ -342,6 +344,17 @@ func (e *executableSchema) Complexity(ctx context.Context, typeName, field strin
 		}
 
 		return e.ComplexityRoot.Query.SeatingPlans(childComplexity, args["venueId"].(string)), true
+	case "Query.standingZone":
+		if e.ComplexityRoot.Query.StandingZone == nil {
+			break
+		}
+
+		args, err := ec.field_Query_standingZone_args(ctx, rawArgs)
+		if err != nil {
+			return 0, false
+		}
+
+		return e.ComplexityRoot.Query.StandingZone(childComplexity, args["ticketId"].(string), args["seatId"].(string)), true
 	case "Query.venue":
 		if e.ComplexityRoot.Query.Venue == nil {
 			break
@@ -956,6 +969,22 @@ func (ec *executionContext) field_Query_seatingPlans_args(ctx context.Context, r
 		return nil, err
 	}
 	args["venueId"] = arg0
+	return args, nil
+}
+
+func (ec *executionContext) field_Query_standingZone_args(ctx context.Context, rawArgs map[string]any) (map[string]any, error) {
+	var err error
+	args := map[string]any{}
+	arg0, err := graphql.ProcessArgField(ctx, rawArgs, "ticketId", ec.unmarshalNID2string)
+	if err != nil {
+		return nil, err
+	}
+	args["ticketId"] = arg0
+	arg1, err := graphql.ProcessArgField(ctx, rawArgs, "seatId", ec.unmarshalNID2string)
+	if err != nil {
+		return nil, err
+	}
+	args["seatId"] = arg1
 	return args, nil
 }
 
@@ -1756,6 +1785,47 @@ func (ec *executionContext) fieldContext_PriceTier_price(_ context.Context, fiel
 		Child: func(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
 			return nil, errors.New("field of type String does not have child fields")
 		},
+	}
+	return fc, nil
+}
+
+func (ec *executionContext) _Query_standingZone(ctx context.Context, field graphql.CollectedField) (ret graphql.Marshaler) {
+	return graphql.ResolveField(
+		ctx,
+		ec.OperationContext,
+		field,
+		ec.fieldContext_Query_standingZone,
+		func(ctx context.Context) (any, error) {
+			fc := graphql.GetFieldContext(ctx)
+			return ec.Resolvers.Query().StandingZone(ctx, fc.Args["ticketId"].(string), fc.Args["seatId"].(string))
+		},
+		nil,
+		ec.marshalOString2ᚖstring,
+		true,
+		false,
+	)
+}
+
+func (ec *executionContext) fieldContext_Query_standingZone(ctx context.Context, field graphql.CollectedField) (fc *graphql.FieldContext, err error) {
+	fc = &graphql.FieldContext{
+		Object:     "Query",
+		Field:      field,
+		IsMethod:   true,
+		IsResolver: true,
+		Child: func(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
+			return nil, errors.New("field of type String does not have child fields")
+		},
+	}
+	defer func() {
+		if r := recover(); r != nil {
+			err = ec.Recover(ctx, r)
+			ec.Error(ctx, err)
+		}
+	}()
+	ctx = graphql.WithFieldContext(ctx, fc)
+	if fc.Args, err = ec.field_Query_standingZone_args(ctx, field.ArgumentMap(ec.Variables)); err != nil {
+		ec.Error(ctx, err)
+		return fc, err
 	}
 	return fc, nil
 }
@@ -5159,6 +5229,25 @@ func (ec *executionContext) _Query(ctx context.Context, sel ast.SelectionSet) gr
 		switch field.Name {
 		case "__typename":
 			out.Values[i] = graphql.MarshalString("Query")
+		case "standingZone":
+			field := field
+
+			innerFunc := func(ctx context.Context, _ *graphql.FieldSet) (res graphql.Marshaler) {
+				defer func() {
+					if r := recover(); r != nil {
+						ec.Error(ctx, ec.Recover(ctx, r))
+					}
+				}()
+				res = ec._Query_standingZone(ctx, field)
+				return res
+			}
+
+			rrm := func(ctx context.Context) graphql.Marshaler {
+				return ec.OperationContext.RootResolverMiddleware(ctx,
+					func(ctx context.Context) graphql.Marshaler { return innerFunc(ctx, out) })
+			}
+
+			out.Concurrently(i, func(ctx context.Context) graphql.Marshaler { return rrm(innerCtx) })
 		case "venues":
 			field := field
 

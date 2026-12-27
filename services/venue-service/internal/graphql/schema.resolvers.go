@@ -10,6 +10,8 @@ import (
 	"errors"
 	"fmt"
 
+	"github.com/google/uuid"
+
 	"github.com/acme/venue-service/internal/audit"
 	"github.com/acme/venue-service/internal/hold"
 	"github.com/acme/venue-service/internal/repository"
@@ -453,6 +455,26 @@ func (r *mutationResolver) ReleaseSeats(ctx context.Context, planID string, seat
 		return false, err
 	}
 	return true, nil
+}
+
+// StandingZone is the resolver for the standingZone field.
+func (r *queryResolver) StandingZone(ctx context.Context, ticketID string, seatID string) (*string, error) {
+	if userIDFromContext(ctx) == "" || uuid.Validate(seatID) != nil || uuid.Validate(ticketID) != nil {
+		return nil, nil
+	}
+	seats, err := r.SectionRepo.FindSeatsByIDs(ctx, []string{seatID})
+	if err != nil || len(seats) != 1 {
+		return nil, err
+	}
+	plan, err := r.PlanRepo.FindByID(ctx, seats[0].PlanID)
+	if err != nil || plan == nil || plan.TicketID != ticketID {
+		return nil, err
+	}
+	zone, err := r.SectionRepo.FindSectionByID(ctx, seats[0].SectionID)
+	if err != nil || zone == nil || zone.PlanID != plan.ID || zone.Type != repository.SectionTypeGA {
+		return nil, err
+	}
+	return &zone.Name, nil
 }
 
 // Venues is the resolver for the venues field.

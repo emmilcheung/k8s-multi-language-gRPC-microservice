@@ -133,6 +133,7 @@ enum PlanStatus {
 }
 
 type Query {
+  standingZone(ticketId: ID!, seatId: ID!): String
   venues: [Venue!]!
   venue(id: ID!): Venue
   seatingPlans(venueId: ID!): [SeatingPlan!]!

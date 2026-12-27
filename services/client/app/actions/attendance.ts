@@ -9,6 +9,7 @@ import {
   CheckInByUserIdDocument,
   CheckInScanDocument,
   UserLookupDocument,
+  StandingZoneDocument,
 } from "@/lib/graphql/generated";
 
 const SCAN_OUTCOMES: Record<string, ScannerResultClass> = {
@@ -31,17 +32,22 @@ const NO_BUYER_ID = "00000000-0000-0000-0000-000000000000";
 // redacts subgraph error messages and Next.js masks Server Action errors.
 // Anything that is not a known outcome is thrown, so the scanner can never read
 // it as an admission.
-function toResponse(
-  answer: { outcome: string; credentialId?: string | null },
+async function toResponse(
+  answer: { outcome: string; credentialId?: string | null; seatId?: string | null },
   eventId: string
-): ScannerResponse {
+): Promise<ScannerResponse> {
   const result = SCAN_OUTCOMES[answer.outcome];
   if (!result) {
     throw new Error("Unrecognised check-in outcome.");
   }
 
+  const zone = answer.seatId && (result === "valid" || result === "already_used")
+    ? await executeQuery(StandingZoneDocument, { ticketId: eventId, seatId: answer.seatId }, { timeoutMs: 1500 })
+        .then(data => data.standingZone).catch(() => null)
+    : null;
   return {
     result,
+    ...(zone ? { zone } : {}),
     eventId,
     ...(answer.credentialId ? { credentialId: answer.credentialId } : {}),
     ...(result === "valid" || result === "already_used" ? { status: "USED" as const } : {}),

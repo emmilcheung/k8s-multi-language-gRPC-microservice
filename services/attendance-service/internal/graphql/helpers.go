@@ -154,3 +154,18 @@ func sendRefusal(err error) (SendPassOutcome, bool) {
 	}
 	return "", false
 }
+
+// A display lookup must never change the outcome of a completed check-in.
+func (r *Resolver) scanWithPlace(ctx context.Context, eventID string, outcome *service.ScanOutcome) (*ScanCheckInResult, error) {
+	result, err := mapScanCheckIn(outcome)
+	if err != nil || result.CredentialID == nil || (result.Outcome != ScanCheckInOutcomeValid && result.Outcome != ScanCheckInOutcomeAlreadyUsed) {
+		return result, err
+	}
+	cred, lookupErr := r.Svc.GetAdmissionPassByCredentialID(ctx, *result.CredentialID)
+	if lookupErr == nil && cred != nil && cred.EventID == eventID {
+		if _, id, ok := strings.Cut(cred.IssuanceKey, ":seat:"); ok && uuid.Validate(id) == nil {
+			result.SeatID = &id
+		}
+	}
+	return result, nil
+}
