@@ -322,9 +322,10 @@ func (s *TicketService) UpdateTicket(ctx context.Context, input UpdateTicketInpu
 
 			// Only venue-service can issue this link, after locking the source
 			// against reactivation and checking its holds and order history.
+			// The successor may already be active or paused when a link is retried.
 			if ticket.SeatingPlanID != "" || planResp.ReplacesPlanId != "" {
 				if planResp.ReplacesPlanId != ticket.SeatingPlanID || planResp.TicketId != ticket.ID ||
-					planResp.PlanId != input.SeatingPlanID || planResp.Status != "draft" {
+					planResp.PlanId != input.SeatingPlanID {
 					return nil, repository.ErrSeatingPlanAlreadyAttached
 				}
 			}

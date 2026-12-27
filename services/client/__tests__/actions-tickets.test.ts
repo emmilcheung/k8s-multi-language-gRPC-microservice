@@ -433,6 +433,26 @@ describe("ticket server actions", () => {
     expect(redirectMock).toHaveBeenCalledWith("/tickets/ticket-9/plans/plan-new");
   });
 
+  it("retries a failed link from the original paused plan", async () => {
+    serverApiMock.mockResolvedValueOnce({ id: "next" }).mockResolvedValueOnce({ id: "next" });
+    executeMutationMock.mockRejectedValueOnce(new Error("timeout"))
+      .mockResolvedValueOnce({ updateTicket: { id: "ticket" } });
+
+    const result = await replaceInactivePlan("ticket", "source");
+    expect(result?.error).toContain("Create Replacement Plan");
+    expect(redirectMock).not.toHaveBeenCalled();
+    await replaceInactivePlan("ticket", "source");
+
+    expect(serverApiMock.mock.calls.map(([url]) => url)).toEqual([
+      "/api/seating-plans/source/replacement", "/api/seating-plans/source/replacement",
+    ]);
+    expect(executeMutationMock.mock.calls.map(([, variables]) => variables)).toEqual([
+      { id: "ticket", input: { seatingPlanId: "next" } },
+      { id: "ticket", input: { seatingPlanId: "next" } },
+    ]);
+    expect(redirectMock).toHaveBeenCalledWith("/tickets/ticket/plans/next");
+  });
+
   it("keeps the existing ticket link when the plan has a hold or order", async () => {
     serverApiMock.mockRejectedValueOnce(new ApiError(409, "Conflict"));
     const result = await replaceInactivePlan("ticket-9", "plan-old");

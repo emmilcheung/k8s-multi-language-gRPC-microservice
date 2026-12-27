@@ -432,9 +432,9 @@ export async function replaceInactivePlan(
     return { error: "Could not confirm the replacement. Check your organizer account and retry." };
   }
 
-  // A retry returns the same draft if the attachment or its reply was lost.
+  // A retry returns the same plan if the attachment or its reply was lost.
   const updateError = await linkSeatingPlanToTicket(ticketId, replacement.id);
-  if (updateError) return { error: "Could not attach the replacement. Retry to finish linking the same draft." };
+  if (updateError) return { error: "Could not attach the replacement. Use Create Replacement Plan again on the original paused plan to finish linking." };
 
   revalidatePath(`/tickets/${ticketId}`);
   revalidatePath(`/tickets/${ticketId}/plans/${currentPlanId}`);

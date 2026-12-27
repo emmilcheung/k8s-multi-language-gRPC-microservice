@@ -1213,3 +1213,55 @@ func TestSeatedBasePriceCannotChangeAfterOpening(t *testing.T) {
 		assert.Equal(t, "10.00", repo.tickets["t1"].Price)
 	}
 }
+
+type replacementVenue struct {
+	mockVenueClient
+	plan *venuev1.GetSeatingPlanResponse
+}
+
+func (v *replacementVenue) GetSeatingPlan(context.Context, *venuev1.GetSeatingPlanRequest, ...grpc.CallOption) (*venuev1.GetSeatingPlanResponse, error) {
+	return v.plan, nil
+}
+
+func TestUpdateTicketRetriesRecordedReplacement(t *testing.T) {
+	for _, status := range []string{"draft", "active", "inactive"} {
+		for _, tc := range []struct {
+			name, planID, ticketID, sourceID string
+		}{
+			{"recorded", "next", "t1", "source"},
+			{"unrelated", "next", "t1", ""},
+			{"wrong ticket", "next", "t2", "source"},
+			{"wrong source", "next", "t1", "other"},
+			{"wrong successor", "other", "t1", "source"},
+		} {
+			t.Run(status+"/"+tc.name, func(t *testing.T) {
+				repo := newMockRepo()
+				repo.tickets["t1"] = &repository.Ticket{
+					ID: "t1", UserID: "owner", Title: "Show", Price: "50.00",
+					SeatingPlanID: "source", TicketType: "SEATED_AUTO", Version: 1,
+				}
+				venue := &replacementVenue{plan: &venuev1.GetSeatingPlanResponse{
+					PlanId: tc.planID, TicketId: tc.ticketID, ReplacesPlanId: tc.sourceID,
+					Status: status, AssignmentMode: "auto",
+				}}
+				svc := service.NewTicketService(repo, &mockPublisher{}, zap.NewNop(), venue, newMockSavedEventRepo())
+				input := service.UpdateTicketInput{
+					ID: "t1", UserID: "owner", Title: "Show", Price: "50.00",
+					SeatingPlanID: "next", TicketType: "SEATED_MANUAL",
+				}
+				_, err := svc.UpdateTicket(context.Background(), input)
+				if tc.name != "recorded" {
+					require.ErrorIs(t, err, repository.ErrSeatingPlanAlreadyAttached)
+					require.Equal(t, "source", repo.tickets["t1"].SeatingPlanID)
+					return
+				}
+				require.NoError(t, err)
+				// The first reply may also have been lost.
+				_, err = svc.UpdateTicket(context.Background(), input)
+				require.NoError(t, err)
+				require.Equal(t, "next", repo.tickets["t1"].SeatingPlanID)
+				require.Equal(t, "SEATED_AUTO", repo.tickets["t1"].TicketType)
+			})
+		}
+	}
+}
