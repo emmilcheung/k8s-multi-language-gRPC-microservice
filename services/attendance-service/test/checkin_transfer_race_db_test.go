@@ -224,4 +224,81 @@ func TestManualCheckInDuringAccept_Postgres(t *testing.T) {
 		status, _ = state(t, moved)
 		assert.Equal(t, "ISSUED", status)
 	})
+
+	// recordCheckin names a ticket, reads its pass, and only then authorizes and
+	// uses it. An accept that lands in between must not send it to another pass.
+	t.Run("recordCheckin: an accept after its first read leaves every pass unused", func(t *testing.T) {
+		eventID, buyer := order(t, 2)
+		moved, transferID := sendNewest(t, eventID, buyer)
+		var other string
+		require.NoError(t, pool.QueryRow(ctx,
+			`SELECT id FROM admission_credentials WHERE event_id = $1 AND id <> $2`, eventID, moved).Scan(&other))
+		between := &afterFirstRead{AttendanceService: svc, run: accept(transferID)}
+		racing := &gqlgraph.Resolver{Svc: between, ScanSvc: scanSvc, Access: access}
+
+		_, err := racing.Mutation().RecordCheckin(asStaff(),
+			gqlgraph.RecordCheckinInput{TicketID: eventID, Source: gqlgraph.CheckinSourceManualOverride})
+
+		require.True(t, between.ran, "the accept must have landed during the call")
+		require.NoError(t, between.err)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "pass_moved")
+		status, holder := state(t, moved)
+		assert.Equal(t, "ISSUED", status)
+		assert.Equal(t, friend, holder)
+		status, holder = state(t, other)
+		assert.Equal(t, "ISSUED", status)
+		assert.Equal(t, buyer, holder)
+	})
+
+	t.Run("recordCheckin: a pass with no recorded buyer is not used", func(t *testing.T) {
+		eventID, _ := order(t, 1)
+		var credentialID string
+		require.NoError(t, pool.QueryRow(ctx, `UPDATE admission_credentials SET buyer_user_id = NULL
+			WHERE event_id = $1 RETURNING id`, eventID).Scan(&credentialID))
+
+		err := paths[2].checkIn(eventID, "")
+
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "not_found")
+		var status string
+		require.NoError(t, pool.QueryRow(ctx, `SELECT status FROM admission_credentials WHERE id = $1`,
+			credentialID).Scan(&status))
+		assert.Equal(t, "ISSUED", status)
+	})
+
+	// The database matches a UUID in either case, so the check under the lock
+	// must too.
+	for _, path := range paths {
+		if path.name == "recordCheckin" {
+			continue // names no user
+		}
+		t.Run(path.name+": an upper-case user ID admits like the lower-case one", func(t *testing.T) {
+			eventID, buyer := order(t, 1)
+			cred, err := credRepo.FindByTicketAndBuyer(ctx, eventID, buyer)
+			require.NoError(t, err)
+
+			require.NoError(t, path.checkIn(eventID, strings.ToUpper(buyer)))
+
+			status, holder := state(t, cred.ID)
+			assert.Equal(t, "USED", status)
+			assert.Equal(t, buyer, holder)
+		})
+	}
+}
+
+// afterFirstRead runs a step once, at the policy lookup: after recordCheckin has
+// read its pass and before it uses one.
+type afterFirstRead struct {
+	service.AttendanceService
+	run func() error
+	ran bool
+	err error
+}
+
+func (a *afterFirstRead) GetAttendancePolicy(ctx context.Context, eventID string) (*repository.AttendancePolicy, error) {
+	if !a.ran {
+		a.ran, a.err = true, a.run()
+	}
+	return a.AttendanceService.GetAttendancePolicy(ctx, eventID)
 }

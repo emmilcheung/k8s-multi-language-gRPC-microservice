@@ -654,3 +654,16 @@ func TestScanHandler_CheckIn_BlockedWhenNoPolicy(t *testing.T) {
 	assert.Equal(t, http.StatusForbidden, rec.Code)
 	assertErrorEnvelope(t, rec.Body.Bytes(), "POLICY_BLOCK")
 }
+
+func (s *stubScanService) CheckInPass(
+	_ context.Context,
+	_ *repository.AdmissionCredential,
+	_, _ string,
+	_ *string,
+	_ *repository.AttendancePolicy,
+) (*service.ScanOutcome, error) {
+	if s.outcome != nil {
+		return s.outcome, s.err
+	}
+	return &service.ScanOutcome{Result: service.ScanResultValid}, s.err
+}

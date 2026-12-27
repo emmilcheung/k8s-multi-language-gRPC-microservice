@@ -46,6 +46,10 @@ type ScanService interface {
 	// policy is the event's attendance policy; nil means no row exists and defaults to blocked.
 	// Returns ErrPolicyBlock when allow_manual_override is false or policy is nil.
 	CheckInByBuyer(ctx context.Context, eventID, buyerUserID, scannerUserID, deviceID string, gateID *string, policy *repository.AttendancePolicy) (*ScanOutcome, error)
+	// CheckInPass is the manual check-in of a pass the caller has already read.
+	// Only that pass can be used, and only while the holder it had when read
+	// still has it. A pass read with no holder is not used. Policy as above.
+	CheckInPass(ctx context.Context, pass *repository.AdmissionCredential, scannerUserID, deviceID string, gateID *string, policy *repository.AttendancePolicy) (*ScanOutcome, error)
 }
 
 type scanService struct {
@@ -105,18 +109,8 @@ func (s *scanService) CheckInByBuyer(
 	traceID := trace.SpanContextFromContext(ctx).TraceID().String()
 
 	// Enforce event attendance policy before doing any ticket lookup.
-	// Default when no policy row exists: allow_manual_override = false → blocked.
-	if policy == nil || !policy.AllowManualOverride {
-		_ = s.recordManualScan(ctx, "", eventID, scannerUserID, deviceID, gateID, repository.ScanResultPolicyBlock)
-		s.log.Info("attendance scan result",
-			zap.String("result", string(ScanResultPolicyBlock)),
-			zap.String("reason", "policy_block"),
-			zap.String("eventId", eventID),
-			zap.String("scannerUserId", scannerUserID),
-			zap.String("deviceId", deviceID),
-			zap.String("traceId", traceID),
-		)
-		return &ScanOutcome{Result: ScanResultPolicyBlock, EventID: eventID}, ErrPolicyBlock
+	if outcome, err := s.manualPolicyBlock(ctx, eventID, scannerUserID, deviceID, gateID, policy); err != nil {
+		return outcome, err
 	}
 
 	cred, err := s.credRepo.FindByTicketAndBuyer(ctx, eventID, buyerUserID)
@@ -138,6 +132,78 @@ func (s *scanService) CheckInByBuyer(
 			return outcome, nil
 		}
 		return nil, fmt.Errorf("scan: find credential by buyer: %w", err)
+	}
+
+	return s.useHeldPass(ctx, cred, scannerUserID, deviceID, gateID)
+}
+
+func (s *scanService) CheckInPass(
+	ctx context.Context,
+	pass *repository.AdmissionCredential,
+	scannerUserID, deviceID string,
+	gateID *string,
+	policy *repository.AttendancePolicy,
+) (*ScanOutcome, error) {
+	ctx, span := s.tracer.Start(ctx, "attendance.scan.checkin_pass")
+	defer span.End()
+
+	if outcome, err := s.manualPolicyBlock(ctx, pass.EventID, scannerUserID, deviceID, gateID, policy); err != nil {
+		return outcome, err
+	}
+	return s.useHeldPass(ctx, pass, scannerUserID, deviceID, gateID)
+}
+
+// manualPolicyBlock refuses a manual check-in the event does not allow. No
+// policy row means allow_manual_override = false.
+func (s *scanService) manualPolicyBlock(
+	ctx context.Context,
+	eventID, scannerUserID, deviceID string,
+	gateID *string,
+	policy *repository.AttendancePolicy,
+) (*ScanOutcome, error) {
+	if policy != nil && policy.AllowManualOverride {
+		return nil, nil
+	}
+	_ = s.recordManualScan(ctx, "", eventID, scannerUserID, deviceID, gateID, repository.ScanResultPolicyBlock)
+	s.log.Info("attendance scan result",
+		zap.String("result", string(ScanResultPolicyBlock)),
+		zap.String("reason", "policy_block"),
+		zap.String("eventId", eventID),
+		zap.String("scannerUserId", scannerUserID),
+		zap.String("deviceId", deviceID),
+		zap.String("traceId", trace.SpanContextFromContext(ctx).TraceID().String()),
+	)
+	return &ScanOutcome{Result: ScanResultPolicyBlock, EventID: eventID}, ErrPolicyBlock
+}
+
+// useHeldPass consumes the pass read for a manual check-in, on the condition
+// that the holder on that read still holds it under the row lock. The holder is
+// taken from the stored row, never from the request, which may spell the same
+// ID differently.
+func (s *scanService) useHeldPass(
+	ctx context.Context,
+	cred *repository.AdmissionCredential,
+	scannerUserID, deviceID string,
+	gateID *string,
+) (*ScanOutcome, error) {
+	traceID := trace.SpanContextFromContext(ctx).TraceID().String()
+
+	// A manual check-in admits a person, and this pass names none. Stopping here
+	// also keeps an empty holder from reaching ConsumeIssued, which would skip
+	// the holder check.
+	if cred.BuyerUserID == nil {
+		outcome := &ScanOutcome{Result: ScanResultNotFound, EventID: cred.EventID}
+		observeScanByMode(true, outcome.Result)
+		_ = s.recordManualScan(ctx, cred.ID, cred.EventID, scannerUserID, deviceID, gateID, repository.ScanResultDenied)
+		s.log.Info("attendance scan result",
+			zap.String("result", string(outcome.Result)),
+			zap.String("reason", "no_recorded_buyer"),
+			zap.String("eventId", cred.EventID),
+			zap.String("scannerUserId", scannerUserID),
+			zap.String("deviceId", deviceID),
+			zap.String("traceId", traceID),
+		)
+		return outcome, nil
 	}
 
 	switch cred.Status {
@@ -163,7 +229,7 @@ func (s *scanService) CheckInByBuyer(
 		return outcome, nil
 	}
 
-	consumedCred, consumed, err := s.credRepo.ConsumeIssued(ctx, cred.ID, time.Now().UTC(), scannerUserID, deviceID, buyerUserID)
+	consumedCred, consumed, err := s.credRepo.ConsumeIssued(ctx, cred.ID, time.Now().UTC(), scannerUserID, deviceID, *cred.BuyerUserID)
 	if errors.Is(err, repository.ErrNotHolder) {
 		// Another of their passes is not used in its place: whoever is at the
 		// door asks again, and that check-in looks up what they hold then.

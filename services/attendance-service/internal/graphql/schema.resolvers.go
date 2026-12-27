@@ -156,7 +156,7 @@ func (r *mutationResolver) RecordCheckin(ctx context.Context, input RecordChecki
 		return nil, fmt.Errorf("invalid source QR_SCAN for recordCheckin; use checkInScan with the station's eventId")
 	}
 
-	// Look up the credential to get eventId and buyerUserId.
+	// The pass read here is the only one this call can use.
 	cred, err := r.Svc.GetAdmissionPass(ctx, input.TicketID, nil)
 	if err != nil {
 		if errors.Is(err, repository.ErrNotFound) {
@@ -178,12 +178,7 @@ func (r *mutationResolver) RecordCheckin(ctx context.Context, input RecordChecki
 		policy = nil
 	}
 
-	buyerUserID := ""
-	if cred.BuyerUserID != nil {
-		buyerUserID = *cred.BuyerUserID
-	}
-
-	outcome, err := r.ScanSvc.CheckInByBuyer(ctx, cred.EventID, buyerUserID, scannerUserID, "graphql", nil, policy)
+	outcome, err := r.ScanSvc.CheckInPass(ctx, cred, scannerUserID, "graphql", nil, policy)
 	if err != nil {
 		if errors.Is(err, service.ErrPolicyBlock) {
 			return nil, fmt.Errorf("forbidden: manual override disabled by organizer policy")
