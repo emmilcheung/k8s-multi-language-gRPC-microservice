@@ -121,6 +121,7 @@ enum SeatStatus {
   AVAILABLE
   HELD
   SOLD
+  BLOCKED
 }
 
 enum PlanStatus {

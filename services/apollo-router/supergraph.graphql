@@ -336,7 +336,9 @@ type HeldAdmissionPasses
   """Passes issued so far for the covered orders, whoever holds them now."""
   issuedCount: Int!
 
-  """True when the order has passes and the signed-in user holds none of them."""
+  """
+  True when the order has passes and the signed-in user holds none of them.
+  """
   notHeld: Boolean!
 }
 
@@ -436,6 +438,7 @@ type Mutation
   recordCheckinByUserId(input: RecordCheckinByUserIdInput!): EventCheckin! @join__field(graph: ATTENDANCE)
   checkInByUserId(input: RecordCheckinByUserIdInput!): ScanCheckInResult! @join__field(graph: ATTENDANCE)
   transferAdmissionCredential(input: TransferAdmissionCredentialInput!): TransferResult! @join__field(graph: ATTENDANCE)
+
   """
   Send a pass to another account. A refusal is an answer, not an error, so it
   survives routers that redact error messages.
@@ -613,6 +616,7 @@ type Query
   @join__type(graph: VENUES)
 {
   admissionPass(ticketId: ID!, orderId: ID): AdmissionPass @join__field(graph: ATTENDANCE)
+
   """
   Every pass the signed-in user holds for the ticket, or for one order of it.
   Empty while passes are still being issued.
@@ -758,7 +762,6 @@ enum ScanCheckInOutcome
   NOT_FOUND @join__enumValue(graph: ATTENDANCE)
   POLICY_BLOCK @join__enumValue(graph: ATTENDANCE)
   FORBIDDEN @join__enumValue(graph: ATTENDANCE)
-  """The person named no longer holds the pass; nothing was used."""
   PASS_MOVED @join__enumValue(graph: ATTENDANCE)
 }
 
@@ -811,6 +814,7 @@ enum SeatStatus
   AVAILABLE @join__enumValue(graph: VENUES)
   HELD @join__enumValue(graph: VENUES)
   SOLD @join__enumValue(graph: VENUES)
+  BLOCKED @join__enumValue(graph: VENUES)
 }
 
 type Section
@@ -843,7 +847,6 @@ enum SendPassOutcome
   RECIPIENT_IS_SELF @join__enumValue(graph: ATTENDANCE)
 }
 
-"""pendingTransferId is set only when outcome is SENT."""
 type SendPassResult
   @join__type(graph: ATTENDANCE)
 {

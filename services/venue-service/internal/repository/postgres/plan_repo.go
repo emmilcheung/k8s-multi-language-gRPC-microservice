@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"slices"
 
 	"github.com/acme/venue-service/internal/repository"
 	"github.com/jackc/pgx/v5"
@@ -278,10 +279,7 @@ func (r *PlanRepo) Deactivate(ctx context.Context, planID, organizerID string) e
 // "old" makes a concurrent writer finish first, so both the values kept and the
 // values reported as previous are the ones stored at write time.
 //
-// Changing a plan that is no longer a draft to per-zone pricing while a zone has
-// no price would sidestep the check made at activation, directly or through a
-// pause and resume. It is refused with the same UnpricedZonesError and nothing
-// is written.
+// Once opened, assignment and pricing modes are immutable.
 func (r *PlanRepo) Update(ctx context.Context, planID, organizerID string, c repository.PlanChanges) (*repository.SeatingPlan, *repository.SeatingPlan, error) {
 	const q = `
 		WITH old AS (
@@ -315,14 +313,23 @@ func (r *PlanRepo) Update(ctx context.Context, planID, organizerID string, c rep
 		if err != nil {
 			return err
 		}
-		if after.Status == repository.PlanStatusDraft || after.PricingMode != "section" || previous.PricingMode == "section" {
+		if after.Status == repository.PlanStatusDraft {
 			return nil
 		}
-		zones, err := listSections(ctx, tx, planID)
-		if err != nil {
-			return err
+		if after.PricingMode == "section" && previous.PricingMode != "section" {
+			// Preserve the detailed list for clients which already surface it.
+			zones, err := listSections(ctx, tx, planID)
+			if err != nil {
+				return err
+			}
+			if err := repository.CheckZonePrices(zones); err != nil {
+				return err
+			}
 		}
-		return repository.CheckZonePrices(zones)
+		if after.AssignmentMode != previous.AssignmentMode || after.PricingMode != previous.PricingMode {
+			return repository.ErrModeLocked
+		}
+		return nil
 	})
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
@@ -336,8 +343,7 @@ func (r *PlanRepo) Update(ctx context.Context, planID, organizerID string, c rep
 	return &before, after, nil
 }
 
-// SaveLayout persists a free-form layout_json blob for the given draft plan.
-// Only the owner may save the layout, and the plan must still be in 'draft' status.
+// SaveLayout persists a free-form layout_json blob for the plan.
 //
 // A zone node (see zoneNodeID) that names no zone of this plan is left out, so
 // an editor holding an older copy cannot bring a deleted zone back. Every other
@@ -352,14 +358,21 @@ func (r *PlanRepo) SaveLayout(ctx context.Context, planID, organizerID string, l
 	const q = `
 		UPDATE seating_plans
 		SET layout_json = $1, updated_at = now()
-		WHERE id = $2 AND organizer_id = $3 AND status = 'draft'
+		WHERE id = $2 AND organizer_id = $3
 		RETURNING layout_json`
 
 	err := inTx(ctx, r.pool, func(ctx context.Context, tx pgx.Tx) error {
 		// Locked in its own statement, so the zones read below include a delete
 		// that committed while this waited.
-		if _, err := lockPlan(ctx, tx, planID); err != nil {
+		p, err := lockPlan(ctx, tx, planID)
+		if err != nil {
 			return err
+		}
+		var previous json.RawMessage
+		if p.status != repository.PlanStatusDraft {
+			if err := tx.QueryRow(ctx, `SELECT layout_json FROM seating_plans WHERE id=$1`, planID).Scan(&previous); err != nil {
+				return err
+			}
 		}
 		var stored json.RawMessage
 		if err := tx.QueryRow(ctx, q, layoutJSON, planID, organizerID).Scan(&stored); err != nil {
@@ -369,25 +382,20 @@ func (r *PlanRepo) SaveLayout(ctx context.Context, planID, organizerID string, l
 		if err != nil {
 			return err
 		}
+		before, after := layoutByID(previous), layoutByID(stored)
 		kept := make(map[string]bool, len(zones))
 		for _, z := range zones {
+			if p.status != repository.PlanStatusDraft && !slices.Equal(before[z.ID], after[z.ID]) {
+				if err := allowMove(ctx, tx, z.ID); err != nil {
+					return err
+				}
+			}
 			kept[z.ID] = true
 		}
 		return pruneStoredLayout(ctx, tx, planID, stored, func(zoneID string) bool { return !kept[zoneID] })
 	})
-	if err != nil {
-		if errors.Is(err, pgx.ErrNoRows) {
-			// Could be not found, wrong organizer, or not in draft.
-			p, findErr := r.FindByID(ctx, planID)
-			if findErr != nil {
-				return findErr
-			}
-			if p.OrganizerID != organizerID {
-				return repository.ErrPlanNotFound // surface as 404, not 403
-			}
-			return repository.ErrPlanAlreadyActive // plan is not draft
-		}
-		return err
+	if errors.Is(err, pgx.ErrNoRows) {
+		return repository.ErrPlanNotFound
 	}
-	return nil
+	return err
 }

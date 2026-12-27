@@ -348,8 +348,21 @@ func (r *ReservationRepo) AtomicReserveAndCreate(ctx context.Context, seatIDs []
 	return tx.Commit(ctx)
 }
 
+// Purchases and holds share this lock. Pausing takes an exclusive update
+// lock, so a request cannot cross the pause after checking the sales state.
+// Always take the plan lock before seat locks, as organizer edits do.
+func salesPaused(ctx context.Context, tx pgx.Tx, planID string) (bool, error) {
+	var paused bool
+	err := tx.QueryRow(ctx, `SELECT status = 'inactive' FROM seating_plans WHERE id=$1 FOR SHARE`, planID).Scan(&paused)
+	return paused, err
+}
+
 // reserveSeats is the body of AtomicReserveAndCreate inside the caller's transaction.
 func reserveSeats(ctx context.Context, tx pgx.Tx, seatIDs []string, res *repository.SeatReservation, ticketBasePrice string, maxPerUser int) error {
+	paused, err := salesPaused(ctx, tx, res.PlanID)
+	if err != nil {
+		return err
+	}
 	if err := lockBuyerOnPlan(ctx, tx, res.PlanID, res.UserID, maxPerUser); err != nil {
 		return err
 	}
@@ -374,7 +387,9 @@ func reserveSeats(ctx context.Context, tx pgx.Tx, seatIDs []string, res *reposit
 		       -- it holds the reservation ID. Compare it only in the HELD case.
 		       (s.status = 'AVAILABLE'
 		        OR (s.status = 'HELD'
-		            AND (s.held_by::text = $3 OR COALESCE(s.held_until < now(), false)))) AS reservable
+		            AND (s.held_by::text = $3 OR COALESCE(s.held_until < now(), false)))) AS reservable,
+		       COALESCE(s.status = 'HELD' AND s.held_by::text = $3
+		                AND s.held_until > clock_timestamp(), false) AS own_hold
 		FROM   seats s
 		LEFT JOIN price_tiers seat_pt ON seat_pt.id = s.price_tier_id
 		LEFT JOIN sections sec ON sec.id = s.section_id
@@ -388,6 +403,7 @@ func reserveSeats(ctx context.Context, tx pgx.Tx, seatIDs []string, res *reposit
 		status     string
 		price      string
 		reservable bool
+		ownHold    bool
 	}
 
 	rows, err := tx.Query(ctx, lockQ, seatIDs, ticketBasePrice, res.UserID, res.PlanID)
@@ -397,7 +413,7 @@ func reserveSeats(ctx context.Context, tx pgx.Tx, seatIDs []string, res *reposit
 	locked := make(map[string]seatRow, len(seatIDs))
 	for rows.Next() {
 		var sr seatRow
-		if err := rows.Scan(&sr.id, &sr.sectionID, &sr.seatLabel, &sr.status, &sr.price, &sr.reservable); err != nil {
+		if err := rows.Scan(&sr.id, &sr.sectionID, &sr.seatLabel, &sr.status, &sr.price, &sr.reservable, &sr.ownHold); err != nil {
 			rows.Close()
 			return err
 		}
@@ -413,6 +429,9 @@ func reserveSeats(ctx context.Context, tx pgx.Tx, seatIDs []string, res *reposit
 	//    Seats another user is still holding are refused.
 	for _, id := range seatIDs {
 		sr, ok := locked[id]
+		if paused && !sr.ownHold {
+			return repository.ErrPlanNotActive
+		}
 		if !ok || !sr.reservable {
 			return repository.ErrSeatNotAvailable
 		}

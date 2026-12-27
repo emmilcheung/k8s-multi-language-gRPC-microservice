@@ -88,6 +88,8 @@ func (h *SectionHandler) authorizePlan(c echo.Context, organizerID, planID strin
 func (h *SectionHandler) RegisterRoutes(g *echo.Group) {
 	g.POST("/sections", h.CreateSection)
 	g.GET("/sections", h.ListSections)
+	g.GET("/sections/:sectionId/seats", h.ZoneSeats)
+	g.PATCH("/sections/:sectionId/seats", h.SetClosed)
 	g.PATCH("/sections/:sectionId", h.UpdateSection)
 	g.DELETE("/sections/:sectionId", h.DeleteSection)
 	g.POST("/sections/:sectionId/duplicate", h.DuplicateSection)
@@ -131,9 +133,7 @@ func (h *SectionHandler) CreateSection(c echo.Context) error {
 	if handled {
 		return err
 	}
-	if plan.Status != repository.PlanStatusDraft {
-		return c.JSON(http.StatusConflict, errorResponse("cannot add sections to an active or inactive plan"))
-	}
+	planID = plan.ID
 
 	var req createSectionRequest
 	if err := bindBody(c, &req); err != nil {
@@ -186,9 +186,6 @@ func (h *SectionHandler) CreateSection(c echo.Context) error {
 		created, err = h.zones.CreateZone(ctx, zone)
 		return err
 	})
-	if errors.Is(err, repository.ErrPlanNotDraft) {
-		return c.JSON(http.StatusConflict, errorResponse("cannot add sections to an active or inactive plan"))
-	}
 	if err != nil {
 		return h.zoneError(c, err, planID)
 	}

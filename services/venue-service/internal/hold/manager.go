@@ -36,7 +36,7 @@ import (
 var (
 	ErrSeatNotAvailable  = repository.ErrSeatNotAvailable
 	ErrSeatNotHeldByUser = repository.ErrSeatNotHeldByUser
-	ErrPlanNotActive     = errors.New("seating plan is not active")
+	ErrPlanNotActive     = repository.ErrPlanNotActive
 	// ErrSeatLimitUnavailable means the plan's per-buyer limit could not be
 	// looked up, so the hold is refused rather than taken without a limit.
 	ErrSeatLimitUnavailable = errors.New("per-buyer seat limit is unavailable")

@@ -106,9 +106,9 @@ func (h *SectionHandler) zoneError(c echo.Context, err error, planID string) err
 		return c.JSON(http.StatusNotFound, errorResponse("seating plan not found"))
 	case errors.Is(err, repository.ErrSectionNotFound):
 		return c.JSON(http.StatusNotFound, errorResponse("section not found"))
-	case errors.Is(err, repository.ErrPlanNotDraft), errors.Is(err, repository.ErrZoneInUse), errors.Is(err, repository.ErrZoneHasRecords):
+	case errors.Is(err, repository.ErrModeLocked), errors.Is(err, repository.ErrZonePositionLocked), errors.Is(err, repository.ErrPlanNotDraft), errors.Is(err, repository.ErrZoneInUse), errors.Is(err, repository.ErrZoneHasRecords):
 		return c.JSON(http.StatusConflict, errorResponse(err.Error()))
-	case errors.Is(err, repository.ErrZoneSize), errors.Is(err, repository.ErrPriceTierNotInPlan):
+	case errors.Is(err, repository.ErrSeatSelection), errors.Is(err, repository.ErrLiveGA), errors.Is(err, repository.ErrZoneNeedsPrice), errors.Is(err, repository.ErrZoneSize), errors.Is(err, repository.ErrPriceTierNotInPlan):
 		return c.JSON(http.StatusUnprocessableEntity, errorResponse(err.Error()))
 	default:
 		h.log.Error("zone change failed", zap.Error(err), zap.String("planId", planID))
@@ -197,4 +197,45 @@ func (h *SectionHandler) DuplicateSection(c echo.Context) error {
 		return h.zoneError(c, err, planID)
 	}
 	return c.JSON(http.StatusCreated, created)
+}
+
+func (h *SectionHandler) ZoneSeats(c echo.Context) error {
+	planID, _, _, handled, err := h.authorizeZoneWrite(c)
+	if handled {
+		return err
+	}
+	seats, err := h.zones.ZoneSeats(c.Request().Context(), planID, c.Param("sectionId"))
+	if err != nil {
+		return h.zoneError(c, err, planID)
+	}
+	return c.JSON(http.StatusOK, seats)
+}
+
+func (h *SectionHandler) SetClosed(c echo.Context) error {
+	planID, user, account, handled, err := h.authorizeZoneWrite(c)
+	if handled {
+		return err
+	}
+	var req struct {
+		Closed  *bool    `json:"closed"`
+		All     bool     `json:"all"`
+		SeatIDs []string `json:"seatIds"`
+	}
+	if err := bindBody(c, &req); err != nil || req.Closed == nil {
+		return c.JSON(http.StatusBadRequest, errorResponse("provide closed and either seatIds or all"))
+	}
+	ctx := c.Request().Context()
+	sectionID := c.Param("sectionId")
+	var result repository.SeatChanges
+	err = h.access.org.Audited(ctx, func() audit.Entry {
+		return service.ChangeEntry(ctx, user, account, service.ActionSeatClosure, "seating_plan:"+planID, nil, map[string]any{"sectionId": sectionID, "closed": *req.Closed, "changed": result.Changed, "skipped": len(result.Skipped)})
+	}, func(ctx context.Context) error {
+		var err error
+		result, err = h.zones.SetClosed(ctx, planID, sectionID, req.SeatIDs, req.All, *req.Closed)
+		return err
+	})
+	if err != nil {
+		return h.zoneError(c, err, planID)
+	}
+	return c.JSON(http.StatusOK, result)
 }

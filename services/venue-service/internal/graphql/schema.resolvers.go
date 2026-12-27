@@ -9,7 +9,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"strings"
 
 	"github.com/acme/venue-service/internal/audit"
 	"github.com/acme/venue-service/internal/hold"
@@ -201,10 +200,6 @@ func (r *mutationResolver) UpdateSection(ctx context.Context, id string, input U
 		return nil, err
 	}
 	return mapVenueSectionToGQL(existing), nil
-}
-
-func normalizeAssignmentMode(mode AssignmentMode) string {
-	return strings.ToLower(string(mode))
 }
 
 // CreateSeatingPlan is the resolver for the createSeatingPlan field.

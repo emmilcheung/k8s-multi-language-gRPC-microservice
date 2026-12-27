@@ -52,6 +52,12 @@ func (r *SectionRepo) BulkInsertSeats(ctx context.Context, sectionID, planID, se
 }
 
 func bulkInsertSeats(ctx context.Context, db querier, sectionID, planID, sectionType, priceTierID string, rowCount, columnCount int) error {
+	return extendSeats(ctx, db, sectionID, planID, sectionType, priceTierID, rowCount, columnCount, 0, 0)
+}
+
+func seatRowLabel(r int) string { return fmt.Sprintf("R%d", r) }
+
+func extendSeats(ctx context.Context, db querier, sectionID, planID, sectionType, priceTierID string, rowCount, columnCount, existingRows, existingColumns int) error {
 	const q = `
 		INSERT INTO seats (section_id, plan_id, seat_label, row_label, column_number, price_tier_id, attributes)
 		VALUES ($1, $2, $3, $4, $5, NULLIF($6, '')::uuid, $7)`
@@ -61,9 +67,13 @@ func bulkInsertSeats(ctx context.Context, db querier, sectionID, planID, section
 	switch sectionType {
 	case string(repository.SectionTypeSeated):
 		for r := 1; r <= rowCount; r++ {
-			for c := 1; c <= columnCount; c++ {
+			first := 1
+			if r <= existingRows {
+				first = existingColumns + 1
+			}
+			for c := first; c <= columnCount; c++ {
 				label := fmt.Sprintf("R%dS%d", r, c)
-				rowLabel := fmt.Sprintf("R%d", r)
+				rowLabel := seatRowLabel(r)
 				batch.Queue(q, sectionID, planID, label, rowLabel, c, priceTierID, "{}")
 			}
 		}
@@ -285,6 +295,13 @@ func (r *SectionRepo) HoldSeats(ctx context.Context, planID string, seatIDs []st
 	}
 	defer tx.Rollback(ctx) //nolint:errcheck
 
+	paused, err := salesPaused(ctx, tx, planID)
+	if err != nil {
+		return err
+	}
+	if paused {
+		return repository.ErrPlanNotActive
+	}
 	if err := lockBuyerOnPlan(ctx, tx, planID, userID, maxPerUser); err != nil {
 		return err
 	}
@@ -293,7 +310,7 @@ func (r *SectionRepo) HoldSeats(ctx context.Context, planID string, seatIDs []st
 	// found, so it is refused below like any unavailable seat.
 	const lockQ = `
 		SELECT id, status, COALESCE(status = 'HELD' AND held_until < now(), false) AS lapsed
-		FROM seats WHERE id = ANY($1) AND plan_id = $2 FOR UPDATE`
+		FROM seats WHERE id = ANY($1) AND plan_id = $2 ORDER BY id FOR UPDATE`
 	rows, err := tx.Query(ctx, lockQ, seatIDs, planID)
 	if err != nil {
 		return err

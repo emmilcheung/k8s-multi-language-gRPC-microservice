@@ -113,3 +113,23 @@ func pruneLayout(layout json.RawMessage, drop func(zoneID string) bool) (json.Ra
 	}
 	return pruned, true, nil
 }
+
+// Compare every node bearing a zone id, including duplicates, extra fields
+// and removed nodes. Both inputs come from PostgreSQL's jsonb representation.
+func layoutByID(layout json.RawMessage) map[string][]string {
+	var doc map[string]json.RawMessage
+	var nodes []json.RawMessage
+	if json.Unmarshal(layout, &doc) != nil || json.Unmarshal(doc["nodes"], &nodes) != nil {
+		return nil
+	}
+	byID := make(map[string][]string)
+	for _, raw := range nodes {
+		var node map[string]json.RawMessage
+		var id string
+		if json.Unmarshal(raw, &node) == nil && json.Unmarshal(node["id"], &id) == nil {
+			id = strings.ToLower(id)
+			byID[id] = append(byID[id], string(raw))
+		}
+	}
+	return byID
+}

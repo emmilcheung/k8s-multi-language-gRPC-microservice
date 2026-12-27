@@ -2,6 +2,7 @@ package graph
 
 import (
 	"context"
+	"strings"
 	"time"
 
 	"github.com/acme/venue-service/internal/hold"
@@ -144,7 +145,9 @@ func loadSections(ctx context.Context, sectionRepo repository.SectionRepository,
 			switch seat.Status {
 			case repository.SeatStatusHeld:
 				status = SeatStatusHeld
-			case repository.SeatStatusSold, repository.SeatStatusReserved, repository.SeatStatusBlocked:
+			case repository.SeatStatusBlocked:
+				status = SeatStatusBlocked
+			case repository.SeatStatusSold, repository.SeatStatusReserved:
 				status = SeatStatusSold
 			}
 			gqlSeats[j] = &Seat{
@@ -178,4 +181,8 @@ func holdResultToGQL(r *hold.HoldResult) *SeatHoldResult {
 		Held:      r.Held,
 		ExpiresAt: r.ExpiresAt.Format(time.RFC3339),
 	}
+}
+
+func normalizeAssignmentMode(mode AssignmentMode) string {
+	return strings.ToLower(string(mode))
 }

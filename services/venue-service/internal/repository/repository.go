@@ -141,6 +141,7 @@ type VenueSection struct {
 
 // Section is a named group of seats inside a seating plan.
 type Section struct {
+	Skipped     []ZoneSeat  `db:"-" json:"skipped,omitempty"`
 	ID          string      `db:"id"              json:"id"`
 	PlanID      string      `db:"plan_id"         json:"planId"`
 	Name        string      `db:"name"            json:"name"`

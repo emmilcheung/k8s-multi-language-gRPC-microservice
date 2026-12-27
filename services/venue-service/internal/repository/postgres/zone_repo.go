@@ -82,27 +82,15 @@ func lockPlan(ctx context.Context, tx pgx.Tx, planID string) (lockedPlan, error)
 	return p, err
 }
 
-func lockDraftPlan(ctx context.Context, tx pgx.Tx, planID string) error {
-	p, err := lockPlan(ctx, tx, planID)
-	if err != nil {
-		return err
-	}
-	if p.status != repository.PlanStatusDraft {
-		return repository.ErrPlanNotDraft
-	}
-	return nil
-}
-
 // findZone returns the section only if it belongs to the plan.
-func findZone(ctx context.Context, tx pgx.Tx, planID, sectionID string) (*repository.Section, error) {
+func findZone(ctx context.Context, tx querier, planID, sectionID string) (*repository.Section, error) {
 	// Comparing as text makes a malformed id "not found" instead of a query error.
 	return scanSection(tx.QueryRow(ctx, `SELECT `+sectionColumns+` `+sectionFrom+`
 		WHERE s.plan_id = $1 AND s.id::text = lower($2)`, planID, sectionID))
 }
 
 // refuseIfInUse locks the zone's seats and fails when any of them is held,
-// reserved or sold. Reservation paths do not check plan status, so a draft plan
-// can have these.
+// reserved or sold, even on legacy drafts.
 func refuseIfInUse(ctx context.Context, tx pgx.Tx, sectionID string) error {
 	if _, err := tx.Exec(ctx, `SELECT id FROM seats WHERE section_id = $1 ORDER BY id FOR UPDATE`, sectionID); err != nil {
 		return err
@@ -112,7 +100,7 @@ func refuseIfInUse(ctx context.Context, tx pgx.Tx, sectionID string) error {
 		SELECT EXISTS (
 			SELECT 1 FROM seats
 			WHERE section_id = $1
-			  AND (status IN ('RESERVED', 'SOLD') OR (status = 'HELD' AND held_until > now()))
+			  AND (status IN ('RESERVED', 'SOLD') OR (status = 'HELD' AND (held_until IS NULL OR held_until > now())))
 		)`
 	var used bool
 	if err := tx.QueryRow(ctx, q, sectionID).Scan(&used); err != nil {
@@ -124,14 +112,11 @@ func refuseIfInUse(ctx context.Context, tx pgx.Tx, sectionID string) error {
 	return nil
 }
 
-// refuseIfRecorded fails when the zone's seats must not be removed: one is
-// blocked, or a reservation record of any status still points at the zone.
+// refuseIfRecorded fails when the zone's seats must not be removed: a reservation record of any status still points at the zone.
 // Call it after refuseIfInUse, which holds the seat locks.
 func refuseIfRecorded(ctx context.Context, tx pgx.Tx, planID, sectionID string) error {
 	const q = `
 		SELECT EXISTS (
-			SELECT 1 FROM seats WHERE section_id = $2 AND status = 'BLOCKED'
-		) OR EXISTS (
 			SELECT 1 FROM seat_reservations WHERE plan_id = $1 AND section_id = $2
 		) OR EXISTS (
 			SELECT 1 FROM seats s JOIN seat_reservation_items i ON i.seat_id = s.id WHERE s.section_id = $2
@@ -229,12 +214,16 @@ func lastDisplayOrder(ctx context.Context, tx pgx.Tx, planID string) (int, error
 	return n, err
 }
 
-// CreateZone adds a zone and its seats to a draft plan.
+// CreateZone adds a zone and its seats to a plan.
 func (r *SectionRepo) CreateZone(ctx context.Context, z repository.NewZone) (*repository.Section, error) {
 	var created *repository.Section
 	err := inTx(ctx, r.pool, func(ctx context.Context, tx pgx.Tx) error {
 		s := z.Section
-		if err := lockDraftPlan(ctx, tx, s.PlanID); err != nil {
+		p, err := lockPlan(ctx, tx, s.PlanID)
+		if err != nil {
+			return err
+		}
+		if err := p.allowGrowth(&s, z.Price != nil || s.PriceTierID != ""); err != nil {
 			return err
 		}
 		if s.PriceTierID != "" {
@@ -274,7 +263,6 @@ func (r *SectionRepo) CreateZone(ctx context.Context, z repository.NewZone) (*re
 		if err := bulkInsertSeats(ctx, tx, s.ID, s.PlanID, string(s.Type), s.PriceTierID, s.RowCount, s.ColumnCount); err != nil {
 			return err
 		}
-		var err error
 		created, err = findZone(ctx, tx, s.PlanID, s.ID)
 		return err
 	})
@@ -284,22 +272,25 @@ func (r *SectionRepo) CreateZone(ctx context.Context, z repository.NewZone) (*re
 	return created, nil
 }
 
-// UpdateZone applies a partial change to a draft plan's zone, regenerating its
-// seats when the type or size changes.
+// UpdateZone applies a partial change to a zone. Only drafts regenerate seats.
 func (r *SectionRepo) UpdateZone(ctx context.Context, planID, sectionID string, c repository.ZoneChanges) (*repository.Section, *repository.Section, error) {
 	var before, after *repository.Section
 	err := inTx(ctx, r.pool, func(ctx context.Context, tx pgx.Tx) error {
-		if err := lockDraftPlan(ctx, tx, planID); err != nil {
+		p, err := lockPlan(ctx, tx, planID)
+		if err != nil {
 			return err
 		}
 		old, err := findZone(ctx, tx, planID, sectionID)
 		if err != nil {
 			return err
 		}
-		if err := refuseIfInUse(ctx, tx, old.ID); err != nil {
-			return err
+		draft := p.status == repository.PlanStatusDraft
+		if draft {
+			if err := refuseIfInUse(ctx, tx, old.ID); err != nil {
+				return err
+			}
 		}
-
+		var skipped []repository.ZoneSeat
 		next := *old
 		if c.Name != nil {
 			next.Name = *c.Name
@@ -317,6 +308,25 @@ func (r *SectionRepo) UpdateZone(ctx context.Context, planID, sectionID string, 
 			next.DisplayOrder = *c.DisplayOrder
 		}
 
+		if !draft {
+			if next.Type != old.Type {
+				return repository.ErrModeLocked
+			}
+			if c.Price.Set {
+				var same bool
+				if err := tx.QueryRow(ctx, `SELECT $1::numeric IS NOT DISTINCT FROM $2::numeric`, old.Price, c.Price.Price).Scan(&same); err != nil {
+					return err
+				}
+				if !same {
+					return repository.ErrPlanNotDraft
+				}
+			}
+			if next.Name != old.Name || next.DisplayOrder != old.DisplayOrder {
+				if err := allowMove(ctx, tx, old.ID); err != nil {
+					return err
+				}
+			}
+		}
 		// A GA zone has no rows of its own, so a row count below 1 is refused
 		// rather than dropped. Turning a seated zone into a GA one may send 0,
 		// as creating a GA zone may.
@@ -336,7 +346,13 @@ func (r *SectionRepo) UpdateZone(ctx context.Context, planID, sectionID string, 
 		if resize && (next.ColumnCount < 1 || next.RowCount < 1) {
 			return repository.ErrZoneSize
 		}
-		if resize {
+		if resize && !draft {
+			skipped, err = resizeLive(ctx, tx, p, old, &next)
+			if err != nil {
+				return err
+			}
+		}
+		if resize && draft {
 			if err := refuseIfRecorded(ctx, tx, planID, old.ID); err != nil {
 				return err
 			}
@@ -354,7 +370,7 @@ func (r *SectionRepo) UpdateZone(ctx context.Context, planID, sectionID string, 
 				return err
 			}
 		}
-		if resize {
+		if resize && draft {
 			if _, err := tx.Exec(ctx, `DELETE FROM seats WHERE section_id = $1`, old.ID); err != nil {
 				return err
 			}
@@ -362,13 +378,16 @@ func (r *SectionRepo) UpdateZone(ctx context.Context, planID, sectionID string, 
 				return err
 			}
 		}
-		if c.Price.Set {
+		if draft && c.Price.Set {
 			if err := setZonePrice(ctx, tx, &next, c.Price.Price); err != nil {
 				return err
 			}
 		}
 		before = old
 		after, err = findZone(ctx, tx, planID, old.ID)
+		if err == nil {
+			after.Skipped = skipped
+		}
 		return err
 	})
 	if err != nil {
@@ -382,11 +401,15 @@ func (r *SectionRepo) UpdateZone(ctx context.Context, planID, sectionID string, 
 func (r *SectionRepo) DuplicateZone(ctx context.Context, planID, sectionID, name string) (*repository.Section, error) {
 	var created *repository.Section
 	err := inTx(ctx, r.pool, func(ctx context.Context, tx pgx.Tx) error {
-		if err := lockDraftPlan(ctx, tx, planID); err != nil {
+		p, err := lockPlan(ctx, tx, planID)
+		if err != nil {
 			return err
 		}
 		src, err := findZone(ctx, tx, planID, sectionID)
 		if err != nil {
+			return err
+		}
+		if err := p.allowGrowth(src, src.PriceTierID != ""); err != nil {
 			return err
 		}
 		s := *src
@@ -434,7 +457,8 @@ func (r *SectionRepo) DuplicateZone(ctx context.Context, planID, sectionID, name
 func (r *SectionRepo) DeleteZone(ctx context.Context, planID, sectionID string) (*repository.Section, error) {
 	var deleted *repository.Section
 	err := inTx(ctx, r.pool, func(ctx context.Context, tx pgx.Tx) error {
-		if err := lockDraftPlan(ctx, tx, planID); err != nil {
+		_, err := lockPlan(ctx, tx, planID)
+		if err != nil {
 			return err
 		}
 		old, err := findZone(ctx, tx, planID, sectionID)

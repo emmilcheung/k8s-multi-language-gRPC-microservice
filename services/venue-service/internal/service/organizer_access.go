@@ -42,6 +42,7 @@ const (
 	ActionPlanActivate       = "seating_plan.activate"
 	ActionPlanDeactivate     = "seating_plan.deactivate"
 	ActionPlanSaveLayout     = "seating_plan.save_layout"
+	ActionSeatClosure        = "seating_plan.seat_closure"
 	ActionSectionCreate      = "seating_plan.section_create"
 	ActionSectionUpdate      = "seating_plan.section_update"
 	ActionSectionDelete      = "seating_plan.section_delete"
