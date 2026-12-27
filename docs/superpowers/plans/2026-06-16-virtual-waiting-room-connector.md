@@ -430,13 +430,18 @@ docker compose up -d
 docker compose -f docker-compose.queue.yml up -d
 # seed an already-open, high-rate event in the queue Redis
 docker compose -f docker-compose.queue.yml exec -T queue-redis redis-cli \
-  HSET q:E2E:cfg t0 $(( ($(date +%s) - 5) * 1000 )) rate 100000 armed 1
+  HSET 'q:{E2E}:cfg' t0 $(( ($(date +%s) - 5) * 1000 )) rate 100000 armed 1
+# the queued ticket: a general-admission ticket with stock, and its seating plans
+export QUEUE_TICKET_ID=<ticket id> QUEUE_PLAN_IDS=<plan id>,<plan id>   # "none" without seating
+# arm Kong for the same sale: set QUEUE_GATE_ARMED: "true", QUEUE_EVENT_ID: "E2E",
+# QUEUE_TICKET_ID and QUEUE_PLAN_IDS in services/kong-gateway/values/local.yml, then
+docker compose up -d --build kong
 # run client with the gate armed against that event
 cd services/client
 QUEUE_GATE_ARMED=true QUEUE_EVENT_ID=E2E QUEUE_URL=http://localhost:4100 \
   QUEUE_HMAC_SECRET=dev-secret-change-me-32-chars-minimum \
   pnpm build && QUEUE_GATE_ARMED=true QUEUE_EVENT_ID=E2E pnpm start -p 4000 &
-pnpm playwright test tests/e2e/waiting-room.spec.ts
+E2E_QUEUE_ARMED=1 E2E_TICKET_ID=$QUEUE_TICKET_ID pnpm playwright test tests/e2e/waiting-room.spec.ts
 ```
 Expected: both tests pass — redirect to `/wait`, then admission back to `/tickets/...` with a `qq_pass` cookie.
 

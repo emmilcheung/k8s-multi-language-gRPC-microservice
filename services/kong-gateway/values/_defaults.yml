@@ -73,10 +73,14 @@ CORS_ALLOWED_ORIGINS: "*"
 # ── Virtual waiting room backstop ──────────────────────────────────────────────
 # Inert unless QUEUE_GATE_ARMED is "true". When armed, purchase writes (GraphQL
 # holdSeats / createSeatedOrder / createOrder, REST seat hold and order creation)
-# require a valid qq_pass cookie (HMAC-SHA256, shared with the queue-service and
+# for QUEUE_TICKET_ID or one of QUEUE_PLAN_IDS require a valid qq_pass cookie (HMAC-SHA256, shared with the queue-service and
 # client) that is unexpired, for QUEUE_EVENT_ID, and issued to the caller.
 # QUEUE_HMAC_SECRET must equal the queue-service Queue__HmacSecret; QUEUE_EVENT_ID
 # must equal the client QUEUE_EVENT_ID. build.sh refuses an armed gate without it.
 QUEUE_GATE_ARMED: "false"
 QUEUE_EVENT_ID: ""
+# What is queued: one ticket, and every seating plan it has ("none" if it has no
+# plan). Purchases of anything else need no pass. Required when armed.
+QUEUE_TICKET_ID: ""
+QUEUE_PLAN_IDS: ""
 QUEUE_HMAC_SECRET: "dev-secret-change-me-32-chars-minimum"

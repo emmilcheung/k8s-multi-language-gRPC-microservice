@@ -9,10 +9,13 @@ export type Decision =
   | { kind: "pass" }
   | { kind: "redirect-queue"; location: string }
   | { kind: "login"; location: string; token: string; expSec: number }
-  | { kind: "accept"; cleanUrl: string; token: string };
+  | { kind: "accept"; cleanUrl: string; token: string; required: boolean };
 
 export interface GateInput {
   armed: boolean; eventId: string; secret: string; queueUrl: string;
+  /** The ticket whose sale is queued. Empty means unknown, and then every
+   *  ticket's buying pages wait, as the gateway refuses to arm without it. */
+  ticketId: string;
   /** Full absolute URL of the incoming request — used as the post-admission return target
    *  so the queue page can cross-domain redirect back to the main site. */
   fullUrl: string;
@@ -22,6 +25,22 @@ export interface GateInput {
   admitCookie: string | null;
   /** Whether the visitor has a login cookie; redeeming binds the pass to that account. */
   loggedIn: boolean;
+}
+
+// A pass is needed only where the queued ticket is bought: its event page and
+// its seat map. Everything else (other events, orders, passes, scanning,
+// accounts) stays open while the sale is on.
+function isBuyingPage(path: string, ticketId: string): boolean {
+  const match = /^\/tickets\/([^/]+)(\/seats)?\/?$/.exec(path);
+  if (!match || match[1] === "new") return false;
+  if (!ticketId) return true;
+  let segment = match[1];
+  try {
+    segment = decodeURIComponent(segment);
+  } catch {
+    return false; // not an id the app can serve either
+  }
+  return segment.toLowerCase() === ticketId.toLowerCase();
 }
 
 // Visitors sent to sign in before redeeming must be able to reach these pages.
@@ -77,7 +96,9 @@ function valid(p: AdmissionPayload | null, eventId: string, nowSec: number): boo
 
 export async function gateDecision(i: GateInput): Promise<Decision> {
   if (!i.armed) return { kind: "pass" };
-  if (ungated(i.pathWithQuery.split("?")[0])) return { kind: "pass" };
+  const path = i.pathWithQuery.split("?")[0];
+  if (ungated(path)) return { kind: "pass" };
+  const required = isBuyingPage(path, i.ticketId);
 
   if (i.qpass) {
     const p = await verifyAdmission(i.qpass, i.secret);
@@ -89,14 +110,18 @@ export async function gateDecision(i: GateInput): Promise<Decision> {
           token: i.qpass, expSec: p.Exp,
         };
       }
-      return { kind: "accept", cleanUrl, token: i.qpass };
+      return { kind: "accept", cleanUrl, token: i.qpass, required };
     }
   }
 
   if (i.admitCookie && i.loggedIn) {
     const p = await verifyAdmission(i.admitCookie, i.secret);
-    if (valid(p, i.eventId, i.nowSec)) return { kind: "accept", cleanUrl: i.pathWithQuery, token: i.admitCookie };
+    if (valid(p, i.eventId, i.nowSec)) {
+      return { kind: "accept", cleanUrl: i.pathWithQuery, token: i.admitCookie, required };
+    }
   }
+
+  if (!required) return { kind: "pass" };
 
   if (i.passCookie) {
     const p = await verifyAdmission(i.passCookie, i.secret);

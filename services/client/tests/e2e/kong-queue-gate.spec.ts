@@ -7,7 +7,10 @@
  * redeemed by, so one buyer's pass cannot be handed to another. When disarmed,
  * the gate must be inert.
  * The armed block runs only with E2E_KONG_QUEUE_ARMED=1 against a gateway
- * rendered with QUEUE_GATE_ARMED: "true".
+ * rendered with QUEUE_GATE_ARMED: "true", with E2E_TICKET_ID set to its
+ * QUEUE_TICKET_ID (a general-admission ticket with stock, because admitted
+ * orders must succeed) and E2E_PLAN_ID to one of its QUEUE_PLAN_IDS (the plan
+ * does not have to exist).
  */
 import { test, expect } from "@playwright/test";
 import { createHmac } from "node:crypto";
@@ -16,6 +19,10 @@ import { KONG_URL, signupViaApi } from "./_helpers/oauth";
 const ARMED = process.env.E2E_KONG_QUEUE_ARMED === "1";
 const SECRET = process.env.E2E_QUEUE_HMAC_SECRET ?? "dev-secret-change-me-32-chars-minimum";
 const EVENT = process.env.E2E_QUEUE_EVENT_ID ?? "E2E";
+
+const TICKET = process.env.E2E_TICKET_ID ?? "00000000-0000-4000-8000-00000000000a";
+const PLAN = process.env.E2E_PLAN_ID ?? "00000000-0000-4000-8000-00000000000b";
+const OTHER = "00000000-0000-4000-8000-0000000000ff";
 
 const subOf = (jwt: string): string =>
   JSON.parse(Buffer.from(jwt.split(".")[1], "base64url").toString()).sub;
@@ -35,19 +42,46 @@ test.beforeAll(async () => {
   sub = subOf(session);
 });
 
-const createOrder = (qqPass?: string) =>
+const createOrder = (qqPass?: string, ticketId = TICKET) =>
   fetch(`${KONG_URL}/api/orders`, {
     method: "POST",
     headers: {
       "Content-Type": "application/json",
       Cookie: `token=${session}` + (qqPass ? `; qq_pass=${qqPass}` : ""),
     },
-    body: "{}",
+    body: JSON.stringify({ ticketId, quantity: 1 }),
   });
 
+const graphqlOrder = (body: object, token = session, qqPass?: string) =>
+  fetch(`${KONG_URL}/graphql`, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Cookie: `token=${token}` + (qqPass ? `; qq_pass=${qqPass}` : ""),
+    },
+    body: JSON.stringify(body),
+  });
+
+// The operation is named like the field on purpose: only the call is gated.
+const orderDocument = (ticketId: string) => ({
+  query: "mutation createOrder($input: CreateOrderInput!) { createOrder(input: $input) { id } }",
+  variables: { input: { ticketId, quantity: 1 } },
+});
+
+async function expectOrder(send: () => Promise<Response>) {
+  // Order-service may not have heard of a new ticket on the first try.
+  await expect(async () => {
+    const res = await send();
+    expect(res.status).toBe(200);
+    const body = await res.json();
+    expect(body.errors).toBeUndefined();
+    expect(body.data.createOrder.id).toEqual(expect.any(String));
+  }).toPass({ timeout: 15000 });
+}
+
 // The plan does not need to exist: the gate answers before venue-service does.
-const seats = (action: "hold" | "release", qqPass?: string) =>
-  fetch(`${KONG_URL}/api/seating-plans/00000000-0000-0000-0000-000000000000/seats/${action}`, {
+const seats = (action: "hold" | "release", qqPass?: string, planId = PLAN) =>
+  fetch(`${KONG_URL}/api/seating-plans/${planId}/seats/${action}`, {
     method: "POST",
     headers: {
       "Content-Type": "application/json",
@@ -88,9 +122,13 @@ test.describe("armed gate", () => {
   });
 
   test("a genuine pass is admitted instead of crashing the gateway", async () => {
-    const res = await createOrder(pass(sub));
-    expect(res.status).not.toBe(403);
-    expect(res.status).toBeLessThan(500);
+    const buyer = (await signupViaApi()).accessToken;
+    const res = await fetch(`${KONG_URL}/api/orders`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Cookie: `token=${buyer}; qq_pass=${pass(subOf(buyer))}` },
+      body: JSON.stringify({ ticketId: TICKET, quantity: 1 }),
+    });
+    expect(res.status).toBe(201);
   });
 
   test("a pass redeemed by another account is refused", async () => {
@@ -100,22 +138,13 @@ test.describe("armed gate", () => {
   });
 
   test("a GraphQL purchase without a pass is sent to the waiting room", async () => {
-    const res = await fetch(`${KONG_URL}/graphql`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json", Cookie: `token=${session}` },
-      body: JSON.stringify({ query: 'mutation { createOrder(ticketId: "x") { id } }' }),
-    });
+    const res = await graphqlOrder(orderDocument(TICKET));
     expect(res.status).toBe(403);
   });
 
   test("GraphQL purchase with a genuine pass is admitted", async () => {
-    const res = await fetch(`${KONG_URL}/graphql`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json", Cookie: `token=${session}; qq_pass=${pass(sub)}` },
-      body: JSON.stringify({ query: 'mutation { createOrder(ticketId: "x") { id } }' }),
-    });
-    expect(res.status).toBeLessThan(500);
-    expect(res.status).not.toBe(403);
+    const buyer = (await signupViaApi()).accessToken;
+    await expectOrder(() => graphqlOrder(orderDocument(TICKET), buyer, pass(subOf(buyer))));
   });
 
   // A broader venue route matches the hold path too and has no gate; this
@@ -137,6 +166,30 @@ test.describe("armed gate", () => {
     const res = await seats("release");
     expect(res.status).not.toBe(403);
     expect(res.status).toBeLessThan(500);
+  });
+
+  test("buying another event needs no pass, over REST or GraphQL", async () => {
+    const created = await fetch(`${KONG_URL}/api/tickets`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Cookie: `token=${session}` },
+      body: JSON.stringify({ title: `Not queued ${Date.now()}`, price: "5.00", quota: 10, maxPerUser: 4 }),
+    });
+    expect(created.status).toBe(201);
+    const { id } = (await created.json()) as { id: string };
+
+    const buyer = (await signupViaApi()).accessToken;
+    await expectOrder(() => graphqlOrder(orderDocument(id), buyer));
+    const second = (await signupViaApi()).accessToken;
+    const rest = await fetch(`${KONG_URL}/api/orders`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Cookie: `token=${second}` },
+      body: JSON.stringify({ ticketId: id, quantity: 1 }),
+    });
+    expect(rest.status).toBe(201);
+
+    const hold = await seats("hold", undefined, OTHER);
+    expect(hold.status).not.toBe(403);
+    expect(hold.status).toBeLessThan(500);
   });
 
   test("REST order reads stay open while armed", async () => {

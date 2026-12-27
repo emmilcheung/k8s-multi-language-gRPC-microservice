@@ -61,9 +61,11 @@ A **separate, opt-in subsystem** (`services/queue-service`, .NET 10) that meters
 into the buy path during a high-demand onsale. It runs on its **own domain, own pods, and
 own Redis** — isolated so a surge never competes with the platform for resources — and is
 **disarmed by default** (zero effect until an onsale is armed). The read path stays fully
-cached; only the purchase writes (holding seats and creating an order, over GraphQL or REST)
-are gated. Paying for and releasing a hold never are, so a pass that expires mid-checkout
-does not strand a buyer.
+cached; only the queued ticket's buying steps are gated: its event page and seat map, and the
+purchase writes (holding seats and creating an order, over GraphQL or REST) for that ticket
+or its seating plans. Other events, tickets and passes people already hold, door scanning,
+orders, payment, account and organizer pages stay open. Paying for and releasing a hold are
+never gated, so a pass that expires mid-checkout does not strand a buyer.
 
 How a buyer flows through it when armed:
 
@@ -115,14 +117,16 @@ needs a login and binds the place to that account: one pass per account per even
 
 - **Local:** `docker compose -f docker-compose.queue.yml up` — own Redis on `:6390`, waiting
   page + API on `:4100`. Arm the client gate via env (see `services/client/.env.example`):
-  `QUEUE_GATE_ARMED=true QUEUE_EVENT_ID=<id> QUEUE_URL=http://localhost:4100 QUEUE_HMAC_SECRET=<32+ chars>`.
+  `QUEUE_GATE_ARMED=true QUEUE_EVENT_ID=<id> QUEUE_TICKET_ID=<ticket id> QUEUE_URL=http://localhost:4100 QUEUE_HMAC_SECRET=<32+ chars>`.
   The compose file needs `X_USER_ID_SIGNING_KEY` in `.env` (the key Kong signs `X-User-Id` with).
 - **Kubernetes:** standalone chart `infra/queue-system/` (own namespace + Redis, HPA, PDB,
   Ingress on the queue subdomain): `helm install queue infra/queue-system -n queue --create-namespace --set image.tag=<tag> --set queue.hmacSecret=<secret> --set queue.userIdSigningKey=<Kong's KONG_SIGNING_KEY>`.
   Kong reaches it at `queue-service.queue.svc.cluster.local` (`HOST_QUEUE`).
-- **Arm/disarm:** flip `QUEUE_GATE_ARMED` on the connector and on Kong (with `QUEUE_EVENT_ID`,
-  `QUEUE_HMAC_SECRET` and `KONG_SIGNING_KEY` set), plus the event config. The gate and the
-  Kong purchase backstop are inert until armed.
+- **Arm/disarm:** flip `QUEUE_GATE_ARMED` on the connector (with `QUEUE_EVENT_ID` and
+  `QUEUE_TICKET_ID`) and on Kong (with `QUEUE_EVENT_ID`, `QUEUE_TICKET_ID`, `QUEUE_PLAN_IDS`,
+  `QUEUE_HMAC_SECRET` and `KONG_SIGNING_KEY`), plus the event config. `QUEUE_PLAN_IDS` must
+  list every seating plan of the queued ticket (`none` if it has no seating), because a seat
+  hold names only the plan. The gate and the Kong purchase backstop are inert until armed.
 
 Design, plans, and the security/reliability remediation report live under
 [`docs/superpowers/specs/`](docs/superpowers/specs/) (`2026-06-16-virtual-waiting-room-design.md`,
