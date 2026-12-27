@@ -134,3 +134,13 @@ func (s *fixedPolicyBlockScanSvc) CheckInByBuyer(
 ) (*service.ScanOutcome, error) {
 	return &service.ScanOutcome{Result: service.ScanResultRevoked}, service.ErrPolicyBlock
 }
+
+func (s *fixedPolicyBlockScanSvc) CheckInPass(
+	_ context.Context,
+	_ *repository.AdmissionCredential,
+	_, _ string,
+	_ *string,
+	_ *repository.AttendancePolicy,
+) (*service.ScanOutcome, error) {
+	return &service.ScanOutcome{Result: service.ScanResultRevoked}, service.ErrPolicyBlock
+}

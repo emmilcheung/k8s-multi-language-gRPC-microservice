@@ -20,6 +20,7 @@ const SCAN_OUTCOMES: Record<string, ScannerResultClass> = {
   NOT_FOUND: "not_found",
   POLICY_BLOCK: "policy_block",
   FORBIDDEN: "forbidden",
+  PASS_MOVED: "pass_moved",
 };
 
 // No account has this id. An unknown email is checked in under it, so that the

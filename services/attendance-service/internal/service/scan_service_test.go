@@ -33,6 +33,10 @@ func (d *scanCredRepoDouble) FindByTicketAndBuyer(_ context.Context, _, _ string
 	}
 	return nil, repository.ErrNotFound
 }
+func (d *scanCredRepoDouble) ListForHolder(_ context.Context, _ string, _ *string, _ string) ([]*repository.AdmissionCredential, error) {
+	return nil, nil
+}
+
 func (d *scanCredRepoDouble) FindByTicketAndOrder(_ context.Context, _, _ string) (*repository.AdmissionCredential, error) {
 	return nil, repository.ErrNotFound
 }
@@ -49,7 +53,7 @@ func (d *scanCredRepoDouble) ConsumeIssued(
 	_ context.Context,
 	_ string,
 	usedAt time.Time,
-	scannerUserID, deviceID string,
+	scannerUserID, deviceID, _ string,
 ) (*repository.AdmissionCredential, bool, error) {
 	target := d.cred
 	if target == nil {
@@ -278,4 +282,8 @@ func TestScanService_CheckInByBuyer_ConsumesIssuedCredential(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, ScanResultValid, outcome.Result)
 	assert.Equal(t, repository.CredentialStatusUsed, cred.Status)
+}
+
+func (*scanCredRepoDouble) HasSentPass(context.Context, string, []string) (bool, error) {
+	return false, nil
 }

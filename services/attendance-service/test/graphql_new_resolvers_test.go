@@ -490,6 +490,9 @@ type stubAttendanceSvcWithCheckedIn struct {
 	lastLimit int
 }
 
+func (s *stubAttendanceSvcWithCheckedIn) ListAdmissionPasses(_ context.Context, _ string, _ *string, _ string) (*service.HeldPasses, error) {
+	return nil, nil
+}
 func (s *stubAttendanceSvcWithCheckedIn) GetAdmissionPass(_ context.Context, _ string, _ *string) (*repository.AdmissionCredential, error) {
 	return nil, repository.ErrNotFound
 }
@@ -546,6 +549,9 @@ type stubAttendanceSvcWithPolicyRepo struct {
 	cred       *repository.AdmissionCredential
 }
 
+func (s *stubAttendanceSvcWithPolicyRepo) ListAdmissionPasses(_ context.Context, _ string, _ *string, _ string) (*service.HeldPasses, error) {
+	return nil, nil
+}
 func (s *stubAttendanceSvcWithPolicyRepo) GetAdmissionPass(_ context.Context, _ string, _ *string) (*repository.AdmissionCredential, error) {
 	if s.cred == nil {
 		return nil, repository.ErrNotFound

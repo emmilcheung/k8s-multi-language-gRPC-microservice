@@ -840,40 +840,45 @@ describe("TransferRefundPages", () => {
   });
 
   it("renders transfer page for authenticated users", async () => {
-    executeQueryMock
-      .mockResolvedValueOnce({
-        order: {
-          id: "order-uuid-3",
-          userId: "buyer-uuid",
-          status: "COMPLETE",
-          quantity: 1,
-          expiresAt: null,
-          createdAt: "2026-01-01T00:00:00Z",
-          ticket: { id: "ticket-uuid-3", title: "Concert", price: "49.99" },
-        },
-        currentUser: { id: "buyer-uuid", paymentMethods: [] },
-      })
-      .mockResolvedValueOnce({
-        admissionPass: {
-          id: "cred-3",
-          ticketId: "ticket-uuid-3",
-          orderId: "order-uuid-3",
-          eventId: "event-uuid-3",
-          status: "ISSUED",
-          issuedAt: "2026-01-01T00:00:00Z",
-          usedAt: null,
-          qrToken: "signed-token",
-          transferState: "NONE",
-          transferredTo: null,
-          transferredAt: null,
-        },
-      });
+    serverApiMock.mockResolvedValueOnce({
+      id: "order-uuid-3",
+      userId: "buyer-uuid",
+      status: "COMPLETE",
+      quantity: 1,
+      ticket: { id: "ticket-uuid-3", title: "Concert", price: "49.99" },
+    });
+    executeQueryMock.mockResolvedValueOnce({
+      admissionPasses: {
+        issuedCount: 1,
+        notHeld: false,
+        passes: [
+          {
+            number: 1,
+            seatId: null,
+            pass: {
+              id: "cred-3",
+              ticketId: "ticket-uuid-3",
+              orderId: "order-uuid-3",
+              eventId: "event-uuid-3",
+              status: "ISSUED",
+              issuedAt: "2026-01-01T00:00:00Z",
+              usedAt: null,
+              qrToken: "signed-token",
+              transferState: "NONE",
+            },
+          },
+        ],
+      },
+    });
 
     const { default: TransferPage } = await import("@/app/orders/[orderId]/transfer/page");
-    render(await TransferPage({ params: Promise.resolve({ orderId: "order-uuid-3" }) }));
+    render(await TransferPage({
+      params: Promise.resolve({ orderId: "order-uuid-3" }),
+      searchParams: Promise.resolve({}),
+    }));
 
     expect(screen.getByRole("heading", { name: /transfer pass/i })).toBeInTheDocument();
-    expect(screen.getByRole("heading", { name: /which seat are you sending/i })).toBeInTheDocument();
+    expect(screen.getByRole("heading", { name: /which pass are you sending/i })).toBeInTheDocument();
     expect(screen.getByRole("heading", { name: /they'll receive/i })).toBeInTheDocument();
     expect(screen.getByLabelText(/their email/i)).toBeInTheDocument();
     expect(screen.getByLabelText(/add a note/i)).toBeInTheDocument();
@@ -1254,15 +1259,41 @@ describe("AdmissionPage", () => {
 
     executeQueryMock
       .mockResolvedValueOnce({
-        admissionPass: {
-          id: "cred-1",
-          ticketId: "ticket-uuid-1",
-          orderId: "order-1",
-          eventId: "event-uuid-1",
-          status: "USED",
-          issuedAt: "2026-07-26T00:00:00Z",
-          usedAt: "2026-08-09T20:42:00Z",
-          qrToken: "signed-token",
+        admissionPasses: {
+          issuedCount: 2,
+          notHeld: false,
+          passes: [
+          {
+            number: 1,
+            seatId: "seat-1",
+            pass: {
+              id: "cred-1",
+              ticketId: "ticket-uuid-1",
+              orderId: "order-1",
+              eventId: "event-uuid-1",
+              status: "USED",
+              issuedAt: "2026-07-26T00:00:00Z",
+              usedAt: "2026-08-09T20:42:00Z",
+              qrToken: "signed-token-1",
+              transferState: "NONE",
+            },
+          },
+          {
+            number: 2,
+            seatId: "seat-2",
+            pass: {
+              id: "cred-2",
+              ticketId: "ticket-uuid-1",
+              orderId: "order-1",
+              eventId: "event-uuid-1",
+              status: "ISSUED",
+              issuedAt: "2026-07-26T00:00:00Z",
+              usedAt: null,
+              qrToken: "signed-token-2",
+              transferState: "NONE",
+            },
+          },
+          ],
         },
       })
       .mockResolvedValueOnce({
@@ -1302,12 +1333,18 @@ describe("AdmissionPage", () => {
 
     expect(screen.getByRole("heading", { level: 1, name: "Phoenix" })).toBeInTheDocument();
     expect(screen.getAllByText(/the greek theatre/i).length).toBeGreaterThan(0);
-    expect(screen.getByText(/this order has 2 passes/i)).toBeInTheDocument();
-    expect(screen.getAllByText("A-12").length).toBeGreaterThan(0);
-    expect(screen.getAllByText("A-13").length).toBeGreaterThan(0);
-    const transferLinks = screen.getAllByRole("link", { name: /transfer/i });
-    expect(transferLinks).toHaveLength(2);
-    transferLinks.forEach((link) => expect(link).toHaveAttribute("href", "/orders/order-1/transfer"));
+    expect(screen.getByText(/you hold 2 passes/i)).toBeInTheDocument();
+    expect(screen.getByText("Pass 01 · Seat A-12")).toBeInTheDocument();
+    expect(screen.getByText("Pass 02 · Seat A-13")).toBeInTheDocument();
+    // The used pass stays listed and the unused one is opened.
+    expect(screen.getByRole("link", { name: "Show Pass 02" })).toHaveAttribute("aria-current", "true");
+    expect(screen.getByRole("img", { name: /admission qr code/i })).toHaveAttribute("data-qr-token", "signed-token-2");
+    // Only the unused pass can be sent, and the link names it.
+    expect(screen.getAllByRole("link", { name: /transfer/i })).toHaveLength(1);
+    expect(screen.getByRole("link", { name: "Transfer Pass 02" })).toHaveAttribute(
+      "href",
+      "/orders/order-1/transfer?pass=cred-2"
+    );
     expect(screen.queryByText(/qr token payload/i)).not.toBeInTheDocument();
     expect(screen.queryByText(/signed-token/i)).not.toBeInTheDocument();
   });

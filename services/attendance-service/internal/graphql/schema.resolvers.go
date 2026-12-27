@@ -156,7 +156,7 @@ func (r *mutationResolver) RecordCheckin(ctx context.Context, input RecordChecki
 		return nil, fmt.Errorf("invalid source QR_SCAN for recordCheckin; use checkInScan with the station's eventId")
 	}
 
-	// Look up the credential to get eventId and buyerUserId.
+	// The pass read here is the only one this call can use.
 	cred, err := r.Svc.GetAdmissionPass(ctx, input.TicketID, nil)
 	if err != nil {
 		if errors.Is(err, repository.ErrNotFound) {
@@ -178,12 +178,7 @@ func (r *mutationResolver) RecordCheckin(ctx context.Context, input RecordChecki
 		policy = nil
 	}
 
-	buyerUserID := ""
-	if cred.BuyerUserID != nil {
-		buyerUserID = *cred.BuyerUserID
-	}
-
-	outcome, err := r.ScanSvc.CheckInByBuyer(ctx, cred.EventID, buyerUserID, scannerUserID, "graphql", nil, policy)
+	outcome, err := r.ScanSvc.CheckInPass(ctx, cred, scannerUserID, "graphql", nil, policy)
 	if err != nil {
 		if errors.Is(err, service.ErrPolicyBlock) {
 			return nil, fmt.Errorf("forbidden: manual override disabled by organizer policy")
@@ -263,22 +258,13 @@ func (r *mutationResolver) CheckInByUserID(ctx context.Context, input RecordChec
 
 // TransferAdmissionCredential is the resolver for the transferAdmissionCredential field.
 func (r *mutationResolver) TransferAdmissionCredential(ctx context.Context, input TransferAdmissionCredentialInput) (*TransferResult, error) {
-	buyerID := userIDFromContext(ctx)
-	if buyerID == "" {
-		return nil, fmt.Errorf("unauthorized: buyer identity required")
-	}
-	userIDSig := userIDSigFromContext(ctx)
-	recipient := strings.TrimSpace(input.RecipientEmail)
-	if recipient == "" {
-		return nil, fmt.Errorf("invalid input: recipientEmail is required")
-	}
-
-	cred, transfer, err := r.Svc.TransferAdmissionCredential(ctx, input.CredentialID, buyerID, recipient, userIDSig)
+	cred, transfer, err := r.sendPass(ctx, input)
 	if err != nil {
 		if errors.Is(err, repository.ErrNotFound) {
 			return nil, fmt.Errorf("not found: credential not found")
 		}
-		if errors.Is(err, service.ErrForbidden) {
+		if errors.Is(err, service.ErrForbidden) || errors.Is(err, repository.ErrNotHolder) ||
+			errors.Is(err, service.ErrSelfTransfer) {
 			return nil, fmt.Errorf("forbidden: admission pass not accessible")
 		}
 		return nil, err
@@ -288,6 +274,18 @@ func (r *mutationResolver) TransferAdmissionCredential(ctx context.Context, inpu
 		Credential:        mapCredentialToGQL(cred, transfer),
 		PendingTransferID: transfer.ID,
 	}, nil
+}
+
+// SendAdmissionPass is the resolver for the sendAdmissionPass field.
+func (r *mutationResolver) SendAdmissionPass(ctx context.Context, input TransferAdmissionCredentialInput) (*SendPassResult, error) {
+	_, transfer, err := r.sendPass(ctx, input)
+	if err != nil {
+		if outcome, ok := sendRefusal(err); ok {
+			return &SendPassResult{Outcome: outcome}, nil
+		}
+		return nil, err
+	}
+	return &SendPassResult{Outcome: SendPassOutcomeSent, PendingTransferID: &transfer.ID}, nil
 }
 
 // RecallTransfer is the resolver for the recallTransfer field.
@@ -348,6 +346,37 @@ func (r *queryResolver) AdmissionPass(ctx context.Context, ticketID string, orde
 	}
 	transfer, _ := r.Svc.FindLatestTransferByCredentialID(ctx, cred.ID)
 	return mapCredentialToGQL(cred, transfer), nil
+}
+
+// AdmissionPasses is the resolver for the admissionPasses field.
+func (r *queryResolver) AdmissionPasses(ctx context.Context, ticketID string, orderID *string) (*HeldAdmissionPasses, error) {
+	buyerID := userIDFromContext(ctx)
+	if buyerID == "" {
+		return nil, fmt.Errorf("unauthorized: buyer identity required")
+	}
+	held, err := r.Svc.ListAdmissionPasses(ctx, ticketID, orderID, buyerID)
+	if err != nil {
+		if errors.Is(err, repository.ErrNotFound) {
+			return nil, fmt.Errorf("not found: admission passes")
+		}
+		return nil, err
+	}
+	result := &HeldAdmissionPasses{
+		Passes:      make([]*HeldAdmissionPass, 0, len(held.Passes)),
+		IssuedCount: held.IssuedCount,
+		NotHeld:     held.NotHeld,
+	}
+	for _, p := range held.Passes {
+		// A failed transfer lookup must not show a pending pass as free to send.
+		transfer, err := r.Svc.FindLatestTransferByCredentialID(ctx, p.Credential.ID)
+		if err != nil && !errors.Is(err, repository.ErrNotFound) {
+			return nil, err
+		}
+		result.Passes = append(result.Passes, &HeldAdmissionPass{
+			Pass: mapCredentialToGQL(p.Credential, transfer), Number: p.Number, SeatID: p.SeatID,
+		})
+	}
+	return result, nil
 }
 
 // AttendancePolicy is the resolver for the attendancePolicy field.

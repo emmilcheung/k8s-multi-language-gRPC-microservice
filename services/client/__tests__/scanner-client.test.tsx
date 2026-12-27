@@ -135,6 +135,17 @@ describe("ScannerClient", () => {
     expect(screen.queryByText("READY")).not.toBeInTheDocument();
   });
 
+  it("tells staff the pass was just sent on, so nothing was used", async () => {
+    const user = await admitThenScanAgain();
+    scanCheckInMock.mockResolvedValueOnce({ result: "pass_moved" });
+
+    await submitToken(user, "second");
+
+    await waitFor(() => expect(screen.getByRole("status")).toHaveTextContent("PASS SENT"));
+    expect(screen.getByRole("status")).toHaveTextContent(/nothing was used/i);
+    expect(screen.queryByText("ADMITTED")).not.toBeInTheDocument();
+  });
+
   it("tells staff a ticket is for a different event", async () => {
     const user = await admitThenScanAgain();
     scanCheckInMock.mockResolvedValueOnce({ result: "wrong_event" });

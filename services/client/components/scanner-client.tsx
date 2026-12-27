@@ -64,6 +64,8 @@ function resultMessage(result: ScannerResponse["result"]): string {
       return "The QR token is invalid.";
     case "forbidden":
       return "You are not allowed to check people in for this event. Do not admit.";
+    case "pass_moved":
+      return "That pass was just sent to someone else, so nothing was used. If this person holds another pass, check them in again.";
     default:
       return `Check-in result: ${result}`;
   }
@@ -116,6 +118,14 @@ function getScanState(result: ScannerResponse | null, phase: ScanPhase) {
   if (result.result === "forbidden") {
     return {
       label: "NOT ALLOWED",
+      description: resultMessage(result.result),
+      icon: ShieldAlert,
+    };
+  }
+
+  if (result.result === "pass_moved") {
+    return {
+      label: "PASS SENT",
       description: resultMessage(result.result),
       icon: ShieldAlert,
     };
