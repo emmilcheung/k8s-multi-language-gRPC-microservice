@@ -24,7 +24,10 @@ func (r *mutationResolver) CreateTicket(ctx context.Context, input CreateTicketI
 	if userID == "" {
 		return nil, fmt.Errorf("createTicket: unauthorized: user identity required")
 	}
-	price := intPriceToDecimalString(input.Price)
+	price, err := mutationPrice(input.Price)
+	if err != nil {
+		return nil, fmt.Errorf("createTicket: %w", err)
+	}
 
 	svcInput := service.CreateTicketInput{
 		Title:  input.Title,
@@ -82,7 +85,11 @@ func (r *mutationResolver) UpdateTicket(ctx context.Context, id string, input Up
 		svcInput.Title = *input.Title
 	}
 	if input.Price != nil {
-		svcInput.Price = intPriceToDecimalString(*input.Price)
+		price, err := mutationPrice(*input.Price)
+		if err != nil {
+			return nil, fmt.Errorf("updateTicket: %w", err)
+		}
+		svcInput.Price = price
 	}
 	if input.Event != nil {
 		ev, err := mapEventInput(input.Event)

@@ -244,3 +244,25 @@ func TestPermissionFailures_ShouldReachTheClientAsGenericMessages(t *testing.T) 
 		})
 	}
 }
+
+func TestTicketPrice_ShouldRefuseValuesTheRestAPIRefuses(t *testing.T) {
+	stored := ticketIn("t1", orgA, time.Now())
+	stored.Price = "-5.00"
+	repo := &stubRepo{tickets: map[string]*repository.Ticket{"t1": stored}}
+	svc := newServer(t, repo, &stubReads{}, &memberAuthz{allowed: map[string]bool{"mgr|" + orgA: true}})
+	for _, price := range []string{"-500", "100000000000000000"} {
+		for _, m := range []string{
+			`mutation { createTicket(input: {title: "Show", price: ` + price + `, quota: 1, ticketType: GENERAL_ADMISSION, event: {startsAt: "2030-01-01T20:00:00Z"}}) { id } }`,
+			`mutation { updateTicket(id: "t1", input: {price: ` + price + `}) { id } }`,
+		} {
+			got := run(t, svc, "mgr", orgA, m)
+			require.NotEmpty(t, got.Errors, m)
+			assert.Contains(t, got.Errors[0].Message, "price must be", m)
+		}
+	}
+
+	for _, input := range []string{`{title: "Renamed"}`, `{price: 500}`} {
+		got := run(t, svc, "mgr", orgA, `mutation { updateTicket(id: "t1", input: `+input+`) { id } }`)
+		assert.Empty(t, got.Errors, "an event with an unreadable stored price must stay editable")
+	}
+}
