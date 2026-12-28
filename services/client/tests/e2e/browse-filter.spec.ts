@@ -1,5 +1,5 @@
 import { test, expect } from "@playwright/test";
-import { signup, uniqueEmail, createTicketViaApi } from "./_helpers/flows";
+import { signup, uniqueEmail, createTicketViaApi, eventDate } from "./_helpers/flows";
 
 test.describe("browse filter", () => {
   test.setTimeout(60_000);
@@ -24,28 +24,28 @@ test.describe("browse filter", () => {
       title: `Concert-${tag}-A`,
       price: "78.00",
       category: "CONCERT",
-      startsAt: "2026-08-15T19:00:00Z",
+      startsAt: eventDate(3),
       venueName: "Test Venue",
     });
     await createTicketViaApi(page, {
       title: `Concert-${tag}-B`,
       price: "22.00",
       category: "CONCERT",
-      startsAt: "2026-09-10T18:00:00Z",
+      startsAt: eventDate(4),
       venueName: "Test Venue",
     });
     await createTicketViaApi(page, {
       title: `Sports-${tag}`,
       price: "120.00",
       category: "SPORTS",
-      startsAt: "2026-07-20T14:00:00Z",
+      startsAt: eventDate(2),
       venueName: "Stadium",
     });
     await createTicketViaApi(page, {
       title: `Comedy-${tag}`,
       price: "15.00",
       category: "COMEDY",
-      startsAt: "2026-10-05T20:00:00Z",
+      startsAt: eventDate(5),
       venueName: "Comedy Club",
     });
 

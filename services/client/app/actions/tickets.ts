@@ -17,7 +17,7 @@ import {
   type TicketFilter,
 } from "@/lib/graphql/generated";
 import { z } from "zod";
-import { matchesDate, type BrowseChecks } from "@/lib/catalog-filter";
+import { cursorKind, matchesDate, type BrowseChecks } from "@/lib/catalog-filter";
 import { listingOffer } from "@/lib/listing-price";
 import type { Ticket } from "@/lib/types";
 import { createSeatingPlanForTicket } from "./venues";
@@ -44,12 +44,6 @@ const PLAN_CONCURRENCY = 8;
 const MAX_PLAN_CHECKS = 32;
 
 const failedPage: TicketPage = { tickets: [], cursor: null, hasMore: false, failed: true };
-
-function cursorKind(cursor: string) {
-  if (/^\d+:[^:]+$/.test(cursor) && Number.isSafeInteger(Number(cursor.split(":")[0]))) return "mongo";
-  if (/^os:\d+(?:\.\d+)?:[^:]+$/.test(cursor) && Number.isFinite(Number(cursor.split(":")[1]))) return "ranked";
-  return null;
-}
 
 const listingPlan = z.object({
   status: z.literal("active"),
@@ -92,11 +86,15 @@ async function graphqlBatch(first: number, after: string | null, filter?: Ticket
   const data = await executeQuery(TicketsBrowseDocument, { first, after: after || undefined, filter }, { cookie: cookieHeader });
   if (!data.ticketsConnection) throw new Error("Missing catalog page");
   const { endCursor, hasNextPage } = data.ticketsConnection.pageInfo;
-  const ordering = after ? cursorKind(after) : null;
-  const nextOrdering = endCursor ? cursorKind(endCursor) : null;
+  const ordering = after ? cursorKind(after, filter?.sort) : null;
+  const nextOrdering = endCursor ? cursorKind(endCursor, filter?.sort) : null;
   if ((hasNextPage && !endCursor) ||
       (endCursor && (!nextOrdering || endCursor === after || (ordering && ordering !== nextOrdering)))) {
     throw new Error("Invalid catalog continuation");
+  }
+  if (filter?.sort && data.ticketsConnection.edges.some(edge =>
+    !edge.cursor || !nextOrdering || cursorKind(edge.cursor, filter.sort) !== nextOrdering)) {
+    throw new Error("Missing ordered catalog cursor");
   }
   return {
     end: endCursor ?? null,
@@ -113,17 +111,29 @@ async function restBatch(first: number, after: string | null, filter?: TicketFil
   const params = new URLSearchParams({ limit: String(first), available: "true" });
   if (after) params.set("after", after);
   if (filter?.search) params.set("search", filter.search);
-  const tickets = await serverApi<Ticket[]>(`/api/tickets?${params.toString()}`);
-  const rows = tickets.map(ticket => ({ ticket, cursor: ticket.createdAt ? `${Date.parse(ticket.createdAt)}:${ticket.id}` : ticket.id }));
+  if (filter?.sort) params.set("sort", filter.sort.toLowerCase());
+  if (filter?.upcomingOnly) params.set("upcoming", "true");
+  const tickets = await serverApi<Array<Ticket & { cursor?: string }>>(`/api/tickets?${params.toString()}`);
+  const rows = tickets.map(ticket => ({
+    ticket,
+    cursor: filter?.sort ? ticket.cursor ?? "" :
+      ticket.createdAt ? `${Date.parse(ticket.createdAt)}:${ticket.id}` : ticket.id,
+  }));
   const end = rows.at(-1)?.cursor ?? null;
   const more = rows.length === first;
-  if (more && (!end || cursorKind(end) !== "mongo" || end === after)) throw new Error("Invalid catalog continuation");
+  const kind = end && cursorKind(end, filter?.sort);
+  if (filter?.sort && rows.some(row => !kind || cursorKind(row.cursor, filter.sort) !== kind)) {
+    throw new Error("Missing ordered REST cursor");
+  }
+  if ((more && !kind) || (end && end === after) || (filter?.sort && after && end && cursorKind(after, filter.sort) !== kind)) {
+    throw new Error("Invalid REST continuation");
+  }
   return { rows, end, more };
 }
 
 export async function fetchTicketPageViaGraphQL(after: string | null, filter?: TicketFilter, checks: BrowseChecks = {}): Promise<TicketPage> {
-  const ordering = after ? cursorKind(after) : null;
-  if (after && (!ordering || (ordering === "ranked" && !filter?.search))) return failedPage;
+  const ordering = after ? cursorKind(after, filter?.sort) : null;
+  if (after && (!ordering || (ordering !== "mongo" && !filter?.search))) return failedPage;
   const now = new Date();
   const priced = (t: Ticket) => {
     const price = Number(t.price);
@@ -140,7 +150,7 @@ export async function fetchTicketPageViaGraphQL(after: string | null, filter?: T
   // Never advance past an unchecked row. In particular, a run of hidden plans
   // between cards 20 and 21 need not be checked again on the next page.
   function continuation(confirmed: boolean): TicketPage {
-    if (!scanned || scanned === after || !cursorKind(scanned)) return failedPage;
+    if (!scanned || scanned === after || !cursorKind(scanned, filter?.sort)) return failedPage;
     return { tickets, cursor: scanned, hasMore: confirmed, unfinished: !confirmed };
   }
 
@@ -149,10 +159,13 @@ export async function fetchTicketPageViaGraphQL(after: string | null, filter?: T
     let batch: Batch;
     try {
       batch = await read(first, scanned, filter);
-    } catch {
+    } catch (error) {
       // Switch sources only before consuming any rows, and never for ranked cursors.
-      if (batchNo > 0) return tickets.length ? continuation(false) : failedPage;
-      if (ordering === "ranked") return failedPage;
+      if (batchNo > 0) return tickets.length && !filter?.sort ? continuation(false) : failedPage;
+      if (ordering === "ranked" || ordering === "indexed") return failedPage;
+      // A resolver refusal (including a size limit or unavailable venue) is
+      // authoritative. Re-running it with a different filter could lose rows.
+      if (filter?.sort && error instanceof ApiError && error.body?.graphQLErrors?.length) return failedPage;
       read = restBatch;
       try {
         batch = await read(first, scanned, filter);
@@ -189,6 +202,7 @@ export async function fetchTicketPageViaGraphQL(after: string | null, filter?: T
     if (!batch.more) return { tickets, cursor: batch.end, hasMore: false };
     // Ranked search can skip a whole batch of unavailable hits.
     scanned = batch.end;
+    if (scanned && cursorKind(scanned, filter?.sort) === "indexed") read = graphqlBatch;
   }
   return continuation(false);
 }

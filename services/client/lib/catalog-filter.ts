@@ -1,3 +1,4 @@
+import type { TicketFilter } from "@/lib/graphql/generated";
 import type { Ticket } from "@/lib/types";
 
 export interface BrowseChecks {
@@ -18,4 +19,17 @@ export function matchesDate(ticket: Ticket, date: string | null | undefined, now
   }
   if (date === "month") return startsAt.getMonth() === now.getMonth() && startsAt.getFullYear() === now.getFullYear();
   return true;
+}
+
+export function cursorKind(cursor: string, sort?: TicketFilter["sort"]) {
+  if (sort) {
+    const pattern = sort === "DATE"
+      ? /^d1:([mo]):(?:-|-?\d+):[^:]+$/
+      : /^p1:([mo]):\d{1,15}(?:\.\d{1,4})?:[^:]+$/;
+    const match = pattern.exec(cursor);
+    return match ? (match[1] === "o" ? "indexed" : "mongo") : null;
+  }
+  if (/^\d+:[^:]+$/.test(cursor) && Number.isSafeInteger(Number(cursor.split(":")[0]))) return "mongo";
+  if (/^os:\d+(?:\.\d+)?:[^:]+$/.test(cursor) && Number.isFinite(Number(cursor.split(":")[1]))) return "ranked";
+  return null;
 }

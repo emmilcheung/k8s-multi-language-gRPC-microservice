@@ -1,4 +1,5 @@
 import Link from "next/link";
+import { cursorKind } from "@/lib/catalog-filter";
 import { catalogCursor, catalogLinkCursor } from "@/lib/catalog-link";
 import { fetchTicketPageViaGraphQL, type TicketPage } from "@/app/actions/tickets";
 import { EventPoster } from "@/components/system";
@@ -10,9 +11,9 @@ import BrowseFiltersClient from "@/app/_components/browse-filters";
 import { cn } from "@/lib/utils";
 import type { TicketFilter, TicketCategory } from "@/lib/graphql/generated";
 
-export function shouldClientSort(q: string, rawSort: unknown): boolean {
-  const explicitSort = rawSort === "date" || rawSort === "price";
-  return !q || explicitSort;
+export function catalogSort(q: string, rawSort: unknown): TicketFilter["sort"] {
+  if (rawSort === "price") return "PRICE";
+  return !q || rawSort === "date" ? "DATE" : undefined;
 }
 
 const CATEGORIES = [
@@ -42,7 +43,7 @@ export default async function HomePage({ searchParams }: HomePageProps = {}) {
   const maxPriceChip = pickString(resolvedParams.maxPrice);
   const priceParam = pickString(resolvedParams.price);
   const dateFilter = pickString(resolvedParams.date);
-  const sort = pickString(resolvedParams.sort) === "price" ? "price" : "date";
+  const sort = catalogSort(q, pickString(resolvedParams.sort));
   const view = pickString(resolvedParams.view) === "list" ? "list" : "grid";
 
   const buildHref = (updates: Record<string, string | null>) => {
@@ -112,7 +113,9 @@ export default async function HomePage({ searchParams }: HomePageProps = {}) {
 
   // Build the filter object (omit undefined keys)
   const ticketFilter: TicketFilter = {
+    upcomingOnly: true,
     ...(q && { search: q }),
+    ...(sort && { sort }),
     ...(category && { category }),
     ...(minPrice !== undefined && { minPrice }),
     ...(maxPrice !== undefined && { maxPrice }),
@@ -120,24 +123,13 @@ export default async function HomePage({ searchParams }: HomePageProps = {}) {
   };
 
   const cursor = after ? catalogCursor(after, resolvedParams) : null;
-  const mismatch = Boolean(after && !cursor);
+  const mismatch = Boolean(after && (!cursor || !cursorKind(cursor, sort)));
   const failure: TicketPage = { failed: true, tickets: [], cursor: null, hasMore: false };
   const firstPage = mismatch ? failure : await fetchTicketPageViaGraphQL(cursor, ticketFilter, {
     bands: bandRanges, date: dateFilter,
   }).catch(() => failure);
 
-  const filtered = firstPage.tickets;
-
-  const tickets = shouldClientSort(q, resolvedParams.sort)
-    ? filtered.sort((a, b) => {
-        if (sort === "price") {
-          return parseFloat(a.price) - parseFloat(b.price);
-        }
-        const aTs = a.event?.startsAt ? new Date(a.event.startsAt).getTime() : Number.MAX_SAFE_INTEGER;
-        const bTs = b.event?.startsAt ? new Date(b.event.startsAt).getTime() : Number.MAX_SAFE_INTEGER;
-        return aTs - bTs;
-      })
-    : filtered;
+  const tickets = firstPage.tickets;
 
   // Fix hero-steals-result bug: only show hero on unfiltered default view
   const hasActiveFilter = Boolean(q || categoryParam || priceParam || maxPriceChip || availabilityParam || dateFilter);
@@ -168,6 +160,7 @@ export default async function HomePage({ searchParams }: HomePageProps = {}) {
       {/* ── Search header ─────────────────────────────────────────────────── */}
       <section className="border-b border-line bg-page px-8 py-6">
         <form action="/" className="flex items-center gap-3 max-w-2xl">
+          {pickString(resolvedParams.sort) && sort && <input type="hidden" name="sort" value={sort.toLowerCase()} />}
           {priceParam && <input type="hidden" name="price" value={priceParam} />}
           {maxPriceChip && <input type="hidden" name="maxPrice" value={maxPriceChip} />}
           <Input
@@ -278,8 +271,8 @@ export default async function HomePage({ searchParams }: HomePageProps = {}) {
               </h3>
             </div>
             <div className="flex items-center gap-2">
-              <Link href={buildHref({ sort: sort === "date" ? "price" : "date" })}>
-                <Button variant="ghost" size="sm">Sort: {sort === "date" ? "Date" : "Price"}</Button>
+              <Link href={buildHref({ sort: sort === "DATE" ? "price" : sort === "PRICE" && q ? null : "date" })}>
+                <Button variant="ghost" size="sm">Sort: {sort === "DATE" ? "Date" : sort === "PRICE" ? "Price" : "Relevance"}</Button>
               </Link>
               <div className="flex border border-line rounded-md overflow-hidden">
                 <Link
@@ -312,7 +305,7 @@ export default async function HomePage({ searchParams }: HomePageProps = {}) {
           {/* Grid of events */}
           {firstPage.failed ? (
             <div role="alert" className="py-16 text-center">
-              <p>{mismatch ? "This link does not match this search." : "We couldn’t load this page of events."}</p>
+              <p>{mismatch ? "This link does not match this search." : sort ? "We could not put these events in order. Retry, or narrow your search." : "We couldn’t load this page of events."}</p>
               {!mismatch && <a className="underline" href={buildHref({ after })}>Retry</a>}
               {after && <Link className="ml-4 underline" href={buildHref({ after: null })}>Start over</Link>}
             </div>

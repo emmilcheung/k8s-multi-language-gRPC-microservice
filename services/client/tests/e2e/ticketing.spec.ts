@@ -1,3 +1,4 @@
+import { eventDate } from "./_helpers/flows";
 import { createHash, randomUUID } from "node:crypto";
 import { test, expect, type Locator, type Page } from "@playwright/test";
 import { installNoLegacyPaymentRestGuard } from "./_helpers/expect-no-rest";
@@ -52,7 +53,7 @@ async function signout(page: Page) {
 }
 
 /** Creates a GA ticket as the currently signed-in user and returns the ticket URL. */
-async function createTicket(page: Page, title: string, price: string) {
+async function createTicket(page: Page, title: string, price: string, startsAt = "2025-05-11T14:00") {
   await page.goto("/tickets/new");
 
   // Step 1: Select ticket type (General Admission button)
@@ -66,7 +67,7 @@ async function createTicket(page: Page, title: string, price: string) {
 
   await fillInputAndTriggerChange(page, '#title', title);
   await fillInputAndTriggerChange(page, '#price', price);
-  await fillInputAndTriggerChange(page, '#startsAt', "2025-05-11T14:00");
+  await fillInputAndTriggerChange(page, '#startsAt', startsAt);
 
   // Get the ticket creation form that contains the title input.
   const form = page.locator("form", { has: page.locator('#title') });
@@ -513,7 +514,7 @@ test.describe("tickets", () => {
     await signupAsCreator(page, email);
 
     const title = `E2E Concert ${Date.now()}`;
-    await createTicket(page, title, "75.00");
+    await createTicket(page, title, "75.00", eventDate(1 / 24).slice(0, 16));
 
     // Wait for the heading to have content (RSC streaming completes when content appears)
     await page.getByRole("heading", { level: 1 }).waitFor({ state: "attached", timeout: 10000 });
@@ -1265,7 +1266,7 @@ test.describe("seating plan", () => {
     const ticketTitle = `Draft Listing Ticket ${Date.now()}`;
     await fillInputAndTriggerChange(page, "#title", ticketTitle);
     await fillInputAndTriggerChange(page, "#price", "25.00");
-    await fillInputAndTriggerChange(page, "#startsAt", "2026-12-01T19:00");
+    await fillInputAndTriggerChange(page, "#startsAt", eventDate(2 / 24).slice(0, 16));
 
     const venueCombobox = page.getByRole("combobox").first();
     await venueCombobox.click();

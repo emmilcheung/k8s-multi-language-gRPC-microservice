@@ -533,7 +533,7 @@ describe("HomePage", () => {
     fetchTicketPageViaGraphQLMock.mockResolvedValue({ tickets, cursor: null, hasMore: false });
     const { default: HomePage } = await import("@/app/page");
     render(await HomePage({ searchParams: Promise.resolve({ price: "0-25,100+" }) }));
-    expect(fetchTicketPageViaGraphQLMock).toHaveBeenCalledWith(null, { availableOnly: true, minPrice: 0 }, { date: null, bands: [[0, 25], [100, null]] });
+    expect(fetchTicketPageViaGraphQLMock).toHaveBeenCalledWith(null, { availableOnly: true, upcomingOnly: true, minPrice: 0, sort: "DATE" }, { date: null, bands: [[0, 25], [100, null]] });
     expect(screen.getByText("$20.00")).toBeInTheDocument();
     expect(screen.getByText("$125.00")).toBeInTheDocument();
     expect(screen.queryByText("$60.00")).not.toBeInTheDocument();
@@ -568,7 +568,7 @@ describe("HomePage", () => {
     // Tickets are returned by the server in relevance order: C → A → B.
     // Their date order would be A → B → C and price order would be B → A → C,
     // so any client re-sort would produce a different sequence — making this
-    // assertion discriminating: it fails if shouldClientSort accidentally
+    // assertion discriminating: it fails if the page accidentally
     // re-sorts when it should not.
     const ticketC = makeTicket({
       id: "t-c",
@@ -596,10 +596,10 @@ describe("HomePage", () => {
     });
 
     const { default: HomePage } = await import("@/app/page");
-    // q present, no sort param → shouldClientSort returns false → server order preserved
+    // q present, no sort param → server order preserved
     render(await HomePage({ searchParams: Promise.resolve({ q: "relevance" }) }));
 
-    // Filter out the grid-count h3 ("3 events") — only EventPoster titles remain
+    expect(screen.getByRole("button", { name: "Sort: Relevance" })).toBeInTheDocument();
     const headings = screen
       .getAllByRole("heading", { level: 3 })
       .map((h) => h.textContent ?? "")
@@ -609,8 +609,6 @@ describe("HomePage", () => {
   });
 
   it("reorders grid by date when q is set and sort=date (spec §11)", async () => {
-    // Server returns in relevance order: C (Dec) → A (Oct) → B (Nov).
-    // With sort=date the client must re-sort to Oct → Nov → Dec (A → B → C).
     const ticketC = makeTicket({
       id: "t-c",
       title: "Sort-Date C",
@@ -631,14 +629,14 @@ describe("HomePage", () => {
     });
 
     fetchTicketPageViaGraphQLMock.mockResolvedValue({
-      tickets: [ticketC, ticketA, ticketB],
+      tickets: [ticketA, ticketB, ticketC],
       cursor: null,
       hasMore: false,
     });
 
     const { default: HomePage } = await import("@/app/page");
-    // q present + explicit sort=date → shouldClientSort returns true → sorted by startsAt
     render(await HomePage({ searchParams: Promise.resolve({ q: "sort", sort: "date" }) }));
+    expect(fetchTicketPageViaGraphQLMock).toHaveBeenCalledWith(null, expect.objectContaining({ sort: "DATE", search: "sort" }), expect.anything());
 
     const headings = screen
       .getAllByRole("heading", { level: 3 })
@@ -648,8 +646,6 @@ describe("HomePage", () => {
   });
 
   it("reorders grid by price when q is set and sort=price (spec §11)", async () => {
-    // Server returns in relevance order: expensive → mid → cheap.
-    // With sort=price the client must re-sort cheapest first.
     const ticketExp = makeTicket({
       id: "t-exp",
       title: "Sort-Price Expensive",
@@ -670,14 +666,14 @@ describe("HomePage", () => {
     });
 
     fetchTicketPageViaGraphQLMock.mockResolvedValue({
-      tickets: [ticketExp, ticketMid, ticketCheap],
+      tickets: [ticketCheap, ticketMid, ticketExp],
       cursor: null,
       hasMore: false,
     });
 
     const { default: HomePage } = await import("@/app/page");
-    // q present + explicit sort=price → shouldClientSort returns true → sorted by price asc
     render(await HomePage({ searchParams: Promise.resolve({ q: "sort", sort: "price" }) }));
+    expect(fetchTicketPageViaGraphQLMock).toHaveBeenCalledWith(null, expect.objectContaining({ sort: "PRICE", search: "sort" }), expect.anything());
 
     const headings = screen
       .getAllByRole("heading", { level: 3 })

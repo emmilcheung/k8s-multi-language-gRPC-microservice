@@ -77,7 +77,7 @@ it("offers a retry when an older resolver returns a Mongo page for a ranked curs
 
 it("does not silently restart on a malformed cursor", async () => {
   render(await HomePage({ searchParams: Promise.resolve({ q: "Show", after: catalogLinkCursor("os:NaN:a", { q: "Show" }) }) }));
-  expect(screen.getByRole("alert")).toHaveTextContent(/couldn’t load/i);
+  expect(screen.getByRole("alert")).toHaveTextContent(/link does not match/i);
   expect(screen.queryByRole("link", { name: /next page/i })).toBeNull();
   expect(gateway.query).not.toHaveBeenCalled();
   expect(gateway.rest).not.toHaveBeenCalled();
@@ -94,8 +94,12 @@ function catalog(count: number) {
 }
 
 function model(source: Source, rows: ReturnType<typeof catalog>) {
-  const cursor = (i: number) => source === "ranked"
-    ? `os:${rows.length - i}:row-${i}` : `${1700000000000 - i}:row-${i}`;
+  const cursor = (i: number, sort?: string) => {
+    const provider = source === "ranked" ? "o" : "m";
+    if (sort === "DATE") return `d1:${provider}:${1700000000000 + i}:row-${i}`;
+    if (sort === "PRICE") return `p1:${provider}:${rows[i].price}:row-${i}`;
+    return source === "ranked" ? `os:${rows.length - i}:row-${i}` : `${1700000000000 - i}:row-${i}`;
+  };
   const offset = (after?: string | null) => after ? Number(after.split("row-")[1]) + 1 : 0;
   const calls = { reads: 0, plans: 0 };
   vi.stubGlobal("fetch", vi.fn(async (url: string) => {
@@ -103,7 +107,7 @@ function model(source: Source, rows: ReturnType<typeof catalog>) {
     if (url.includes("broken")) throw new Error("unreadable");
     return Response.json({ status: "active", assignmentMode: "auto", sections: [{ type: "ga" }] });
   }));
-  gateway.query.mockImplementation(async (_, { first, after, id }) => {
+  gateway.query.mockImplementation(async (_, { first, after, id, filter }) => {
     if (id) {
       calls.plans++;
       return { seatingPlan: { status: "ACTIVE", sections: [
@@ -114,7 +118,7 @@ function model(source: Source, rows: ReturnType<typeof catalog>) {
     if (source === "rest") throw new Error("unavailable");
     const start = offset(after);
     const edges = rows.slice(start, start + first).map((row, i) => ({
-      cursor: cursor(start + i),
+      cursor: cursor(start + i, filter.sort),
       node: { ...row, seatingPlan: row.seatingPlanId ? { id: row.seatingPlanId } : null },
     }));
     return { ticketsConnection: { edges, pageInfo: {
@@ -126,7 +130,7 @@ function model(source: Source, rows: ReturnType<typeof catalog>) {
     calls.reads++;
     const params = new URL(path, "http://localhost").searchParams;
     const start = offset(params.get("after"));
-    return rows.slice(start, start + Number(params.get("limit")));
+    return rows.slice(start, start + Number(params.get("limit"))).map((row, i) => ({ ...row, cursor: cursor(start + i, params.get("sort")?.toUpperCase()) }));
   });
   return calls;
 }
@@ -262,4 +266,44 @@ it.each([false, true])("handles a failed second read with visible cards: %s", as
   } else {
     expect(screen.getByRole("link", { name: "Retry" })).toHaveAttribute("href", url);
   }
+});
+
+it.each(["ranked", "rest", "mongo"] as const)("keeps %s order through all pages with an explicit sort", async source => {
+  const rows = catalog(41);
+  // The model returns rows in backend order, independently of insertion time.
+  rows.forEach((row, i) => {
+    row.price = row.priceDecimal = (i + 0.25).toFixed(2);
+    row.event.startsAt = new Date(1800000000000 + i * 86400000).toISOString();
+  });
+  for (const sort of ["price", "date"]) {
+    const result = await walk(source, rows, "sort=" + sort);
+    expect(result.ids).toEqual(rows.map(row => row.id));
+    expect(gateway.query.mock.calls.at(-1)?.[1].filter.sort).toBe(sort.toUpperCase());
+  }
+});
+
+it("rejects legacy REST rows when the requested order is unavailable", async () => {
+  gateway.query.mockRejectedValue(new Error("router unavailable"));
+  gateway.rest.mockResolvedValue(catalog(1));
+  await openCatalog("/?sort=price");
+  expect(screen.getByRole("alert")).toHaveTextContent(/could not put these events in order/i);
+  expect(screen.getByRole("link", { name: "Retry" })).toHaveAttribute("href", "/?sort=price");
+  expect(screen.queryByText("Show 0")).toBeNull();
+});
+
+it("never switches indexed order to REST on a failed continuation", async () => {
+  const params = { q: "Show", sort: "price" };
+  const url = "/?" + new URLSearchParams({ ...params, after: catalogLinkCursor("p1:o:12.50:row-3", params) });
+  gateway.query.mockRejectedValue(new Error("index unavailable"));
+  await openCatalog(url);
+  expect(gateway.rest).not.toHaveBeenCalled();
+  expect(screen.getByRole("link", { name: "Retry" })).toHaveAttribute("href", url);
+});
+
+it("shows a retry instead of a partial price order on a venue refusal", async () => {
+  const { ApiError } = await import("@/lib/api-error");
+  gateway.query.mockRejectedValue(new ApiError(400, "venue unavailable", { graphQLErrors: [{ message: "timeout" }] }));
+  await openCatalog("/?sort=price");
+  expect(gateway.rest).not.toHaveBeenCalled();
+  expect(screen.getByRole("link", { name: "Retry" })).toBeInTheDocument();
 });
