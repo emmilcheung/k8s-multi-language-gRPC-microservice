@@ -582,3 +582,27 @@ func Start(ctx context.Context, addr string, srv *VenueGrpcServer, log *zap.Logg
 		return err
 	}
 }
+
+type offerReader interface {
+	ListPlanOffers(context.Context, []string) ([]repository.PlanOffer, error)
+}
+
+func (s *VenueGrpcServer) ListPlanOffers(ctx context.Context, req *venuev1.ListPlanOffersRequest) (*venuev1.ListPlanOffersResponse, error) {
+	if len(req.PlanIds) > 500 {
+		return nil, status.Error(codes.InvalidArgument, "at most 500 plans")
+	}
+	reader, ok := s.sectionRepo.(offerReader)
+	if !ok {
+		return nil, status.Error(codes.Unavailable, "plan offers unavailable")
+	}
+	offers, err := reader.ListPlanOffers(ctx, req.PlanIds)
+	if err != nil {
+		s.log.Error("list plan offers", zap.Error(err))
+		return nil, status.Error(codes.Internal, "unable to read plan offers")
+	}
+	out := &venuev1.ListPlanOffersResponse{}
+	for _, o := range offers {
+		out.Offers = append(out.Offers, &venuev1.PlanOffer{PlanId: o.PlanID, LowestZonePrice: o.LowestZonePrice, SellsAtEventPrice: o.SellsAtEventPrice})
+	}
+	return out, nil
+}

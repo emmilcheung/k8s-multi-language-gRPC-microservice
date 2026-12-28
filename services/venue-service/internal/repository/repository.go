@@ -343,3 +343,10 @@ type ReservationRepository interface {
 	// Returns ErrReservationConflict if RELEASED.
 	FinalizeReservation(ctx context.Context, reservationID, orderID string) error
 }
+
+// PlanOffer describes sellable sections without reading individual seats.
+type PlanOffer struct {
+	PlanID            string
+	LowestZonePrice   string
+	SellsAtEventPrice bool
+}

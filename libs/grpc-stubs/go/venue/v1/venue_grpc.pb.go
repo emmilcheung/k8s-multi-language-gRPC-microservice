@@ -24,6 +24,7 @@ const (
 	VenueService_ReleaseSeatReservation_FullMethodName  = "/acme.venue.v1.VenueService/ReleaseSeatReservation"
 	VenueService_FinalizeSeatReservation_FullMethodName = "/acme.venue.v1.VenueService/FinalizeSeatReservation"
 	VenueService_GetSeatingPlan_FullMethodName          = "/acme.venue.v1.VenueService/GetSeatingPlan"
+	VenueService_ListPlanOffers_FullMethodName          = "/acme.venue.v1.VenueService/ListPlanOffers"
 )
 
 // VenueServiceClient is the client API for VenueService service.
@@ -35,6 +36,7 @@ type VenueServiceClient interface {
 	ReleaseSeatReservation(ctx context.Context, in *ReleaseSeatReservationRequest, opts ...grpc.CallOption) (*ReleaseSeatReservationResponse, error)
 	FinalizeSeatReservation(ctx context.Context, in *FinalizeSeatReservationRequest, opts ...grpc.CallOption) (*FinalizeSeatReservationResponse, error)
 	GetSeatingPlan(ctx context.Context, in *GetSeatingPlanRequest, opts ...grpc.CallOption) (*GetSeatingPlanResponse, error)
+	ListPlanOffers(ctx context.Context, in *ListPlanOffersRequest, opts ...grpc.CallOption) (*ListPlanOffersResponse, error)
 }
 
 type venueServiceClient struct {
@@ -95,6 +97,16 @@ func (c *venueServiceClient) GetSeatingPlan(ctx context.Context, in *GetSeatingP
 	return out, nil
 }
 
+func (c *venueServiceClient) ListPlanOffers(ctx context.Context, in *ListPlanOffersRequest, opts ...grpc.CallOption) (*ListPlanOffersResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(ListPlanOffersResponse)
+	err := c.cc.Invoke(ctx, VenueService_ListPlanOffers_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 // VenueServiceServer is the server API for VenueService service.
 // All implementations should embed UnimplementedVenueServiceServer
 // for forward compatibility.
@@ -104,6 +116,7 @@ type VenueServiceServer interface {
 	ReleaseSeatReservation(context.Context, *ReleaseSeatReservationRequest) (*ReleaseSeatReservationResponse, error)
 	FinalizeSeatReservation(context.Context, *FinalizeSeatReservationRequest) (*FinalizeSeatReservationResponse, error)
 	GetSeatingPlan(context.Context, *GetSeatingPlanRequest) (*GetSeatingPlanResponse, error)
+	ListPlanOffers(context.Context, *ListPlanOffersRequest) (*ListPlanOffersResponse, error)
 }
 
 // UnimplementedVenueServiceServer should be embedded to have
@@ -127,6 +140,9 @@ func (UnimplementedVenueServiceServer) FinalizeSeatReservation(context.Context, 
 }
 func (UnimplementedVenueServiceServer) GetSeatingPlan(context.Context, *GetSeatingPlanRequest) (*GetSeatingPlanResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method GetSeatingPlan not implemented")
+}
+func (UnimplementedVenueServiceServer) ListPlanOffers(context.Context, *ListPlanOffersRequest) (*ListPlanOffersResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method ListPlanOffers not implemented")
 }
 func (UnimplementedVenueServiceServer) testEmbeddedByValue() {}
 
@@ -238,6 +254,24 @@ func _VenueService_GetSeatingPlan_Handler(srv interface{}, ctx context.Context, 
 	return interceptor(ctx, in, info, handler)
 }
 
+func _VenueService_ListPlanOffers_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(ListPlanOffersRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(VenueServiceServer).ListPlanOffers(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: VenueService_ListPlanOffers_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(VenueServiceServer).ListPlanOffers(ctx, req.(*ListPlanOffersRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 // VenueService_ServiceDesc is the grpc.ServiceDesc for VenueService service.
 // It's only intended for direct use with grpc.RegisterService,
 // and not to be introspected or modified (even as a copy)
@@ -264,6 +298,10 @@ var VenueService_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "GetSeatingPlan",
 			Handler:    _VenueService_GetSeatingPlan_Handler,
+		},
+		{
+			MethodName: "ListPlanOffers",
+			Handler:    _VenueService_ListPlanOffers_Handler,
 		},
 	},
 	Streams:  []grpc.StreamDesc{},

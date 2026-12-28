@@ -615,3 +615,19 @@ func (r *SectionRepo) scanSeats(ctx context.Context, q string, arg any) ([]*repo
 	}
 	return seats, rows.Err()
 }
+
+// ListPlanOffers uses the same availability and section prices as
+// ListSectionAvailability. A missing tier means the ticket price also competes.
+func (r *SectionRepo) ListPlanOffers(ctx context.Context, ids []string) ([]repository.PlanOffer, error) {
+	rows, err := conn(ctx, r.pool).Query(ctx, `
+		SELECT p.id, COALESCE(min(t.price)::text, ''), bool_or(t.price IS NULL)
+		FROM seating_plans p JOIN sections z ON z.plan_id = p.id
+		LEFT JOIN price_tiers t ON t.id = z.price_tier_id
+		WHERE p.id = ANY($1::uuid[]) AND p.status = 'active'
+		  AND EXISTS (SELECT 1 FROM seats s WHERE s.section_id = z.id AND s.status = 'AVAILABLE')
+		GROUP BY p.id`, ids)
+	if err != nil {
+		return nil, err
+	}
+	return pgx.CollectRows(rows, pgx.RowToStructByPos[repository.PlanOffer])
+}

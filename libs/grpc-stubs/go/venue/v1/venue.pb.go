@@ -715,6 +715,156 @@ func (x *GetSeatingPlanResponse) GetReplacesPlanId() string {
 	return ""
 }
 
+type ListPlanOffersRequest struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	PlanIds       []string               `protobuf:"bytes,1,rep,name=plan_ids,json=planIds,proto3" json:"plan_ids,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ListPlanOffersRequest) Reset() {
+	*x = ListPlanOffersRequest{}
+	mi := &file_venue_v1_venue_proto_msgTypes[11]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ListPlanOffersRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ListPlanOffersRequest) ProtoMessage() {}
+
+func (x *ListPlanOffersRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_venue_v1_venue_proto_msgTypes[11]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ListPlanOffersRequest.ProtoReflect.Descriptor instead.
+func (*ListPlanOffersRequest) Descriptor() ([]byte, []int) {
+	return file_venue_v1_venue_proto_rawDescGZIP(), []int{11}
+}
+
+func (x *ListPlanOffersRequest) GetPlanIds() []string {
+	if x != nil {
+		return x.PlanIds
+	}
+	return nil
+}
+
+type PlanOffer struct {
+	state  protoimpl.MessageState `protogen:"open.v1"`
+	PlanId string                 `protobuf:"bytes,1,opt,name=plan_id,json=planId,proto3" json:"plan_id,omitempty"`
+	// Empty when no available section has its own price.
+	LowestZonePrice   string `protobuf:"bytes,2,opt,name=lowest_zone_price,json=lowestZonePrice,proto3" json:"lowest_zone_price,omitempty"`
+	SellsAtEventPrice bool   `protobuf:"varint,3,opt,name=sells_at_event_price,json=sellsAtEventPrice,proto3" json:"sells_at_event_price,omitempty"`
+	unknownFields     protoimpl.UnknownFields
+	sizeCache         protoimpl.SizeCache
+}
+
+func (x *PlanOffer) Reset() {
+	*x = PlanOffer{}
+	mi := &file_venue_v1_venue_proto_msgTypes[12]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *PlanOffer) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*PlanOffer) ProtoMessage() {}
+
+func (x *PlanOffer) ProtoReflect() protoreflect.Message {
+	mi := &file_venue_v1_venue_proto_msgTypes[12]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use PlanOffer.ProtoReflect.Descriptor instead.
+func (*PlanOffer) Descriptor() ([]byte, []int) {
+	return file_venue_v1_venue_proto_rawDescGZIP(), []int{12}
+}
+
+func (x *PlanOffer) GetPlanId() string {
+	if x != nil {
+		return x.PlanId
+	}
+	return ""
+}
+
+func (x *PlanOffer) GetLowestZonePrice() string {
+	if x != nil {
+		return x.LowestZonePrice
+	}
+	return ""
+}
+
+func (x *PlanOffer) GetSellsAtEventPrice() bool {
+	if x != nil {
+		return x.SellsAtEventPrice
+	}
+	return false
+}
+
+type ListPlanOffersResponse struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// Only active plans with at least one available place are returned.
+	Offers        []*PlanOffer `protobuf:"bytes,1,rep,name=offers,proto3" json:"offers,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ListPlanOffersResponse) Reset() {
+	*x = ListPlanOffersResponse{}
+	mi := &file_venue_v1_venue_proto_msgTypes[13]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ListPlanOffersResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ListPlanOffersResponse) ProtoMessage() {}
+
+func (x *ListPlanOffersResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_venue_v1_venue_proto_msgTypes[13]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ListPlanOffersResponse.ProtoReflect.Descriptor instead.
+func (*ListPlanOffersResponse) Descriptor() ([]byte, []int) {
+	return file_venue_v1_venue_proto_rawDescGZIP(), []int{13}
+}
+
+func (x *ListPlanOffersResponse) GetOffers() []*PlanOffer {
+	if x != nil {
+		return x.Offers
+	}
+	return nil
+}
+
 var File_venue_v1_venue_proto protoreflect.FileDescriptor
 
 const file_venue_v1_venue_proto_rawDesc = "" +
@@ -773,13 +923,22 @@ const file_venue_v1_venue_proto_rawDesc = "" +
 	"\x06status\x18\x03 \x01(\tR\x06status\x12'\n" +
 	"\x0fassignment_mode\x18\x04 \x01(\tR\x0eassignmentMode\x12!\n" +
 	"\fpricing_mode\x18\x05 \x01(\tR\vpricingMode\x12(\n" +
-	"\x10replaces_plan_id\x18\x06 \x01(\tR\x0ereplacesPlanId2\xb4\x04\n" +
+	"\x10replaces_plan_id\x18\x06 \x01(\tR\x0ereplacesPlanId\"2\n" +
+	"\x15ListPlanOffersRequest\x12\x19\n" +
+	"\bplan_ids\x18\x01 \x03(\tR\aplanIds\"\x81\x01\n" +
+	"\tPlanOffer\x12\x17\n" +
+	"\aplan_id\x18\x01 \x01(\tR\x06planId\x12*\n" +
+	"\x11lowest_zone_price\x18\x02 \x01(\tR\x0flowestZonePrice\x12/\n" +
+	"\x14sells_at_event_price\x18\x03 \x01(\bR\x11sellsAtEventPrice\"J\n" +
+	"\x16ListPlanOffersResponse\x120\n" +
+	"\x06offers\x18\x01 \x03(\v2\x18.acme.venue.v1.PlanOfferR\x06offers2\x93\x05\n" +
 	"\fVenueService\x12c\n" +
 	"\x10ReserveHeldSeats\x12&.acme.venue.v1.ReserveHeldSeatsRequest\x1a'.acme.venue.v1.ReserveHeldSeatsResponse\x12o\n" +
 	"\x14AutoAssignAndReserve\x12*.acme.venue.v1.AutoAssignAndReserveRequest\x1a+.acme.venue.v1.AutoAssignAndReserveResponse\x12u\n" +
 	"\x16ReleaseSeatReservation\x12,.acme.venue.v1.ReleaseSeatReservationRequest\x1a-.acme.venue.v1.ReleaseSeatReservationResponse\x12x\n" +
 	"\x17FinalizeSeatReservation\x12-.acme.venue.v1.FinalizeSeatReservationRequest\x1a..acme.venue.v1.FinalizeSeatReservationResponse\x12]\n" +
-	"\x0eGetSeatingPlan\x12$.acme.venue.v1.GetSeatingPlanRequest\x1a%.acme.venue.v1.GetSeatingPlanResponseB\xb3\x01\n" +
+	"\x0eGetSeatingPlan\x12$.acme.venue.v1.GetSeatingPlanRequest\x1a%.acme.venue.v1.GetSeatingPlanResponse\x12]\n" +
+	"\x0eListPlanOffers\x12$.acme.venue.v1.ListPlanOffersRequest\x1a%.acme.venue.v1.ListPlanOffersResponseB\xb3\x01\n" +
 	"\x11com.acme.venue.v1B\n" +
 	"VenueProtoP\x01Z<github.com/org/ticketing/libs/grpc-stubs/go/venue/v1;venuev1\xa2\x02\x03AVX\xaa\x02\rAcme.Venue.V1\xca\x02\rAcme\\Venue\\V1\xe2\x02\x19Acme\\Venue\\V1\\GPBMetadata\xea\x02\x0fAcme::Venue::V1b\x06proto3"
 
@@ -795,7 +954,7 @@ func file_venue_v1_venue_proto_rawDescGZIP() []byte {
 	return file_venue_v1_venue_proto_rawDescData
 }
 
-var file_venue_v1_venue_proto_msgTypes = make([]protoimpl.MessageInfo, 11)
+var file_venue_v1_venue_proto_msgTypes = make([]protoimpl.MessageInfo, 14)
 var file_venue_v1_venue_proto_goTypes = []any{
 	(*SeatDetail)(nil),                      // 0: acme.venue.v1.SeatDetail
 	(*ReserveHeldSeatsRequest)(nil),         // 1: acme.venue.v1.ReserveHeldSeatsRequest
@@ -808,28 +967,34 @@ var file_venue_v1_venue_proto_goTypes = []any{
 	(*FinalizeSeatReservationResponse)(nil), // 8: acme.venue.v1.FinalizeSeatReservationResponse
 	(*GetSeatingPlanRequest)(nil),           // 9: acme.venue.v1.GetSeatingPlanRequest
 	(*GetSeatingPlanResponse)(nil),          // 10: acme.venue.v1.GetSeatingPlanResponse
-	(*timestamppb.Timestamp)(nil),           // 11: google.protobuf.Timestamp
+	(*ListPlanOffersRequest)(nil),           // 11: acme.venue.v1.ListPlanOffersRequest
+	(*PlanOffer)(nil),                       // 12: acme.venue.v1.PlanOffer
+	(*ListPlanOffersResponse)(nil),          // 13: acme.venue.v1.ListPlanOffersResponse
+	(*timestamppb.Timestamp)(nil),           // 14: google.protobuf.Timestamp
 }
 var file_venue_v1_venue_proto_depIdxs = []int32{
-	11, // 0: acme.venue.v1.ReserveHeldSeatsRequest.expires_at:type_name -> google.protobuf.Timestamp
+	14, // 0: acme.venue.v1.ReserveHeldSeatsRequest.expires_at:type_name -> google.protobuf.Timestamp
 	0,  // 1: acme.venue.v1.ReserveHeldSeatsResponse.seats:type_name -> acme.venue.v1.SeatDetail
-	11, // 2: acme.venue.v1.AutoAssignAndReserveRequest.expires_at:type_name -> google.protobuf.Timestamp
+	14, // 2: acme.venue.v1.AutoAssignAndReserveRequest.expires_at:type_name -> google.protobuf.Timestamp
 	0,  // 3: acme.venue.v1.AutoAssignAndReserveResponse.seats:type_name -> acme.venue.v1.SeatDetail
-	1,  // 4: acme.venue.v1.VenueService.ReserveHeldSeats:input_type -> acme.venue.v1.ReserveHeldSeatsRequest
-	3,  // 5: acme.venue.v1.VenueService.AutoAssignAndReserve:input_type -> acme.venue.v1.AutoAssignAndReserveRequest
-	5,  // 6: acme.venue.v1.VenueService.ReleaseSeatReservation:input_type -> acme.venue.v1.ReleaseSeatReservationRequest
-	7,  // 7: acme.venue.v1.VenueService.FinalizeSeatReservation:input_type -> acme.venue.v1.FinalizeSeatReservationRequest
-	9,  // 8: acme.venue.v1.VenueService.GetSeatingPlan:input_type -> acme.venue.v1.GetSeatingPlanRequest
-	2,  // 9: acme.venue.v1.VenueService.ReserveHeldSeats:output_type -> acme.venue.v1.ReserveHeldSeatsResponse
-	4,  // 10: acme.venue.v1.VenueService.AutoAssignAndReserve:output_type -> acme.venue.v1.AutoAssignAndReserveResponse
-	6,  // 11: acme.venue.v1.VenueService.ReleaseSeatReservation:output_type -> acme.venue.v1.ReleaseSeatReservationResponse
-	8,  // 12: acme.venue.v1.VenueService.FinalizeSeatReservation:output_type -> acme.venue.v1.FinalizeSeatReservationResponse
-	10, // 13: acme.venue.v1.VenueService.GetSeatingPlan:output_type -> acme.venue.v1.GetSeatingPlanResponse
-	9,  // [9:14] is the sub-list for method output_type
-	4,  // [4:9] is the sub-list for method input_type
-	4,  // [4:4] is the sub-list for extension type_name
-	4,  // [4:4] is the sub-list for extension extendee
-	0,  // [0:4] is the sub-list for field type_name
+	12, // 4: acme.venue.v1.ListPlanOffersResponse.offers:type_name -> acme.venue.v1.PlanOffer
+	1,  // 5: acme.venue.v1.VenueService.ReserveHeldSeats:input_type -> acme.venue.v1.ReserveHeldSeatsRequest
+	3,  // 6: acme.venue.v1.VenueService.AutoAssignAndReserve:input_type -> acme.venue.v1.AutoAssignAndReserveRequest
+	5,  // 7: acme.venue.v1.VenueService.ReleaseSeatReservation:input_type -> acme.venue.v1.ReleaseSeatReservationRequest
+	7,  // 8: acme.venue.v1.VenueService.FinalizeSeatReservation:input_type -> acme.venue.v1.FinalizeSeatReservationRequest
+	9,  // 9: acme.venue.v1.VenueService.GetSeatingPlan:input_type -> acme.venue.v1.GetSeatingPlanRequest
+	11, // 10: acme.venue.v1.VenueService.ListPlanOffers:input_type -> acme.venue.v1.ListPlanOffersRequest
+	2,  // 11: acme.venue.v1.VenueService.ReserveHeldSeats:output_type -> acme.venue.v1.ReserveHeldSeatsResponse
+	4,  // 12: acme.venue.v1.VenueService.AutoAssignAndReserve:output_type -> acme.venue.v1.AutoAssignAndReserveResponse
+	6,  // 13: acme.venue.v1.VenueService.ReleaseSeatReservation:output_type -> acme.venue.v1.ReleaseSeatReservationResponse
+	8,  // 14: acme.venue.v1.VenueService.FinalizeSeatReservation:output_type -> acme.venue.v1.FinalizeSeatReservationResponse
+	10, // 15: acme.venue.v1.VenueService.GetSeatingPlan:output_type -> acme.venue.v1.GetSeatingPlanResponse
+	13, // 16: acme.venue.v1.VenueService.ListPlanOffers:output_type -> acme.venue.v1.ListPlanOffersResponse
+	11, // [11:17] is the sub-list for method output_type
+	5,  // [5:11] is the sub-list for method input_type
+	5,  // [5:5] is the sub-list for extension type_name
+	5,  // [5:5] is the sub-list for extension extendee
+	0,  // [0:5] is the sub-list for field type_name
 }
 
 func init() { file_venue_v1_venue_proto_init() }
@@ -843,7 +1008,7 @@ func file_venue_v1_venue_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_venue_v1_venue_proto_rawDesc), len(file_venue_v1_venue_proto_rawDesc)),
 			NumEnums:      0,
-			NumMessages:   11,
+			NumMessages:   14,
 			NumExtensions: 0,
 			NumServices:   1,
 		},
