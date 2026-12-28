@@ -167,6 +167,10 @@ func (r *queryResolver) TicketsConnection(ctx context.Context, filter *TicketFil
 		cursorIn = *after
 	}
 
+	if filter != nil && filter.Sort != nil {
+		return r.orderedConnection(ctx, filter, limit, cursorIn)
+	}
+
 	// OpenSearch refill loop: only when backend is configured and a search term is present.
 	useOpenSearch := r.Config != nil &&
 		r.Config.SearchBackend == "opensearch" &&

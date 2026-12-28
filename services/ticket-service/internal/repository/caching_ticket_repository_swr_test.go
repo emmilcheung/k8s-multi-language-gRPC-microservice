@@ -23,6 +23,7 @@ type swrSpyCache struct {
 	refreshes  int32
 	lockHeld   bool
 	listGets   int32
+	listWrites int32
 	releases   int32
 }
 
@@ -42,7 +43,10 @@ func (s *swrSpyCache) GetList(_ context.Context) ([]byte, error) {
 	atomic.AddInt32(&s.listGets, 1)
 	return nil, nil
 }
-func (s *swrSpyCache) SetList(_ context.Context, _ []byte) error          { return nil }
+func (s *swrSpyCache) SetList(_ context.Context, _ []byte) error {
+	atomic.AddInt32(&s.listWrites, 1)
+	return nil
+}
 func (s *swrSpyCache) InvalidateTicket(_ context.Context, _ string) error { return nil }
 func (s *swrSpyCache) InvalidateList(_ context.Context) error             { return nil }
 func (s *swrSpyCache) GetTicketSWR(_ context.Context, _ string) ([]byte, bool, error) {
@@ -148,6 +152,7 @@ func (f *findAllInner) FindAll(_ context.Context, _ PaginationParams) ([]*Ticket
 func TestCachingRepo_FindAll_FilteredQuery_BypassesCache(t *testing.T) {
 	min, max := 0.0, 25.0
 	cases := []PaginationParams{
+		{Sort: "DATE", Limit: 20}, {Sort: "PRICE", Limit: 20},
 		{MinPrice: &min},
 		{MaxPrice: &max},
 		{Category: "comedy"},
@@ -162,6 +167,7 @@ func TestCachingRepo_FindAll_FilteredQuery_BypassesCache(t *testing.T) {
 		_, err := repo.FindAll(context.Background(), p)
 		require.NoError(t, err)
 
+		assert.Zero(t, atomic.LoadInt32(&spy.listWrites))
 		assert.Equal(t, int32(0), atomic.LoadInt32(&spy.listGets),
 			"filtered query must not read the shared list cache: %+v", p)
 		assert.Equal(t, int32(1), atomic.LoadInt32(&inner.calls),

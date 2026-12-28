@@ -118,6 +118,7 @@ type updateTicketRequest struct {
 // WS8: Event is nullable to support legacy tickets without event metadata.
 // WS3: TicketType denormalizes assignment mode from linked seating plan.
 type ticketResponse struct {
+	Cursor        string `json:"cursor,omitempty"`
 	ID            string `json:"id"`
 	Title         string `json:"title"`
 	Price         string `json:"price"`
@@ -281,12 +282,17 @@ func (h *TicketHandler) Create(c echo.Context) error {
 // Query params:
 //   - limit: max results per page (1–100, default 20)
 //   - after: cursor — <createdAtUnixMilli>:<id> of the previous page’s last ticket
+//   - sort: date or price (returns a continuation cursor on each row)
 //   - search: title substring
 //   - available: boolean (true/false) — filter to show only available tickets (GA: sold < quota; SEATED: not fully booked)
 func (h *TicketHandler) List(c echo.Context) error {
 	var p repository.PaginationParams
 	p.After = c.QueryParam("after")
-	if p.After != "" {
+	p.Sort = strings.ToUpper(c.QueryParam("sort"))
+	if p.Sort != "" && p.Sort != "DATE" && p.Sort != "PRICE" {
+		return errorResponse(c, http.StatusBadRequest, "VALIDATION_FAILED", "invalid sort", nil)
+	}
+	if p.After != "" && p.Sort == "" {
 		if _, _, ok := repository.ParseCursor(p.After); !ok {
 			return errorResponse(c, http.StatusBadRequest, "VALIDATION_FAILED", "invalid list cursor", nil)
 		}
@@ -305,6 +311,22 @@ func (h *TicketHandler) List(c echo.Context) error {
 		p.AvailableOnly = rawAvailable == "true"
 	}
 
+	if p.Sort != "" {
+		rows, _, err := h.svc.OrderedTickets(c.Request().Context(), p)
+		if errors.Is(err, service.ErrCatalogCursor) {
+			return errorResponse(c, http.StatusBadRequest, "VALIDATION_FAILED", "invalid list cursor", nil)
+		}
+		if err != nil {
+			h.log.Error("order catalog", zap.Error(err))
+			return errorResponse(c, http.StatusServiceUnavailable, "UNAVAILABLE", "Could not order events", nil)
+		}
+		resp := make([]ticketResponse, len(rows))
+		for i, row := range rows {
+			resp[i] = toResponse(row.Ticket)
+			resp[i].Cursor = row.Cursor
+		}
+		return c.JSON(http.StatusOK, resp)
+	}
 	tickets, err := h.svc.ListTickets(c.Request().Context(), p)
 	if err != nil {
 		h.log.Error("list tickets failed", zap.Error(err))

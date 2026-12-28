@@ -28,12 +28,13 @@ type Hit struct {
 
 // QueryParams controls what the query matches and how it is paginated.
 type QueryParams struct {
-	Search   string
-	Category string
-	MinPrice *float64
-	MaxPrice *float64
-	Limit    int
-	After    string // "os:<score>:<id>" cursor; empty = first page
+	MembershipOnly bool // server ordering needs the complete set of IDs, never a partial shard result
+	Search         string
+	Category       string
+	MinPrice       *float64
+	MaxPrice       *float64
+	Limit          int
+	After          string // "os:<score>:<id>" cursor; empty = first page
 }
 
 // ParseCursor decodes the same sort pair used for search_after.
@@ -108,6 +109,10 @@ func (c *Client) Query(ctx context.Context, p QueryParams) ([]Hit, error) {
 		},
 	}
 
+	if p.MembershipOnly {
+		body["_source"] = false
+	}
+
 	// Apply search_after from an "os:<score>:<id>" cursor.
 	if score, id, ok := ParseCursor(p.After); ok {
 		body["search_after"] = []any{score, id}
@@ -128,6 +133,9 @@ func (c *Client) Query(ctx context.Context, p QueryParams) ([]Hit, error) {
 		})
 		if searchErr != nil {
 			return nil, searchErr
+		}
+		if p.MembershipOnly && (resp.Timeout || resp.Errors || resp.Shards.Failed > 0) {
+			return nil, fmt.Errorf("incomplete catalog search")
 		}
 		result := make([]Hit, len(resp.Hits.Hits))
 		for i, h := range resp.Hits.Hits {

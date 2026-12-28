@@ -166,7 +166,7 @@ func (r *CachingTicketRepository) FindAll(ctx context.Context, p PaginationParam
 	// single key, so filtered queries (search/category/price/available/type) must
 	// bypass it — otherwise a filtered request would read or poison the shared
 	// unfiltered list, yielding wrong or duplicated results in browse filtering.
-	useCache := p.After == "" && (p.Limit <= 0 || p.Limit == 20) &&
+	useCache := p.Sort == "" && p.MatchIDs == nil && p.After == "" && (p.Limit <= 0 || p.Limit == 20) &&
 		!p.AvailableOnly && p.Search == "" && p.Category == "" &&
 		p.MinPrice == nil && p.MaxPrice == nil && p.Seated == nil
 	if !useCache {

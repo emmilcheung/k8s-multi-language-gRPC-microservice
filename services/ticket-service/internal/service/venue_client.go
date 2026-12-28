@@ -16,7 +16,12 @@ import (
 
 const venueServiceReadTimeout = 5 * time.Second
 
+type offerClient interface {
+	ListPlanOffers(context.Context, *venuev1.ListPlanOffersRequest, ...grpc.CallOption) (*venuev1.ListPlanOffersResponse, error)
+}
+
 type resilientVenueClient struct {
+	offers  *gobreaker.CircuitBreaker[*venuev1.ListPlanOffersResponse]
 	client  SeatingPlanLookupClient
 	breaker *gobreaker.CircuitBreaker[*venuev1.GetSeatingPlanResponse]
 }
@@ -49,7 +54,11 @@ func NewResilientVenueClient(client SeatingPlanLookupClient, log *zap.Logger) Se
 		},
 	}
 
+	// Keep a missing offers RPC during rollout from tripping plan lookups.
+	offerSettings := settings
+	offerSettings.Name = "venue-offers"
 	return &resilientVenueClient{
+		offers:  gobreaker.NewCircuitBreaker[*venuev1.ListPlanOffersResponse](offerSettings),
 		client:  client,
 		breaker: gobreaker.NewCircuitBreaker[*venuev1.GetSeatingPlanResponse](settings),
 	}
@@ -110,4 +119,18 @@ func classifyVenueServiceError(err error) error {
 	default:
 		return err
 	}
+}
+
+func (c *resilientVenueClient) ListPlanOffers(ctx context.Context, req *venuev1.ListPlanOffersRequest, opts ...grpc.CallOption) (*venuev1.ListPlanOffersResponse, error) {
+	client, ok := c.client.(offerClient)
+	if !ok {
+		return nil, ErrVenueServiceUnavailable
+	}
+	ctx, cancel := context.WithTimeout(ctx, venueServiceReadTimeout)
+	defer cancel()
+	resp, err := c.offers.Execute(func() (*venuev1.ListPlanOffersResponse, error) { return client.ListPlanOffers(ctx, req, opts...) })
+	if err != nil {
+		return nil, classifyVenueServiceError(err)
+	}
+	return resp, nil
 }

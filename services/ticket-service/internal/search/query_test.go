@@ -183,3 +183,17 @@ func TestQuery_CursorParsing(t *testing.T) {
 		})
 	}
 }
+
+func TestOrderedSearchRejectsPartialHits(t *testing.T) {
+	for _, body := range []string{`{"timed_out":true,"hits":{"hits":[{"_id":"one"}]}}`, `{"_shards":{"failed":1},"hits":{"hits":[{"_id":"one"}]}}`} {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(body))
+		}))
+		c := newTestClient(t, srv.URL)
+		hits, err := c.Query(t.Context(), QueryParams{Search: "show", MembershipOnly: true})
+		srv.Close()
+		require.ErrorContains(t, err, "incomplete catalog search")
+		require.Empty(t, hits)
+	}
+}

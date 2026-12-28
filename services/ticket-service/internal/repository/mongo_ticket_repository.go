@@ -317,14 +317,18 @@ const (
 // Seated filters by ticket type: true keeps seated tickets (manual or auto
 // assignment), false keeps the rest, nil keeps everything.
 type PaginationParams struct {
-	After         string   // compound cursor "<unixMilli>:<id>"; empty = start from beginning
-	Limit         int      // max results per page
-	AvailableOnly bool     // if true, filter out sold-out tickets
-	Search        string   // case-insensitive title search
-	Category      string   // event category filter
-	MinPrice      *float64 // minimum price in dollars
-	MaxPrice      *float64 // maximum price in dollars
-	Seated        *bool    // ticket type filter
+	Sort              string
+	SortValue, SortID string
+	MatchIDs          []string // nil for MongoDB matching
+	LinkedOnly        bool     // price sort separately merges these live offers
+	After             string   // compound cursor "<unixMilli>:<id>"; empty = start from beginning
+	Limit             int      // max results per page
+	AvailableOnly     bool     // if true, filter out sold-out tickets
+	Search            string   // case-insensitive title search
+	Category          string   // event category filter
+	MinPrice          *float64 // minimum price in dollars
+	MaxPrice          *float64 // maximum price in dollars
+	Seated            *bool    // ticket type filter
 }
 
 // TicketRepository defines the storage interface.
@@ -629,6 +633,7 @@ func ensureReservationCollectionSchema(ctx context.Context, db *mongo.Database, 
 
 func ensureIndexes(ctx context.Context, coll *mongo.Collection) error {
 	_, err := coll.Indexes().CreateMany(ctx, []mongo.IndexModel{
+		{Keys: bson.D{{Key: "event.starts_at", Value: 1}, {Key: "_id", Value: 1}}, Options: options.Index().SetName("idx_catalog_date")},
 		{
 			Keys:    bson.D{{Key: "_id", Value: 1}},
 			Options: options.Index().SetName("idx_id_asc"),
@@ -863,7 +868,10 @@ func (r *MongoTicketRepository) FindAll(ctx context.Context, p PaginationParams)
 	limit = min(limit, maxFindLimit)
 
 	filter := bson.M{}
-	if p.After != "" {
+	if p.MatchIDs != nil {
+		filter["_id"] = bson.M{"$in": p.MatchIDs}
+	}
+	if p.After != "" && p.Sort == "" {
 		if ms, id, ok := parseCursor(p.After); ok {
 			cursorTime := time.UnixMilli(ms).UTC()
 			filter = bson.M{"$or": bson.A{
@@ -903,12 +911,17 @@ func (r *MongoTicketRepository) FindAll(ctx context.Context, p PaginationParams)
 	// For GA tickets: sold < quota (has remaining inventory).
 	// For SEATED tickets: seatingPlanId must be non-empty (availability managed by venue-service).
 	if p.AvailableOnly {
+		var plan any = "$seatingPlanId"
+		// Hydrated OpenSearch matches use the same availability rule as relevance.
+		if p.MatchIDs != nil {
+			plan = bson.M{"$ifNull": bson.A{"$seatingPlanId", ""}}
+		}
 		exprConditions = append(exprConditions, bson.M{
 			"$or": bson.A{
 				// GA tickets: must have sold < quota (available inventory)
 				bson.M{"$lt": bson.A{"$sold", "$quota"}},
 				// SEATED tickets: must have a seatingPlanId (availability managed by venue-service)
-				bson.M{"$ne": bson.A{"$seatingPlanId", ""}},
+				bson.M{"$ne": bson.A{plan, ""}},
 			},
 		})
 	}
@@ -935,6 +948,9 @@ func (r *MongoTicketRepository) FindAll(ctx context.Context, p PaginationParams)
 		filter["$expr"] = bson.M{"$and": exprConditions}
 	}
 
+	if p.Sort != "" {
+		return r.sortedTickets(ctx, filter, p, limit)
+	}
 	opts := options.Find().
 		SetSort(bson.D{{Key: "createdAt", Value: -1}, {Key: "_id", Value: -1}}).
 		SetLimit(int64(limit))
