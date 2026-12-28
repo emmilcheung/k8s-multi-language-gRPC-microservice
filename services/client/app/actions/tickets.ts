@@ -43,7 +43,8 @@ async function availablePlanTicket(ticket: Ticket, planId: string): Promise<Tick
   if (plan.status !== "active") return null;
 
   if (plan.assignmentMode === "auto" && plan.sections?.some(s => s.type === "ga")) {
-    const { seatingPlan } = await executeQuery(ZoneBalancesDocument, { id: planId });
+    const balances = await executeQuery(ZoneBalancesDocument, { id: planId }).catch(() => null);
+    const seatingPlan = balances?.seatingPlan;
     if (seatingPlan?.status !== "ACTIVE") return null;
     const selling = seatingPlan.sections.filter(s => s.availableSeats > 0);
     if (!selling.length) return null;
@@ -266,7 +267,9 @@ export async function createTicket(
   } else if (ticketType.startsWith("SEATED")) {
     // For seated tickets, quota is 0 (managed by venue-service)
     reqBody.quota = 0;
-    if (maxPerUser !== undefined) reqBody.maxPerUser = maxPerUser;
+    // Seated-only forms use one value for both limits. Standing forms omit the order size.
+    const buyerLimit = maxPerUser ?? maxSeatsPerOrder;
+    if (buyerLimit !== undefined) reqBody.maxPerUser = buyerLimit;
   }
 
   const gqlTicketType = ticketType.startsWith("SEATED") ? "SEATED" : "GENERAL_ADMISSION";

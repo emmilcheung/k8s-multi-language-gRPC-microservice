@@ -139,6 +139,41 @@ describe("ticket server actions", () => {
     expect(redirectMock).toHaveBeenCalledWith("/tickets/ticket-1");
   });
 
+  it.each(["SEATED_MANUAL", "SEATED_AUTO"])("preserves the seated buyer limit for %s", async mode => {
+    const form = seatedTicketForm("Show", "20", "11111111-1111-1111-1111-111111111111", mode);
+    form.set("maxSeatsPerOrder", "4");
+    executeMutationMock.mockResolvedValueOnce({ createTicket: { id: "t" } })
+      .mockResolvedValueOnce({ createSeatingPlan: { id: "p" } })
+      .mockResolvedValueOnce({ updateTicket: { id: "t" } })
+      .mockResolvedValueOnce({ updateAttendancePolicy: {} });
+
+    await createTicket({}, form);
+
+    expect(executeMutationMock.mock.calls[0][1].input.maxPerUser).toBe(4);
+    expect(executeMutationMock.mock.calls[1][1].input.maxSeatsPerOrder).toBe(4);
+  });
+
+  it("hides only the event whose zone balances failed", async () => {
+    executeQueryMock.mockResolvedValueOnce({ ticketsConnection: {
+      edges: [
+        { node: { id: "broken", price: 0, seatingPlan: { id: "plan" } } },
+        { node: { id: "visible", price: 12, seatingPlan: null } },
+      ],
+      pageInfo: { hasNextPage: true, endCursor: "next" },
+    } }).mockRejectedValueOnce(new Error("Balances unavailable"));
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue({
+      ok: true,
+      json: async () => ({ status: "active", assignmentMode: "auto", sections: [{ type: "ga" }] }),
+    }));
+    try {
+      const page = await fetchTicketPageViaGraphQL(null);
+      expect(page).toMatchObject({ tickets: [{ id: "visible" }], cursor: "next", hasMore: true });
+      expect(serverApiMock).not.toHaveBeenCalled();
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
   it("keeps the GA cap independent of the automatic plan order size", async () => {
     const form = seatedTicketForm("Gig", "12.50", "11111111-1111-1111-1111-111111111111", "SEATED_AUTO");
     form.set("maxPerUser", "3");
@@ -257,6 +292,7 @@ describe("ticket server actions", () => {
       seatedTicketForm("Concert", "12.50", "11111111-1111-1111-1111-111111111111", "SEATED_AUTO")
     );
 
+    expect(executeMutationMock.mock.calls[0][1].input).not.toHaveProperty("maxPerUser");
     expect(executeMutationMock.mock.calls[0]?.[1]).toMatchObject({
       input: { title: "Concert", price: 1250, quota: 0, ticketType: "SEATED" },
     });
