@@ -22,6 +22,9 @@ import (
 	venuev1 "github.com/org/ticketing/libs/grpc-stubs/go/venue/v1"
 	"github.com/stretchr/testify/require"
 	tcmongo "github.com/testcontainers/testcontainers-go/modules/mongodb"
+	"go.mongodb.org/mongo-driver/v2/bson"
+	"go.mongodb.org/mongo-driver/v2/mongo"
+	"go.mongodb.org/mongo-driver/v2/mongo/options"
 	"go.uber.org/zap"
 	"google.golang.org/grpc"
 )
@@ -165,4 +168,97 @@ func TestCatalogOrder(t *testing.T) {
 	}
 	_, _, err = svc.OrderedTickets(ctx, p)
 	require.ErrorIs(t, err, service.ErrCatalogLimit)
+}
+
+// One unreadable stored value may cost its own event a place in price order,
+// never the whole page.
+func TestCatalogOrder_ShouldKeepThePage_WhenOneRecordIsBad(t *testing.T) {
+	ctx := context.Background()
+	container, err := tcmongo.Run(ctx, "mongo:7")
+	require.NoError(t, err)
+	defer func() { _ = container.Terminate(ctx) }()
+	uri, err := container.ConnectionString(ctx)
+	require.NoError(t, err)
+	repo, err := repository.NewMongoTicketRepository(ctx, uri, dbName(t.Name()))
+	require.NoError(t, err)
+	defer func() { _ = repo.Close(ctx) }()
+	venue := &catalogVenue{}
+	svc := service.NewTicketService(repo, nil, zap.NewNop(), service.NewResilientVenueClient(venue, zap.NewNop()), nil)
+	add := func(t *testing.T, title, id, price, plan string, event *repository.TicketEvent) {
+		t.Helper()
+		require.NoError(t, repo.Create(ctx, &repository.Ticket{ID: id, Title: title, Price: price, SeatingPlanID: plan, UserID: "seller", Event: event}))
+	}
+	walk := func(t *testing.T, p repository.PaginationParams) []string {
+		t.Helper()
+		p.Limit = 1
+		var got []string
+		for range 50 {
+			rows, more, err := svc.OrderedTickets(ctx, p)
+			require.NoError(t, err)
+			for _, row := range rows {
+				got = append(got, row.Ticket.ID)
+			}
+			if !more {
+				return got
+			}
+			p.After = rows[len(rows)-1].Cursor
+		}
+		t.Fatalf("walk did not end: %v", got)
+		return nil
+	}
+
+	t.Run("unreadable price", func(t *testing.T) {
+		for i, price := range []string{"-5.00", "90000000000000000.00", "1.23456", "abc", "10\n"} {
+			add(t, "prices", fmt.Sprintf("bad%d", i), price, "", nil)
+		}
+		add(t, "prices", "ok1", "10", "", nil)
+		add(t, "prices", "ok2", "12", "", nil)
+		add(t, "prices", "zone1", "0", "good", nil)
+		add(t, "prices", "zone2", "0", "broken", nil)
+		add(t, "prices", "zone3", "-5.00", "base", nil)
+		venue.offers = []*venuev1.PlanOffer{{PlanId: "good", LowestZonePrice: "11.00"}, {PlanId: "broken"}, {PlanId: "base", LowestZonePrice: "9.00", SellsAtEventPrice: true}}
+		require.Equal(t, []string{"ok1", "zone1", "ok2"}, walk(t, repository.PaginationParams{Sort: "PRICE", Search: "prices"}))
+		low, high := 6.0, 100.0
+		for _, p := range []repository.PaginationParams{{MaxPrice: &high}, {MinPrice: &low}} {
+			p.Search = "prices"
+			list, err := repo.FindAll(ctx, p)
+			require.NoError(t, err)
+			var ids []string
+			for _, ticket := range list {
+				ids = append(ids, ticket.ID)
+			}
+			require.Contains(t, ids, "ok1")
+			require.NotContains(t, ids, "bad3", "an unreadable price is inside no price range")
+		}
+	})
+
+	t.Run("price limit with cents", func(t *testing.T) {
+		for i := range 3 {
+			add(t, "cents", fmt.Sprintf("c%d", i), "19.99", "", nil)
+		}
+		add(t, "cents", "c3", "0", "cents", nil)
+		add(t, "cents", "c4", "20", "", nil)
+		venue.offers = []*venuev1.PlanOffer{{PlanId: "cents", LowestZonePrice: "19.99"}}
+		bound := 19.99
+		require.Equal(t, []string{"c0", "c1", "c2", "c3"}, walk(t, repository.PaginationParams{Sort: "PRICE", Search: "cents", MinPrice: &bound, MaxPrice: &bound}))
+	})
+
+	t.Run("event without a stored start", func(t *testing.T) {
+		start := time.Now().Add(48 * time.Hour)
+		add(t, "starts", "s1", "10", "", &repository.TicketEvent{StartsAt: start})
+		add(t, "starts", "s2", "10", "", &repository.TicketEvent{StartsAt: start})
+		add(t, "starts", "s3", "10", "", &repository.TicketEvent{})
+		add(t, "starts", "s4", "10", "", nil)
+		db, err := mongo.Connect(options.Client().ApplyURI(uri))
+		require.NoError(t, err)
+		defer func() { _ = db.Disconnect(ctx) }()
+		res, err := db.Database(dbName("TestCatalogOrder_ShouldKeepThePage_WhenOneRecordIsBad")).Collection("tickets").
+			UpdateOne(ctx, bson.M{"_id": "s2"}, bson.M{"$set": bson.M{"event.starts_at": nil}})
+		require.NoError(t, err)
+		require.EqualValues(t, 1, res.ModifiedCount)
+		require.Equal(t, []string{"s1", "s2", "s3", "s4"}, walk(t, repository.PaginationParams{Sort: "DATE", Search: "starts", CatalogAt: time.Now()}))
+		undated, err := repo.FindByID(ctx, "s2")
+		require.NoError(t, err)
+		require.True(t, undated.InCatalogAt(time.Now()), "relevance search must agree with the ordered list")
+	})
 }

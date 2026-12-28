@@ -13,6 +13,7 @@ import (
 	"github.com/acme/ticket-service/internal/repository"
 	"github.com/acme/ticket-service/internal/search"
 	venuev1 "github.com/org/ticketing/libs/grpc-stubs/go/venue/v1"
+	"go.uber.org/zap"
 )
 
 const maxOrderedHits = 1000
@@ -91,7 +92,7 @@ func (s *TicketService) OrderedTickets(ctx context.Context, p repository.Paginat
 	if p.Sort == "DATE" {
 		for _, t := range tickets {
 			value := "-"
-			if t.Event != nil {
+			if t.Event != nil && !t.Event.StartsAt.IsZero() {
 				value = strconv.FormatInt(t.Event.StartsAt.UnixMilli(), 10)
 			}
 			rows = append(rows, CatalogRow{Ticket: t, Cursor: key + value + ":" + t.ID})
@@ -115,6 +116,27 @@ func catalogAmount(raw string) (*big.Rat, error) {
 	}
 	n, _ := new(big.Rat).SetString(raw)
 	return n, nil
+}
+
+// lowestOffer picks the lowest price on sale: a section price, or the ticket price
+// when a section without its own price is open.
+func lowestOffer(o *venuev1.PlanOffer, ticketPrice string) (string, error) {
+	price := o.LowestZonePrice
+	if !o.SellsAtEventPrice {
+		return price, nil
+	}
+	base, err := catalogAmount(ticketPrice)
+	if err != nil || price == "" {
+		return ticketPrice, err
+	}
+	zone, err := catalogAmount(price)
+	if err != nil {
+		return "", err
+	}
+	if base.Cmp(zone) < 0 {
+		price = ticketPrice
+	}
+	return price, nil
 }
 
 func (s *TicketService) priceRows(ctx context.Context, p repository.PaginationParams, prefix string, plain []*repository.Ticket) ([]CatalogRow, error) {
@@ -156,36 +178,26 @@ func (s *TicketService) priceRows(ctx context.Context, p repository.PaginationPa
 	}
 	rows := make([]CatalogRow, 0, len(plain)+len(linked))
 	for _, t := range append(plain, linked...) {
-		price := t.Price
+		price, err := t.Price, error(nil)
 		if t.SeatingPlanID != "" {
 			o := offers[t.SeatingPlanID]
 			if o == nil {
 				continue
 			}
-			price = o.LowestZonePrice
-			if o.SellsAtEventPrice {
-				base, err := catalogAmount(t.Price)
-				if err != nil {
-					return nil, err
-				}
-				if price == "" {
-					price = t.Price
-				} else {
-					zone, err := catalogAmount(price)
-					if err != nil {
-						return nil, err
-					}
-					if base.Cmp(zone) < 0 {
-						price = t.Price
-					}
-				}
-			}
+			price, err = lowestOffer(o, t.Price)
 		}
-		value, err := catalogAmount(price)
+		var value *big.Rat
+		if err == nil {
+			value, err = catalogAmount(price)
+		}
 		if err != nil {
-			return nil, err
+			// One bad record loses its own place, not the whole order.
+			s.log.Warn("leaving a ticket out of price order", zap.String("ticketId", t.ID), zap.Error(err))
+			continue
 		}
-		if (p.MinPrice != nil && value.Cmp(new(big.Rat).SetFloat64(*p.MinPrice)) < 0) || (p.MaxPrice != nil && value.Cmp(new(big.Rat).SetFloat64(*p.MaxPrice)) > 0) {
+		// Limits arrive as floats, so round the price the same way: 19.99 is within 19.99.
+		amount, _ := value.Float64()
+		if (p.MinPrice != nil && amount < *p.MinPrice) || (p.MaxPrice != nil && amount > *p.MaxPrice) {
 			continue
 		}
 		if after != nil && (value.Cmp(after) < 0 || (value.Cmp(after) == 0 && t.ID <= p.SortID)) {

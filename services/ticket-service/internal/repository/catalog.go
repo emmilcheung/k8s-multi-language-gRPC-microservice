@@ -14,9 +14,16 @@ import (
 const MaxCatalogPlans = 500
 const CatalogGrace = 12 * time.Hour
 
+// PricePattern is the stored price format. MongoDB and Go both read it: \z, unlike
+// $, does not let a trailing newline through in MongoDB.
+const PricePattern = `^[0-9]{1,15}(\.[0-9]{1,4})?\z`
+
+// noStart is how an event stored without a start decodes, so both mean undated.
+var noStart = time.Time{}
+
 // InCatalogAt mirrors the Mongo predicate for hydrated relevance hits.
 func (t *Ticket) InCatalogAt(now time.Time) bool {
-	return now.IsZero() || t.Event == nil || t.Event.StartsAt.After(now.Add(-CatalogGrace)) ||
+	return now.IsZero() || t.Event == nil || t.Event.StartsAt.IsZero() || t.Event.StartsAt.After(now.Add(-CatalogGrace)) ||
 		(t.Event.EndsAt != nil && t.Event.EndsAt.After(now))
 }
 
@@ -44,7 +51,7 @@ func (r *MongoTicketRepository) sortedTickets(ctx context.Context, filter bson.M
 		var rows []*Ticket
 		const start = "event.starts_at"
 		if p.SortValue != "-" {
-			dated := bson.M{start: bson.M{"$type": "date"}}
+			dated := bson.M{start: bson.M{"$type": "date", "$ne": noStart}}
 			if p.SortValue != "" {
 				ms, err := strconv.ParseInt(p.SortValue, 10, 64)
 				if err != nil {
@@ -52,7 +59,7 @@ func (r *MongoTicketRepository) sortedTickets(ctx context.Context, filter bson.M
 				}
 				at := time.UnixMilli(ms).UTC()
 				dated = afterKey(start, at, p.SortID)
-				dated[start] = bson.M{"$gte": at}
+				dated[start] = bson.M{"$gte": at, "$ne": noStart}
 			}
 			var err error
 			rows, err = find(dated, bson.D{{Key: start, Value: 1}, {Key: "_id", Value: 1}}, n)
@@ -60,7 +67,7 @@ func (r *MongoTicketRepository) sortedTickets(ctx context.Context, filter bson.M
 				return rows, err
 			}
 		}
-		undated := bson.M{start: nil}
+		undated := bson.M{start: bson.M{"$in": bson.A{nil, noStart}}}
 		if p.SortValue == "-" {
 			undated["_id"] = bson.M{"$gt": p.SortID}
 		}
@@ -71,8 +78,10 @@ func (r *MongoTicketRepository) sortedTickets(ctx context.Context, filter bson.M
 			return find(bson.M{"seatingPlanId": bson.M{"$nin": bson.A{nil, ""}}}, byID, MaxCatalogPlans+1)
 		}
 		filter["seatingPlanId"] = bson.M{"$in": bson.A{nil, ""}}
+		// Leave out a price that cannot be read here, before the limit, so that one bad
+		// record neither fails the query nor shortens a page.
 		pipeline := mongo.Pipeline{
-			{{Key: "$match", Value: filter}},
+			{{Key: "$match", Value: bson.M{"$and": bson.A{filter, bson.M{"price": bson.M{"$regex": PricePattern}}}}}},
 			{{Key: "$addFields", Value: bson.M{"amount": bson.M{"$toDecimal": "$price"}}}},
 		}
 		if p.SortValue != "" {

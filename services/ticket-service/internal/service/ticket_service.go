@@ -230,7 +230,7 @@ func (s *TicketService) ListTickets(ctx context.Context, p repository.Pagination
 
 var ErrSeatedPriceLocked = errors.New("the ticket price cannot change after sales open; add a zone with its own price")
 
-var decimalPriceRE = regexp.MustCompile(`^\d{1,15}(\.\d{1,4})?$`)
+var decimalPriceRE = regexp.MustCompile(repository.PricePattern)
 
 // ValidPrice checks the decimal format accepted by the ticket API.
 func ValidPrice(raw string) bool {

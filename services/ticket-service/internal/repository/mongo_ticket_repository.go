@@ -884,7 +884,7 @@ func (r *MongoTicketRepository) FindAll(ctx context.Context, p PaginationParams)
 
 	if !p.CatalogAt.IsZero() {
 		filter["$and"] = bson.A{bson.M{"$or": bson.A{
-			bson.M{"event.starts_at": nil},
+			bson.M{"event.starts_at": bson.M{"$in": bson.A{nil, noStart}}},
 			bson.M{"event.starts_at": bson.M{"$gt": p.CatalogAt.Add(-CatalogGrace)}},
 			bson.M{"event.ends_at": bson.M{"$gt": p.CatalogAt}},
 		}}}
@@ -938,7 +938,8 @@ func (r *MongoTicketRepository) FindAll(ctx context.Context, p PaginationParams)
 	// Linked plans can store zero or an old price after switching to section
 	// pricing. The catalog applies the bounds to the live offer for those plans.
 	var bounds bson.A
-	price := bson.M{"$toDouble": "$price"}
+	// A price that cannot be read is inside no range.
+	price := bson.M{"$convert": bson.M{"input": "$price", "to": "double", "onError": nil}}
 	if p.MinPrice != nil {
 		bounds = append(bounds, bson.M{"$gte": bson.A{price, *p.MinPrice}})
 	}
@@ -946,6 +947,7 @@ func (r *MongoTicketRepository) FindAll(ctx context.Context, p PaginationParams)
 		bounds = append(bounds, bson.M{"$lte": bson.A{price, *p.MaxPrice}})
 	}
 	if len(bounds) > 0 {
+		bounds = append(bounds, bson.M{"$ne": bson.A{price, nil}})
 		exprConditions = append(exprConditions, bson.M{"$or": bson.A{
 			bson.M{"$and": bounds},
 			bson.M{"$ne": bson.A{bson.M{"$ifNull": bson.A{"$seatingPlanId", ""}}, ""}},
