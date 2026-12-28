@@ -119,6 +119,7 @@ export default async function HomePage({ searchParams }: HomePageProps = {}) {
   };
 
   const firstPage = await fetchTicketPageViaGraphQL(after, ticketFilter).catch(() => ({
+    failed: true,
     tickets: [],
     cursor: null,
     hasMore: false,
@@ -298,7 +299,7 @@ export default async function HomePage({ searchParams }: HomePageProps = {}) {
           <div className="flex items-center justify-between">
             <div className="flex items-center gap-3">
               <h3 className="text-sm font-semibold text-ink">
-                {gridTickets.length} events
+                {firstPage.failed ? "Events" : `${gridTickets.length} events`}
               </h3>
             </div>
             <div className="flex items-center gap-2">
@@ -334,7 +335,13 @@ export default async function HomePage({ searchParams }: HomePageProps = {}) {
           </div>
 
           {/* Grid of events */}
-          {gridTickets.length > 0 ? (
+          {firstPage.failed ? (
+            <div role="alert" className="py-16 text-center">
+              <p>We couldn’t load this page of events.</p>
+              <a className="underline" href={buildHref({ after })}>Retry</a>
+              {after && <Link className="ml-4 underline" href={buildHref({ after: null })}>Start over</Link>}
+            </div>
+          ) : gridTickets.length > 0 ? (
             <div className={cn("gap-4", view === "grid" ? "grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3" : "flex flex-col")}>
               {gridTickets.map((ticket) => {
                 const date = ticket.event?.startsAt

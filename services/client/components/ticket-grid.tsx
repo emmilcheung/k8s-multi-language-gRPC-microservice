@@ -23,6 +23,7 @@ export function TicketGrid({
   const [tickets, setTickets] = useState<Ticket[]>(initialTickets);
   const [cursor, setCursor] = useState<string | null>(initialCursor);
   const [hasMore, setHasMore] = useState(initialHasMore);
+  const [failed, setFailed] = useState(false);
   const [isPending, startTransition] = useTransition();
 
   const available = tickets;
@@ -31,6 +32,8 @@ export function TicketGrid({
     if (!cursor || isPending) return;
     startTransition(async () => {
       const page = await fetchTicketPageViaGraphQL(cursor);
+      setFailed(Boolean(page.failed));
+      if (page.failed) return;
       setTickets((prev) => [...prev, ...page.tickets]);
       setCursor(page.cursor);
       setHasMore(page.hasMore);
@@ -85,7 +88,7 @@ export function TicketGrid({
               </>
             ) : (
               <>
-                Load more
+                {failed ? "Loading failed. Retry" : "Load more"}
                 <ArrowRight className="size-3.5" />
               </>
             )}

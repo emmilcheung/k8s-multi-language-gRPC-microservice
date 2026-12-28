@@ -174,6 +174,16 @@ func (r *queryResolver) TicketsConnection(ctx context.Context, filter *TicketFil
 		filter.Search != nil &&
 		*filter.Search != ""
 
+	// Continuations must keep the initial sort order, even after recovery.
+	if cursorIn != "" {
+		if _, _, ok := repository.ParseCursor(cursorIn); ok {
+			return r.ticketsConnectionMongo(ctx, filter, limit, cursorIn)
+		}
+		if _, _, ok := search.ParseCursor(cursorIn); !ok || !useOpenSearch {
+			return nil, errors.New("cannot continue this search cursor")
+		}
+	}
+
 	if useOpenSearch {
 		// Observe total OpenSearch path latency (includes all refill iterations).
 		var osT0 time.Time
@@ -218,6 +228,9 @@ func (r *queryResolver) TicketsConnection(ctx context.Context, filter *TicketFil
 			results, batchNextCursor, ex, err := r.TicketService.SearchTickets(ctx, params, afterCursor)
 			exhausted = ex
 			if err != nil {
+				if cursorIn != "" {
+					return nil, fmt.Errorf("continue ranked search: %w", err)
+				}
 				log := r.Log
 				if log == nil {
 					log = zap.NewNop()

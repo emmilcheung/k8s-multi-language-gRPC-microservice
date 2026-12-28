@@ -27,13 +27,21 @@ const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
 
 export interface TicketPage {
   tickets: Ticket[];
-  /** ID of the last ticket in this page; pass as `after` to fetch the next page. */
+  /** Opaque continuation in the original backend’s sort order. */
   cursor: string | null;
-  /** True when fewer than `limit` results were returned — no more pages exist. */
+  failed?: boolean;
   hasMore: boolean;
 }
 
 const PAGE_SIZE = 20;
+
+const failedPage: TicketPage = { tickets: [], cursor: null, hasMore: false, failed: true };
+
+function cursorKind(cursor: string) {
+  if (/^\d+:[^:]+$/.test(cursor) && Number.isSafeInteger(Number(cursor.split(":")[0]))) return "mongo";
+  if (/^os:\d+(?:\.\d+)?:[^:]+$/.test(cursor) && Number.isFinite(Number(cursor.split(":")[1]))) return "ranked";
+  return null;
+}
 
 const listingPlan = z.object({
   status: z.literal("active"),
@@ -76,6 +84,9 @@ async function availablePlanTicket(ticket: Ticket, planId: string): Promise<Tick
  * exposing the internal API URL or auth cookie logic to the browser.
  */
 export async function fetchTicketPageViaGraphQL(after: string | null, filter?: TicketFilter): Promise<TicketPage> {
+  const ordering = after ? cursorKind(after) : null;
+  if (after && (!ordering || (ordering === "ranked" && !filter?.search))) return failedPage;
+
   const applySeatedVisibility = async (tickets: Ticket[]): Promise<Ticket[]> => {
     const visible = await Promise.all(
       tickets.map(async (ticket) => {
@@ -103,8 +114,13 @@ export async function fetchTicketPageViaGraphQL(after: string | null, filter?: T
       { cookie: cookieHeader }
     );
 
-    if (!data.ticketsConnection) {
-      return { tickets: [], cursor: null, hasMore: false };
+    if (!data.ticketsConnection) throw new Error("Missing catalog page");
+    const { endCursor, hasNextPage } = data.ticketsConnection.pageInfo;
+    // Older resolvers can silently return page one in a different sort order.
+    const nextOrdering = endCursor ? cursorKind(endCursor) : null;
+    if ((hasNextPage && !endCursor) ||
+        (endCursor && (!nextOrdering || endCursor === after || (ordering && ordering !== nextOrdering)))) {
+      throw new Error("Invalid catalog continuation");
     }
 
     const gqlTickets = data.ticketsConnection.edges.map((edge) => ({
@@ -124,10 +140,11 @@ export async function fetchTicketPageViaGraphQL(after: string | null, filter?: T
     const visibleTickets = await applySeatedVisibility(gqlTickets as unknown as Ticket[]);
     return {
       tickets: visibleTickets as unknown as Ticket[],
-      cursor: data.ticketsConnection.pageInfo.endCursor ?? null,
-      hasMore: data.ticketsConnection.pageInfo.hasNextPage,
+      cursor: endCursor ?? null,
+      hasMore: hasNextPage,
     };
   } catch {
+    if (ordering === "ranked") return failedPage;
     try {
       const params = new URLSearchParams({ limit: String(PAGE_SIZE), available: "true" });
       if (after) params.set("after", after);
@@ -135,14 +152,15 @@ export async function fetchTicketPageViaGraphQL(after: string | null, filter?: T
       const restTickets = await serverApi<Ticket[]>(`/api/tickets?${params.toString()}`);
       const visibleTickets = await applySeatedVisibility(restTickets);
       const last = restTickets.at(-1);
+      const cursor = last?.createdAt ? `${Date.parse(last.createdAt)}:${last.id}` : last?.id ?? null;
+      if (restTickets.length === PAGE_SIZE && (!cursor || cursorKind(cursor) !== "mongo" || cursor === after)) return failedPage;
       return {
         tickets: visibleTickets,
-        cursor: last?.createdAt ? `${Date.parse(last.createdAt)}:${last.id}` : last?.id ?? null,
+        cursor,
         hasMore: restTickets.length === PAGE_SIZE,
       };
     } catch {
-      // Non-fatal: return empty page so the UI degrades gracefully.
-      return { tickets: [], cursor: null, hasMore: false };
+      return failedPage;
     }
   }
 }

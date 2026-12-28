@@ -34,7 +34,7 @@ func parseCursor(after string) (ms int64, id string, ok bool) {
 // OpenSearch cursors.
 func ParseCursor(after string) (ms int64, id string, ok bool) {
 	idx := strings.IndexByte(after, ':')
-	if idx < 1 {
+	if idx < 1 || idx == len(after)-1 || strings.Contains(after[idx+1:], ":") {
 		return 0, "", false
 	}
 	ms, err := strconv.ParseInt(after[:idx], 10, 64)

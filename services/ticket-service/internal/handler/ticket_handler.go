@@ -286,6 +286,11 @@ func (h *TicketHandler) Create(c echo.Context) error {
 func (h *TicketHandler) List(c echo.Context) error {
 	var p repository.PaginationParams
 	p.After = c.QueryParam("after")
+	if p.After != "" {
+		if _, _, ok := repository.ParseCursor(p.After); !ok {
+			return errorResponse(c, http.StatusBadRequest, "VALIDATION_FAILED", "invalid list cursor", nil)
+		}
+	}
 	p.Search = c.QueryParam("search")
 	if rawLimit := c.QueryParam("limit"); rawLimit != "" {
 		n, err := strconv.Atoi(rawLimit)

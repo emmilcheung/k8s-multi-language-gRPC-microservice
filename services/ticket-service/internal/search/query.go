@@ -36,6 +36,17 @@ type QueryParams struct {
 	After    string // "os:<score>:<id>" cursor; empty = first page
 }
 
+// ParseCursor decodes the same sort pair used for search_after.
+func ParseCursor(cursor string) (float64, string, bool) {
+	raw, ranked := strings.CutPrefix(cursor, "os:")
+	value, id, found := strings.Cut(raw, ":")
+	if !ranked || !found || id == "" || strings.Contains(id, ":") {
+		return 0, "", false
+	}
+	score, err := strconv.ParseFloat(value, 64)
+	return score, id, err == nil && !math.IsNaN(score) && !math.IsInf(score, 0)
+}
+
 // Query executes a best_fields multi_match search against the index and returns
 // the ranked hits (IDs + sort tuples) for the caller to hydrate via FindByIDs.
 func (c *Client) Query(ctx context.Context, p QueryParams) ([]Hit, error) {
@@ -98,16 +109,8 @@ func (c *Client) Query(ctx context.Context, p QueryParams) ([]Hit, error) {
 	}
 
 	// Apply search_after from an "os:<score>:<id>" cursor.
-	if p.After != "" && strings.HasPrefix(p.After, "os:") {
-		rest := strings.TrimPrefix(p.After, "os:")
-		colonIdx := strings.IndexByte(rest, ':')
-		if colonIdx > 0 {
-			scoreStr := rest[:colonIdx]
-			afterID := rest[colonIdx+1:]
-			if score, err := strconv.ParseFloat(scoreStr, 64); err == nil && !math.IsNaN(score) && !math.IsInf(score, 0) && afterID != "" {
-				body["search_after"] = []any{score, afterID}
-			}
-		}
+	if score, id, ok := ParseCursor(p.After); ok {
+		body["search_after"] = []any{score, id}
 	}
 
 	bodyBytes, err := json.Marshal(body)

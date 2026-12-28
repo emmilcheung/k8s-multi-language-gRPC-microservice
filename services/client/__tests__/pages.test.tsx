@@ -551,11 +551,12 @@ describe("HomePage", () => {
     fetchTicketPageViaGraphQLMock.mockRejectedValue(new Error("network error"));
 
     const { default: HomePage } = await import("@/app/page");
-    // Should not throw — page catches and defaults to empty state
+    // A failed load is distinct from a successful empty catalog.
     const jsx = await HomePage();
     render(jsx);
 
-    expect(screen.getByText(/no events available/i)).toBeInTheDocument();
+    expect(screen.queryByText(/no events available/i)).not.toBeInTheDocument();
+    expect(screen.getByRole("link", { name: /retry/i })).toHaveAttribute("href", "/");
   });
 
   // ── spec §11: relevance order reaches the rendered grid ────────────────────
