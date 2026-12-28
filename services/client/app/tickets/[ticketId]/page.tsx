@@ -21,6 +21,7 @@ import {
   ZoneBalancesDocument,
   TicketsBrowseDocument,
 } from "@/lib/graphql/generated";
+import { listingOffer } from "@/lib/listing-price";
 import type { Ticket } from "@/lib/types";
 import { buttonVariants } from "@/components/ui/button-variants";
 import { Badge } from "@/components/ui/badge";
@@ -129,7 +130,7 @@ export default async function TicketDetailPage({ params }: Props) {
   let relatedEvents: Array<{
     id: string;
     title: string;
-    price: number;
+    priceDecimal: string;
     event?: {
       title?: string | null;
       startsAt?: string | null;
@@ -138,10 +139,21 @@ export default async function TicketDetailPage({ params }: Props) {
   }> = [];
   try {
     const data = await executePublicQuery(TicketsBrowseDocument, { first: 4 });
-    relatedEvents = (data?.ticketsConnection?.edges ?? [])
+    const candidates = (data?.ticketsConnection?.edges ?? [])
       .map((edge) => edge.node)
       .filter((node) => node.id !== ticket.id)
       .slice(0, 3);
+    const offers = await Promise.all(candidates.map(async item => {
+      if (!item.seatingPlan) return item;
+      try {
+        const balances = await executePublicQuery(ZoneBalancesDocument, { id: item.seatingPlan.id });
+        const offer = listingOffer(balances.seatingPlan, item.priceDecimal);
+        return offer ? { ...item, priceDecimal: offer.price } : null;
+      } catch {
+        return null;
+      }
+    }));
+    relatedEvents = offers.filter(item => item !== null);
   } catch {
     relatedEvents = [];
   }
@@ -373,7 +385,7 @@ export default async function TicketDetailPage({ params }: Props) {
                       title={item.event?.title || item.title}
                       venue={item.event?.venueName || "Venue TBA"}
                       date={date}
-                      priceFromCents={Math.round(item.price * 100)}
+                      priceFromCents={Math.round(Number(item.priceDecimal) * 100)}
                       href={`/tickets/${item.id}`}
                     />
                   );

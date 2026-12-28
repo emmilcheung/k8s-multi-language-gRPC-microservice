@@ -153,6 +153,92 @@ describe("ticket server actions", () => {
     expect(executeMutationMock.mock.calls[1][1].input.maxSeatsPerOrder).toBe(4);
   });
 
+  it.each(["first", "later", "REST"])("uses decimal prices and live zone minimums on the %s page", async source => {
+    const rows = [
+      { id: "expensive", price: "50.01", seatingPlanId: "" },
+      { id: "plain", price: "25.75", seatingPlanId: "" },
+      { id: "seated", price: "22.50", seatingPlanId: "seats" },
+      { id: "floor", price: "25.00", seatingPlanId: "single" },
+      { id: "club", price: "0.00", seatingPlanId: "priced" },
+    ];
+    if (source === "REST") {
+      executeQueryMock.mockRejectedValueOnce(new Error("catalog unavailable"));
+      serverApiMock.mockResolvedValueOnce(rows);
+    } else {
+      executeQueryMock.mockResolvedValueOnce({ ticketsConnection: {
+        edges: rows.map(({ id, price, seatingPlanId }) => ({ node: {
+          id, price: Math.trunc(Number(price)), priceDecimal: price,
+          seatingPlan: seatingPlanId ? { id: seatingPlanId } : null,
+        } })),
+        pageInfo: { endCursor: "cursor", hasNextPage: true },
+      } });
+    }
+    executeQueryMock.mockImplementation(async (_, { id }) => ({ seatingPlan: {
+      status: "ACTIVE", sections: id === "single" ? [{ availableSeats: 2, price: null }] : [
+        { availableSeats: 0, price: "5.00" }, { availableSeats: 3, price: "24.00" },
+        { availableSeats: 1, price: "15.50" },
+      ],
+    } }));
+    vi.stubGlobal("fetch", vi.fn(async (url: string) => Response.json(
+      url.endsWith("/availability") ? { counts: { available: 2 } } : {
+        status: "active", assignmentMode: "auto", sections: [{ type: url.endsWith("/seats") ? "seated" : "ga" }],
+      }
+    )));
+    try {
+      const after = source === "first" ? null : "previous";
+      const result = await fetchTicketPageViaGraphQL(after, { maxPrice: 50 });
+      expect(result.tickets.map(t => t.price)).toEqual(["25.75", "22.50", "25.00", "15.50"]);
+      expect(executeQueryMock.mock.calls[0][1]).toMatchObject({ after: after ?? undefined, filter: { maxPrice: 50 } });
+    } finally {
+      vi.unstubAllGlobals();
+      executeQueryMock.mockReset();
+    }
+  });
+
+  it.each(["GraphQL", "REST"])("isolates unreadable plans, availability and balances on the %s path", async source => {
+    const failures = ["plan", "availability", "balance"].flatMap(read =>
+      ["rejected", "json", "shape"].map(failure => read + "-" + failure));
+    const rows = [
+      ...Array.from({ length: 11 }, (_, i) => ({ id: "healthy-" + i, seatingPlanId: "", price: "20.00" })),
+      ...failures.map(id => ({ id, seatingPlanId: id, price: "20.00" })),
+    ];
+    if (source === "REST") {
+      executeQueryMock.mockRejectedValueOnce(new Error("browse unavailable"));
+      serverApiMock.mockResolvedValueOnce(rows);
+    } else {
+      executeQueryMock.mockResolvedValueOnce({ ticketsConnection: {
+        edges: rows.map(row => ({ node: { id: row.id, priceDecimal: row.price,
+          seatingPlan: row.seatingPlanId ? { id: row.seatingPlanId } : null } })),
+        pageInfo: { endCursor: "cursor", hasNextPage: true },
+      } });
+    }
+    const broken = (id: string, malformed: unknown) => {
+      if (id.endsWith("rejected")) throw new Error("network unavailable");
+      if (id.endsWith("json")) return new Response("{");
+      return Response.json(malformed);
+    };
+    executeQueryMock.mockImplementation(async (_, { id }) => broken(id, {
+      seatingPlan: { status: "ACTIVE", sections: [{ availableSeats: "3", price: "wrong" }] },
+    }).json());
+    vi.stubGlobal("fetch", vi.fn(async (url: string) => {
+      const id = url.split("/seating-plans/")[1].split("/")[0];
+      if (id.startsWith("plan")) return broken(id, { status: "active", sections: "invalid" });
+      if (url.endsWith("/availability")) return broken(id, { counts: { available: "2" } });
+      return Response.json({ status: "active", assignmentMode: "auto",
+        sections: [{ type: id.startsWith("balance") ? "ga" : "seated" }] });
+    }));
+    try {
+      const result = await fetchTicketPageViaGraphQL("previous");
+      expect(result.tickets.map(t => t.id)).toEqual(rows.slice(0, 11).map(t => t.id));
+      expect(result.cursor).toBe(source === "REST" ? "balance-shape" : "cursor");
+      expect(result.hasMore).toBe(true);
+      expect(serverApiMock).toHaveBeenCalledTimes(source === "REST" ? 1 : 0);
+    } finally {
+      vi.unstubAllGlobals();
+      executeQueryMock.mockReset();
+    }
+  });
+
   it("hides only the event whose zone balances failed", async () => {
     executeQueryMock.mockResolvedValueOnce({ ticketsConnection: {
       edges: [
@@ -356,7 +442,7 @@ describe("ticket server actions", () => {
       })
       .mockResolvedValueOnce({
         ok: true,
-        json: vi.fn().mockResolvedValue({ status: "active" }),
+        json: vi.fn().mockResolvedValue({ status: "active", assignmentMode: "manual", sections: [{ type: "seated" }] }),
       })
       .mockResolvedValueOnce({
         ok: true,
@@ -394,7 +480,7 @@ describe("ticket server actions", () => {
     const fetchMock = vi.fn()
       .mockResolvedValueOnce({
         ok: true,
-        json: vi.fn().mockResolvedValue({ status: "active" }),
+        json: vi.fn().mockResolvedValue({ status: "active", assignmentMode: "manual", sections: [{ type: "seated" }] }),
       })
       .mockResolvedValueOnce({
         ok: true,

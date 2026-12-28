@@ -973,7 +973,8 @@ describe("TicketDetailPage", () => {
               node: {
                 id: "ticket-uuid-2",
                 title: "Late Night Set",
-                price: "35.00",
+                price: 35,
+                priceDecimal: "35.75",
                 available: 20,
                 ticketType: "GA",
                 seatingPlan: null,
@@ -985,10 +986,17 @@ describe("TicketDetailPage", () => {
               },
               cursor: "c1",
             },
+            { node: { id: "zones", title: "Floor Show", priceDecimal: "0.00", seatingPlan: { id: "floor" } } },
+            { node: { id: "broken", title: "Unreadable", priceDecimal: "0.00", seatingPlan: { id: "bad" } } },
           ],
           pageInfo: { hasNextPage: false, endCursor: null },
         },
-      });
+      })
+      .mockResolvedValueOnce({ seatingPlan: { status: "ACTIVE", sections: [
+        { availableSeats: 0, price: "5.00" }, { availableSeats: 2, price: "16.25" },
+      ] } })
+      .mockRejectedValueOnce(new Error("balances unavailable"));
+
 
     const { default: TicketDetailPage } = await import(
       "@/app/tickets/[ticketId]/page"
@@ -997,6 +1005,9 @@ describe("TicketDetailPage", () => {
 
     expect(screen.getByRole("heading", { name: /related events/i })).toBeInTheDocument();
     expect(screen.getByRole("link", { name: /browse all/i })).toHaveAttribute("href", "/");
+    expect(screen.getByRole("link", { name: /floor show/i })).toHaveTextContent("$16.25");
+    expect(screen.queryByText("Unreadable")).not.toBeInTheDocument();
+    expect(screen.getByRole("link", { name: /late night set/i })).toHaveTextContent("$35.75");
     expect(screen.getByRole("link", { name: /late night set/i })).toHaveAttribute(
       "href",
       "/tickets/ticket-uuid-2"

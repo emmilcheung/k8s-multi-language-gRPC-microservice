@@ -16,7 +16,9 @@ import {
   UpdateAttendancePolicyDocument,
   type TicketFilter,
 } from "@/lib/graphql/generated";
-import type { AvailabilitySnapshot, SeatingPlan, Ticket } from "@/lib/types";
+import { z } from "zod";
+import { listingOffer } from "@/lib/listing-price";
+import type { Ticket } from "@/lib/types";
 import { createSeatingPlanForTicket } from "./venues";
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
@@ -33,26 +35,27 @@ export interface TicketPage {
 
 const PAGE_SIZE = 20;
 
+const listingPlan = z.object({
+  status: z.literal("active"),
+  assignmentMode: z.enum(["auto", "manual"]),
+  pricingMode: z.enum(["single", "section", "seat"]).optional(),
+  sections: z.array(z.object({
+    type: z.enum(["ga", "seated"]),
+    price: z.string().nullable().optional(),
+  })).min(1),
+});
+
 async function availablePlanTicket(ticket: Ticket, planId: string): Promise<Ticket | null> {
   const planRes = await fetch(`${base()}/api/seating-plans/${planId}`, {
     cache: "no-store",
   });
   if (!planRes.ok) return null;
 
-  const plan = await planRes.json() as SeatingPlan;
-  if (plan.status !== "active") return null;
-
-  if (plan.assignmentMode === "auto" && plan.sections?.some(s => s.type === "ga")) {
-    const balances = await executeQuery(ZoneBalancesDocument, { id: planId }).catch(() => null);
-    const seatingPlan = balances?.seatingPlan;
-    if (seatingPlan?.status !== "ACTIVE") return null;
-    const selling = seatingPlan.sections.filter(s => s.availableSeats > 0);
-    if (!selling.length) return null;
-    return {
-      ...ticket,
-      price: Math.min(...selling.map(s => Number(s.price ?? ticket.price))).toFixed(2),
-      available: selling.reduce((sum, s) => sum + s.availableSeats, 0),
-    };
+  const plan = listingPlan.parse(await planRes.json());
+  if (plan.pricingMode === "section" || plan.sections.some(s => s.type === "ga" || s.price != null)) {
+    const balances = await executeQuery(ZoneBalancesDocument, { id: planId });
+    const offer = listingOffer(balances.seatingPlan, ticket.price);
+    return offer ? { ...ticket, ...offer } : null;
   }
 
   const availabilityRes = await fetch(`${base()}/api/seating-plans/${planId}/availability`, {
@@ -60,8 +63,8 @@ async function availablePlanTicket(ticket: Ticket, planId: string): Promise<Tick
   });
   if (!availabilityRes.ok) return null;
 
-  const availability = await availabilityRes.json() as AvailabilitySnapshot;
-  return availability.counts.available > 0 ? ticket : null;
+  const available = (await availabilityRes.json())?.counts?.available;
+  return Number.isSafeInteger(available) && available > 0 ? ticket : null;
 }
 
 /**
@@ -77,10 +80,17 @@ export async function fetchTicketPageViaGraphQL(after: string | null, filter?: T
     const visible = await Promise.all(
       tickets.map(async (ticket) => {
         if (!ticket.seatingPlanId) return ticket;
-        return availablePlanTicket(ticket, ticket.seatingPlanId);
+        // A failed fetch or malformed response belongs to this event alone.
+        return availablePlanTicket(ticket, ticket.seatingPlanId).catch(() => null);
       })
     );
-    return visible.filter((ticket): ticket is Ticket => ticket !== null);
+    // REST has no price bands, and a live zone minimum can differ from the indexed price.
+    return visible.filter((ticket): ticket is Ticket => {
+      if (!ticket) return false;
+      const price = Number(ticket.price);
+      return (filter?.minPrice == null || price >= filter.minPrice)
+        && (filter?.maxPrice == null || price <= filter.maxPrice);
+    });
   };
 
   try {
@@ -100,7 +110,7 @@ export async function fetchTicketPageViaGraphQL(after: string | null, filter?: T
     const gqlTickets = data.ticketsConnection.edges.map((edge) => ({
       id: edge.node.id,
       title: edge.node.title,
-      price: String(edge.node.price),
+      price: edge.node.priceDecimal,
       available: edge.node.available,
       ticketType: edge.node.ticketType,
       seatingPlanId: edge.node.seatingPlan?.id ?? null,
