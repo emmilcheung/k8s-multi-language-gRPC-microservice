@@ -485,6 +485,13 @@ func newMongoTicketRepository(ctx context.Context, client *mongo.Client, dbName 
 
 func ensureCollectionSchema(ctx context.Context, db *mongo.Database, coll *mongo.Collection) error {
 	validator := bson.D{
+		// Only an attached automatic plan with an omitted buyer cap can
+		// replace the initial GA default with the unlimited sentinel.
+		{Key: "$or", Value: bson.A{
+			bson.M{"maxPerUser": bson.M{"$gt": 0}},
+			bson.M{"maxPerUser": 0, "defaultedMaxPerUser": true,
+				"ticket_type": TicketTypeSeatedAuto, "seatingPlanId": bson.M{"$exists": true, "$ne": ""}},
+		}},
 		{Key: "$jsonSchema", Value: bson.D{
 			{Key: "bsonType", Value: "object"},
 			{Key: "required", Value: bson.A{"_id", "title", "price", "userId", "quota", "reserved", "sold", "maxPerUser", "version", "createdAt", "updatedAt"}},
@@ -514,7 +521,7 @@ func ensureCollectionSchema(ctx context.Context, db *mongo.Database, coll *mongo
 				}},
 				{Key: "maxPerUser", Value: bson.D{
 					{Key: "bsonType", Value: "int"},
-					{Key: "minimum", Value: 1},
+					{Key: "minimum", Value: 0},
 				}},
 				{Key: "version", Value: bson.D{{Key: "bsonType", Value: "int"}}},
 				// seatingPlanId is optional — present only for seated tickets.
