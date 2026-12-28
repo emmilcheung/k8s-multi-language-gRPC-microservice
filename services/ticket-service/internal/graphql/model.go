@@ -122,6 +122,7 @@ type TicketEventInput struct {
 
 type TicketFilter struct {
 	Sort          *TicketSort     `json:"sort,omitempty"`
+	UpcomingOnly  *bool           `json:"upcomingOnly,omitempty"`
 	AvailableOnly *bool           `json:"availableOnly,omitempty"`
 	TicketType    *TicketType     `json:"ticketType,omitempty"`
 	Search        *string         `json:"search,omitempty"`

@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"testing"
+	"time"
 
 	"github.com/acme/ticket-service/internal/repository"
 	"github.com/acme/ticket-service/internal/search"
@@ -228,4 +229,36 @@ func TestSearchTickets_NoSearchClient_ReturnsError(t *testing.T) {
 	_, _, _, err := svc.SearchTickets(t.Context(), repository.PaginationParams{Search: "x", Limit: 5}, "")
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "search client not configured")
+}
+
+func TestRelevanceHonorsCatalogCutoffOnlyWhenRequested(t *testing.T) {
+	now := time.Now()
+	end := now.Add(time.Hour)
+	hits := []struct {
+		id    string
+		score float64
+	}{{"over", 4}, {"running", 3}, {"recent", 2}, {"undated", 1}}
+	srv := newOSTestServer(t, buildOSResponse(hits))
+	defer srv.Close()
+	client, err := search.NewClient(srv.URL, "test-idx", zap.NewNop())
+	require.NoError(t, err)
+	repo := newStubSearchRepo(
+		&repository.Ticket{ID: "over", Event: &repository.TicketEvent{StartsAt: now.Add(-12 * time.Hour)}},
+		&repository.Ticket{ID: "running", Event: &repository.TicketEvent{StartsAt: now.Add(-48 * time.Hour), EndsAt: &end}},
+		&repository.Ticket{ID: "recent", Event: &repository.TicketEvent{StartsAt: now.Add(-time.Hour)}},
+		&repository.Ticket{ID: "undated"})
+	svc := service.NewTicketService(repo, nil, zap.NewNop(), nil, nil)
+	svc.WithSearchClient(client)
+	p := repository.PaginationParams{Search: "show", Limit: 20}
+	all, _, _, err := svc.SearchTickets(t.Context(), p, "")
+	require.NoError(t, err)
+	require.Len(t, all, 4)
+	p.CatalogAt = now
+	rows, _, _, err := svc.SearchTickets(t.Context(), p, "")
+	require.NoError(t, err)
+	var ids []string
+	for _, row := range rows {
+		ids = append(ids, row.Ticket.ID)
+	}
+	require.Equal(t, []string{"running", "recent", "undated"}, ids)
 }

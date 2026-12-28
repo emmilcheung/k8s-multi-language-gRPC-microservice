@@ -984,6 +984,7 @@ input TicketFilter
   @join__type(graph: TICKETS)
 {
   sort: TicketSort
+  upcomingOnly: Boolean
   availableOnly: Boolean
   ticketType: TicketType
   search: String

@@ -195,22 +195,7 @@ func (r *queryResolver) TicketsConnection(ctx context.Context, filter *TicketFil
 			osT0 = time.Now()
 		}
 
-		params := repository.PaginationParams{
-			Limit:         limit,
-			AvailableOnly: filter.AvailableOnly != nil && *filter.AvailableOnly,
-			Search:        *filter.Search,
-		}
-		if filter.Category != nil {
-			params.Category = string(*filter.Category)
-		}
-		if filter.MinPrice != nil {
-			minPriceFloat := float64(*filter.MinPrice)
-			params.MinPrice = &minPriceFloat
-		}
-		if filter.MaxPrice != nil {
-			maxPriceFloat := float64(*filter.MaxPrice)
-			params.MaxPrice = &maxPriceFloat
-		}
+		params := catalogParams(filter, limit, cursorIn)
 
 		type pageItem struct {
 			gql    *Ticket

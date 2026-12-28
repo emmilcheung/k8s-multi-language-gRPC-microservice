@@ -5102,7 +5102,7 @@ func (ec *executionContext) unmarshalInputTicketFilter(ctx context.Context, obj 
 		asMap[k] = v
 	}
 
-	fieldsInOrder := [...]string{"sort", "availableOnly", "ticketType", "search", "category", "minPrice", "maxPrice"}
+	fieldsInOrder := [...]string{"sort", "upcomingOnly", "availableOnly", "ticketType", "search", "category", "minPrice", "maxPrice"}
 	for _, k := range fieldsInOrder {
 		v, ok := asMap[k]
 		if !ok {
@@ -5116,6 +5116,13 @@ func (ec *executionContext) unmarshalInputTicketFilter(ctx context.Context, obj 
 				return it, err
 			}
 			it.Sort = data
+		case "upcomingOnly":
+			ctx := graphql.WithPathContext(ctx, graphql.NewPathWithField("upcomingOnly"))
+			data, err := ec.unmarshalOBoolean2ᚖbool(ctx, v)
+			if err != nil {
+				return it, err
+			}
+			it.UpcomingOnly = data
 		case "availableOnly":
 			ctx := graphql.WithPathContext(ctx, graphql.NewPathWithField("availableOnly"))
 			data, err := ec.unmarshalOBoolean2ᚖbool(ctx, v)

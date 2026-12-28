@@ -60,6 +60,9 @@ func catalogParams(filter *TicketFilter, limit int, cursorIn string) repository.
 		params.After = cursorIn
 	}
 	if filter != nil {
+		if filter.UpcomingOnly != nil && *filter.UpcomingOnly {
+			params.CatalogAt = time.Now().UTC()
+		}
 		if filter.AvailableOnly != nil {
 			params.AvailableOnly = *filter.AvailableOnly
 		}

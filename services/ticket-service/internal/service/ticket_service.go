@@ -512,7 +512,7 @@ func (s *TicketService) SearchTickets(ctx context.Context, p repository.Paginati
 
 	results = make([]search.Result, 0, len(tickets))
 	for _, ticket := range tickets {
-		if ticket == nil {
+		if ticket == nil || !ticket.InCatalogAt(p.CatalogAt) {
 			continue
 		}
 

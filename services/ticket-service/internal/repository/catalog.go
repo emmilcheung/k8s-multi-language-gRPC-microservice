@@ -12,6 +12,13 @@ import (
 )
 
 const MaxCatalogPlans = 500
+const CatalogGrace = 12 * time.Hour
+
+// InCatalogAt mirrors the Mongo predicate for hydrated relevance hits.
+func (t *Ticket) InCatalogAt(now time.Time) bool {
+	return now.IsZero() || t.Event == nil || t.Event.StartsAt.After(now.Add(-CatalogGrace)) ||
+		(t.Event.EndsAt != nil && t.Event.EndsAt.After(now))
+}
 
 func afterKey(field string, value any, id string) bson.M {
 	return bson.M{"$or": bson.A{

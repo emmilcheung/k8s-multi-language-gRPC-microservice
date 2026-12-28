@@ -54,6 +54,7 @@ enum TicketSort { DATE PRICE }
 
 input TicketFilter {
   sort: TicketSort
+  upcomingOnly: Boolean
   availableOnly: Boolean
   ticketType: TicketType
   search: String

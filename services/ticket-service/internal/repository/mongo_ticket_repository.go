@@ -317,6 +317,7 @@ const (
 // Seated filters by ticket type: true keeps seated tickets (manual or auto
 // assignment), false keeps the rest, nil keeps everything.
 type PaginationParams struct {
+	CatalogAt         time.Time // zero retains the full history for non-catalog callers
 	Sort              string
 	SortValue, SortID string
 	MatchIDs          []string // nil for MongoDB matching
@@ -879,6 +880,14 @@ func (r *MongoTicketRepository) FindAll(ctx context.Context, p PaginationParams)
 				bson.M{"createdAt": cursorTime, "_id": bson.M{"$lt": id}},
 			}}
 		}
+	}
+
+	if !p.CatalogAt.IsZero() {
+		filter["$and"] = bson.A{bson.M{"$or": bson.A{
+			bson.M{"event.starts_at": nil},
+			bson.M{"event.starts_at": bson.M{"$gt": p.CatalogAt.Add(-CatalogGrace)}},
+			bson.M{"event.ends_at": bson.M{"$gt": p.CatalogAt}},
+		}}}
 	}
 
 	// Apply search filter (case-insensitive regex on title).

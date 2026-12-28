@@ -288,6 +288,9 @@ func (h *TicketHandler) Create(c echo.Context) error {
 func (h *TicketHandler) List(c echo.Context) error {
 	var p repository.PaginationParams
 	p.After = c.QueryParam("after")
+	if c.QueryParam("upcoming") == "true" {
+		p.CatalogAt = time.Now().UTC()
+	}
 	p.Sort = strings.ToUpper(c.QueryParam("sort"))
 	if p.Sort != "" && p.Sort != "DATE" && p.Sort != "PRICE" {
 		return errorResponse(c, http.StatusBadRequest, "VALIDATION_FAILED", "invalid sort", nil)

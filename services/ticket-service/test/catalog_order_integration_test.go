@@ -50,14 +50,15 @@ func TestCatalogOrder(t *testing.T) {
 	svc := service.NewTicketService(repo, nil, zap.NewNop(), service.NewResilientVenueClient(venue, zap.NewNop()), nil)
 	query := (&graph.Resolver{TicketService: svc}).Query()
 	rest := handler.NewTicketHandler(svc, zap.NewNop(), nil)
+	upcoming := true
 	walk := func(order graph.TicketSort, term string, size int) []string {
 		t.Helper()
 		var after *string
 		var got []string
 		for range 100 {
-			page, err := query.TicketsConnection(ctx, &graph.TicketFilter{Sort: &order, Search: &term}, &size, after)
+			page, err := query.TicketsConnection(ctx, &graph.TicketFilter{UpcomingOnly: &upcoming, Sort: &order, Search: &term}, &size, after)
 			require.NoError(t, err)
-			path := fmt.Sprintf("/api/tickets?sort=%s&limit=%d&search=%s", strings.ToLower(string(order)), size, term)
+			path := fmt.Sprintf("/api/tickets?upcoming=true&sort=%s&limit=%d&search=%s", strings.ToLower(string(order)), size, term)
 			if after != nil {
 				path += "&after=" + url.QueryEscape(*after)
 			}
@@ -82,6 +83,26 @@ func TestCatalogOrder(t *testing.T) {
 		return nil
 	}
 	start := time.Now().Add(48 * time.Hour).Truncate(time.Second)
+	now := time.Now()
+	end := now.Add(time.Hour)
+	for i, event := range []*repository.TicketEvent{
+		{StartsAt: now.Add(-24 * time.Hour)},
+		{StartsAt: now.Add(-24 * time.Hour), EndsAt: &end},
+		{StartsAt: now.Add(-time.Hour)},
+		nil,
+	} {
+		require.NoError(t, repo.Create(ctx, &repository.Ticket{ID: fmt.Sprintf("time%d", i), Title: "duration", Price: "10", UserID: "seller", Event: event}))
+	}
+	for _, order := range []graph.TicketSort{graph.TicketSortDate, graph.TicketSortPrice} {
+		require.Equal(t, []string{"time1", "time2", "time3"}, walk(order, "duration", 1))
+	}
+	term := "duration"
+	page, err := query.TicketsConnection(ctx, &graph.TicketFilter{Search: &term}, nil, nil)
+	require.NoError(t, err)
+	require.Len(t, page.Edges, 4)
+	direct, err := query.Ticket(ctx, "time0")
+	require.NoError(t, err)
+	require.Equal(t, "time0", direct.ID)
 	var seeded []*repository.Ticket
 	for _, n := range []int{0, 1, 20, 21, 40, 41, 300} {
 		for i := len(seeded); i < n; i++ {

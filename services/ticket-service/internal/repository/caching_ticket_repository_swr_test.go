@@ -152,6 +152,7 @@ func (f *findAllInner) FindAll(_ context.Context, _ PaginationParams) ([]*Ticket
 func TestCachingRepo_FindAll_FilteredQuery_BypassesCache(t *testing.T) {
 	min, max := 0.0, 25.0
 	cases := []PaginationParams{
+		{CatalogAt: time.Now(), Limit: 20},
 		{Sort: "DATE", Limit: 20}, {Sort: "PRICE", Limit: 20},
 		{MinPrice: &min},
 		{MaxPrice: &max},
