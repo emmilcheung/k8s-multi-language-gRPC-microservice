@@ -280,11 +280,13 @@ func (h *TicketHandler) Create(c echo.Context) error {
 // List handles GET /api/tickets.
 // Query params:
 //   - limit: max results per page (1–100, default 20)
-//   - after: cursor — the id of the last ticket from the previous page
+//   - after: cursor — <createdAtUnixMilli>:<id> of the previous page’s last ticket
+//   - search: title substring
 //   - available: boolean (true/false) — filter to show only available tickets (GA: sold < quota; SEATED: not fully booked)
 func (h *TicketHandler) List(c echo.Context) error {
 	var p repository.PaginationParams
 	p.After = c.QueryParam("after")
+	p.Search = c.QueryParam("search")
 	if rawLimit := c.QueryParam("limit"); rawLimit != "" {
 		n, err := strconv.Atoi(rawLimit)
 		if err != nil || n < 1 || n > 100 {
@@ -307,6 +309,8 @@ func (h *TicketHandler) List(c echo.Context) error {
 	resp := make([]ticketResponse, len(tickets))
 	for i, t := range tickets {
 		resp[i] = toResponse(t)
+		// The catalog cursor needs the same millisecond precision as MongoDB.
+		resp[i].CreatedAt = t.CreatedAt.Format(time.RFC3339Nano)
 	}
 	return c.JSON(http.StatusOK, resp)
 }

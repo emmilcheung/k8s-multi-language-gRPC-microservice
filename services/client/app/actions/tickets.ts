@@ -131,11 +131,13 @@ export async function fetchTicketPageViaGraphQL(after: string | null, filter?: T
     try {
       const params = new URLSearchParams({ limit: String(PAGE_SIZE), available: "true" });
       if (after) params.set("after", after);
+      if (filter?.search) params.set("search", filter.search);
       const restTickets = await serverApi<Ticket[]>(`/api/tickets?${params.toString()}`);
       const visibleTickets = await applySeatedVisibility(restTickets);
+      const last = restTickets.at(-1);
       return {
         tickets: visibleTickets,
-        cursor: restTickets.at(-1)?.id ?? null,
+        cursor: last?.createdAt ? `${Date.parse(last.createdAt)}:${last.id}` : last?.id ?? null,
         hasMore: restTickets.length === PAGE_SIZE,
       };
     } catch {

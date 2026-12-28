@@ -34,6 +34,7 @@ function pickString(value: string | string[] | undefined): string | null {
 
 export default async function HomePage({ searchParams }: HomePageProps = {}) {
   const resolvedParams = (await searchParams) ?? {};
+  const after = pickString(resolvedParams.after);
   const q = (pickString(resolvedParams.q) ?? "").trim();
   const categoryParam = pickString(resolvedParams.category);
   const availabilityParam = pickString(resolvedParams.availability);
@@ -47,7 +48,7 @@ export default async function HomePage({ searchParams }: HomePageProps = {}) {
     const next = new URLSearchParams();
     for (const [key, value] of Object.entries(resolvedParams)) {
       const asString = pickString(value);
-      if (asString) next.set(key, asString);
+      if (key !== "after" && asString) next.set(key, asString);
     }
     for (const [key, value] of Object.entries(updates)) {
       if (value && value.length > 0) next.set(key, value);
@@ -74,9 +75,9 @@ export default async function HomePage({ searchParams }: HomePageProps = {}) {
   let minPrice: number | undefined;
   let maxPrice: number | undefined;
 
+  const bandRanges: Array<[number, number | null]> = [];
   if (priceParam) {
     const bands = priceParam.split(",");
-    const bandRanges: Array<[number, number | null]> = [];
     for (const band of bands) {
       if (band === "0-25") bandRanges.push([0, 25]);
       else if (band === "25-50") bandRanges.push([25, 50]);
@@ -87,7 +88,7 @@ export default async function HomePage({ searchParams }: HomePageProps = {}) {
       const minPrices = bandRanges.map(r => r[0]);
       const maxPrices = bandRanges.map(r => r[1]).filter(m => m !== null) as number[];
       minPrice = Math.min(...minPrices);
-      if (maxPrices.length > 0) {
+      if (maxPrices.length === bandRanges.length) {
         maxPrice = Math.max(...maxPrices);
       }
     }
@@ -117,7 +118,7 @@ export default async function HomePage({ searchParams }: HomePageProps = {}) {
     ...(availableOnly && { availableOnly }),
   };
 
-  const firstPage = await fetchTicketPageViaGraphQL(null, ticketFilter).catch(() => ({
+  const firstPage = await fetchTicketPageViaGraphQL(after, ticketFilter).catch(() => ({
     tickets: [],
     cursor: null,
     hasMore: false,
@@ -125,8 +126,10 @@ export default async function HomePage({ searchParams }: HomePageProps = {}) {
 
   const now = new Date();
 
-  // Client-side filtering: only date filtering (search and price are server-side now)
+  // The API accepts one enclosing range. Keep gaps between selected price bands.
   const filtered = firstPage.tickets.filter((ticket) => {
+    if (bandRanges.length > 1 && !bandRanges.some(([low, high]) =>
+      Number(ticket.price) >= low && (high == null || Number(ticket.price) <= high))) return false;
     if (!dateFilter) return true;
     if (!ticket.event?.startsAt) return false;
     const startsAt = new Date(ticket.event.startsAt);
@@ -189,6 +192,8 @@ export default async function HomePage({ searchParams }: HomePageProps = {}) {
       {/* ── Search header ─────────────────────────────────────────────────── */}
       <section className="border-b border-line bg-page px-8 py-6">
         <form action="/" className="flex items-center gap-3 max-w-2xl">
+          {priceParam && <input type="hidden" name="price" value={priceParam} />}
+          {maxPriceChip && <input type="hidden" name="maxPrice" value={maxPriceChip} />}
           <Input
             name="q"
             type="text"
@@ -206,13 +211,13 @@ export default async function HomePage({ searchParams }: HomePageProps = {}) {
       {/* ── Quick filter chips ────────────────────────────────────────────── */}
       <section className="border-b border-line bg-card px-8 py-4 flex items-center gap-2 overflow-x-auto">
         <span className="text-sm font-medium text-ink shrink-0">Quick filters:</span>
-        <Link href={buildHref({ date: null, maxPrice: null })} className="shrink-0">
+        <Link href={buildHref({ date: null, maxPrice: null, price: null })} className="shrink-0">
           <Badge tone="neutral" className="shrink-0">All events</Badge>
         </Link>
         <Link href={buildHref({ date: "tonight" })} className="shrink-0">
           <Badge tone="neutral" variant="outline" className="shrink-0">Tonight</Badge>
         </Link>
-        <Link href={buildHref({ maxPrice: "50" })} className="shrink-0">
+        <Link href={buildHref({ maxPrice: "50", price: null })} className="shrink-0">
           <Badge tone="neutral" variant="outline" className="shrink-0">Under $50</Badge>
         </Link>
         <Link href={buildHref({ date: "weekend" })} className="shrink-0">
@@ -284,7 +289,7 @@ export default async function HomePage({ searchParams }: HomePageProps = {}) {
       <section className="px-8 py-6 flex gap-6">
         {/* Filter sidebar */}
         <aside className="hidden lg:flex flex-col w-56 gap-6">
-          <BrowseFiltersClient />
+          <BrowseFiltersClient key={priceParam} />
         </aside>
 
         {/* Grid */}
@@ -354,9 +359,14 @@ export default async function HomePage({ searchParams }: HomePageProps = {}) {
           ) : (
             <div className="flex items-center justify-center py-16">
               <div className="text-center">
-                <p className="text-sm text-mute">No events available</p>
+                <p className="text-sm text-mute">{firstPage.hasMore ? "No matches on this page" : "No events available"}</p>
               </div>
             </div>
+          )}
+          {firstPage.hasMore && firstPage.cursor && firstPage.cursor !== after && (
+            <Link href={buildHref({ after: firstPage.cursor })} className="self-center underline">
+              Next page
+            </Link>
           )}
         </div>
       </section>

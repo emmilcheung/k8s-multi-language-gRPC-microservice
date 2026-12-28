@@ -157,6 +157,7 @@ describe("ticket server actions", () => {
     const rows = [
       { id: "expensive", price: "50.01", seatingPlanId: "" },
       { id: "plain", price: "25.75", seatingPlanId: "" },
+      { id: "high-seated", price: "80.00", seatingPlanId: "seats" },
       { id: "seated", price: "22.50", seatingPlanId: "seats" },
       { id: "floor", price: "25.00", seatingPlanId: "single" },
       { id: "club", price: "0.00", seatingPlanId: "priced" },
@@ -193,6 +194,37 @@ describe("ticket server actions", () => {
       vi.unstubAllGlobals();
       executeQueryMock.mockReset();
     }
+  });
+
+  it.each(["ga", "seated"])("filters %s zones on their live price on later pages", async type => {
+    vi.stubGlobal("fetch", vi.fn(async () => Response.json({
+      status: "active", pricingMode: "section", assignmentMode: "auto", sections: [{ type }],
+    })));
+    try {
+      for (const filter of [{ minPrice: 50, maxPrice: 100 }, { minPrice: 25, maxPrice: 50 }, { maxPrice: 50 }]) {
+        executeQueryMock.mockResolvedValueOnce({ ticketsConnection: {
+          edges: [{ node: { id: "show", priceDecimal: type === "ga" ? "0.00" : "125.00", seatingPlan: { id: "plan" } } }],
+          pageInfo: { endCursor: "next", hasNextPage: true },
+        } }).mockResolvedValueOnce({ seatingPlan: { status: "ACTIVE", sections: [
+          { price: "20.00", availableSeats: 0 }, { price: "60.00", availableSeats: 1 },
+        ] } });
+        const page = await fetchTicketPageViaGraphQL("previous", filter);
+        expect(page.tickets.map(t => t.price)).toEqual(filter.minPrice === 50 ? ["60.00"] : []);
+        expect(page.cursor).toBe("next");
+        expect(page.hasMore).toBe(true);
+      }
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("preserves the REST search and millisecond cursor for the next price-filtered page", async () => {
+    executeQueryMock.mockRejectedValueOnce(new Error("offline"));
+    serverApiMock.mockResolvedValueOnce([{ id: "last", price: "20.00", createdAt: "2026-01-01T00:00:00.123Z" }]);
+    const page = await fetchTicketPageViaGraphQL(null, { search: "show", minPrice: 50 });
+    expect(serverApiMock).toHaveBeenCalledWith(expect.stringContaining("search=show"));
+    expect(page.cursor).toBe("1767225600123:last");
+    expect(page.tickets).toEqual([]);
   });
 
   it.each(["GraphQL", "REST"])("isolates unreadable plans, availability and balances on the %s path", async source => {

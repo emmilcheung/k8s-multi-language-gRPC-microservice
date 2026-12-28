@@ -62,11 +62,11 @@ export default function BrowseFiltersClient() {
       ? priceSelected.filter((p) => p !== value)
       : [...priceSelected, value];
     setPriceSelected(updated);
-    const params = new URLSearchParams();
-    if (dateSelected) params.set("date", dateSelected);
+    const params = new URLSearchParams(searchParams.toString());
+    params.delete("after");
+    params.delete("maxPrice");
     if (updated.length > 0) params.set("price", updated.join(","));
-    if (categorySelected.length > 0) params.set("category", categorySelected.join(","));
-    if (availabilitySelected) params.set("availability", availabilitySelected);
+    else params.delete("price");
     router.push(`${window.location.pathname}${params.toString() ? `?${params.toString()}` : ""}`);
   };
 

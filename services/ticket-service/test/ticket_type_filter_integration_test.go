@@ -99,3 +99,41 @@ func TestTicketsConnection_LargestPageReturnsTheRequestedSize(t *testing.T) {
 	}
 	assert.Len(t, seen, total)
 }
+
+func TestTicketsConnection_PriceBandPagesIncludeZoneCandidates(t *testing.T) {
+	ctx := context.Background()
+	container, err := tcmongo.Run(ctx, "mongo:7")
+	require.NoError(t, err)
+	defer func() { _ = container.Terminate(ctx) }()
+	uri, err := container.ConnectionString(ctx)
+	require.NoError(t, err)
+	repo, err := repository.NewMongoTicketRepository(ctx, uri, dbName(t.Name()))
+	require.NoError(t, err)
+	defer func() { _ = repo.Close(ctx) }()
+
+	for _, ticket := range []repository.Ticket{
+		{Title: "zones", Price: "0.00", SeatingPlanID: "plan", TicketType: "SEATED_AUTO"},
+		{Title: "sections", Price: "0", SeatingPlanID: "seats", TicketType: "SEATED_MANUAL"},
+		{Title: "plain", Price: "60.00", TicketType: "GA"},
+		{Title: "free", Price: "0.00", TicketType: "GA"},
+		{Title: "repriced", Price: "125.00", SeatingPlanID: "edited", TicketType: "SEATED_MANUAL"},
+		{Title: "expensive", Price: "120.00", TicketType: "GA"},
+	} {
+		ticket.UserID = "organizer"
+		require.NoError(t, repo.Create(ctx, &ticket))
+	}
+	svc := service.NewTicketService(repo, &noopPublisher{}, zap.NewNop(), &stubVenueClient{}, &stubSavedEventRepo{})
+	query := (&graph.Resolver{TicketService: svc}).Query()
+	low, high, first := 50, 100, 1
+	var after *string
+	var titles []string
+	for range 4 {
+		page, err := query.TicketsConnection(ctx, &graph.TicketFilter{MinPrice: &low, MaxPrice: &high}, &first, after)
+		require.NoError(t, err)
+		require.Len(t, page.Edges, 1)
+		titles = append(titles, page.Edges[0].Node.Title)
+		after = page.PageInfo.EndCursor
+		assert.Equal(t, len(titles) < 4, page.PageInfo.HasNextPage)
+	}
+	assert.ElementsMatch(t, []string{"zones", "sections", "plain", "repriced"}, titles)
+}

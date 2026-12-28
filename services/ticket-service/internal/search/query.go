@@ -70,9 +70,17 @@ func (c *Client) Query(ctx context.Context, p QueryParams) ([]Hit, error) {
 		rangeFilter["lte"] = *p.MaxPrice
 	}
 	if len(rangeFilter) > 0 {
-		filters = append(filters, map[string]any{
-			"range": map[string]any{"price": rangeFilter},
-		})
+		// The indexed price may predate section pricing. Keep linked plans
+		// for the catalog to check against the live minimum, as in MongoDB.
+		filters = append(filters, map[string]any{"bool": map[string]any{
+			"should": []map[string]any{
+				{"range": map[string]any{"price": rangeFilter}},
+				{"bool": map[string]any{
+					"filter":   map[string]any{"exists": map[string]any{"field": "seatingPlanId"}},
+					"must_not": map[string]any{"term": map[string]any{"seatingPlanId": ""}},
+				}},
+			},
+		}})
 	}
 
 	boolQ := map[string]any{"must": multiMatch}

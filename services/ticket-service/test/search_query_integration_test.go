@@ -408,3 +408,32 @@ func TestSearch_ZeroSurvivorBatch(t *testing.T) {
 			"returned ticket %q must be from the available set (b0..b2), not a sold-out (a0..a2)", e.Node.ID)
 	}
 }
+
+func TestSearch_PriceBandIncludesZoneCandidates(t *testing.T) {
+	url := requireSearchTestURL(t)
+	const idx = "tickets_zone_price_test"
+	deleteTestIndex(t, url, idx)
+	t.Cleanup(func() { deleteTestIndex(t, url, idx) })
+	c, err := search.NewClient(url, idx, zap.NewNop())
+	require.NoError(t, err)
+	require.NoError(t, c.EnsureIndex(t.Context()))
+	for _, doc := range []search.Doc{
+		{ID: "zones", SeatingPlanID: "plan"},
+		{ID: "plain", Price: 60},
+		{ID: "free"},
+		{ID: "repriced", Price: 24, SeatingPlanID: "seats"},
+		{ID: "expensive", Price: 120},
+	} {
+		doc.Title, doc.Version = "Festival", 1
+		seedDoc(t, c, doc)
+	}
+	refreshIndex(t, url, idx)
+	low, high := 50.0, 100.0
+	hits, err := c.Query(t.Context(), search.QueryParams{Search: "Festival", MinPrice: &low, MaxPrice: &high})
+	require.NoError(t, err)
+	var ids []string
+	for _, hit := range hits {
+		ids = append(ids, hit.ID)
+	}
+	require.ElementsMatch(t, []string{"zones", "plain", "repriced"}, ids)
+}

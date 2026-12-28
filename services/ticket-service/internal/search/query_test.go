@@ -113,7 +113,13 @@ func TestQuery_CategoryAndPriceFilters(t *testing.T) {
 	assert.Equal(t, "CONCERT", termFilter["category"])
 
 	// price range filter
-	priceFilter := filters[1].(map[string]any)["range"].(map[string]any)["price"].(map[string]any)
+	alternatives := filters[1].(map[string]any)["bool"].(map[string]any)["should"].([]any)
+	require.Len(t, alternatives, 2)
+	assert.Equal(t, map[string]any{"bool": map[string]any{
+		"filter":   map[string]any{"exists": map[string]any{"field": "seatingPlanId"}},
+		"must_not": map[string]any{"term": map[string]any{"seatingPlanId": ""}},
+	}}, alternatives[1])
+	priceFilter := alternatives[0].(map[string]any)["range"].(map[string]any)["price"].(map[string]any)
 	assert.Equal(t, float64(10), priceFilter["gte"])
 	assert.Equal(t, float64(100), priceFilter["lte"])
 }

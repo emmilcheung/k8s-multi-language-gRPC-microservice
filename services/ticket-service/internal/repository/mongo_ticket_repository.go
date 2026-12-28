@@ -913,22 +913,21 @@ func (r *MongoTicketRepository) FindAll(ctx context.Context, p PaginationParams)
 		})
 	}
 
-	// Apply price range filters via $toDouble conversion on the decimal price string.
+	// Linked plans can store zero or an old price after switching to section
+	// pricing. The catalog applies the bounds to the live offer for those plans.
+	var bounds bson.A
+	price := bson.M{"$toDouble": "$price"}
 	if p.MinPrice != nil {
-		exprConditions = append(exprConditions, bson.M{
-			"$gte": bson.A{
-				bson.M{"$toDouble": "$price"},
-				*p.MinPrice,
-			},
-		})
+		bounds = append(bounds, bson.M{"$gte": bson.A{price, *p.MinPrice}})
 	}
 	if p.MaxPrice != nil {
-		exprConditions = append(exprConditions, bson.M{
-			"$lte": bson.A{
-				bson.M{"$toDouble": "$price"},
-				*p.MaxPrice,
-			},
-		})
+		bounds = append(bounds, bson.M{"$lte": bson.A{price, *p.MaxPrice}})
+	}
+	if len(bounds) > 0 {
+		exprConditions = append(exprConditions, bson.M{"$or": bson.A{
+			bson.M{"$and": bounds},
+			bson.M{"$ne": bson.A{bson.M{"$ifNull": bson.A{"$seatingPlanId", ""}}, ""}},
+		}})
 	}
 
 	// Merge all $expr conditions with $and.
