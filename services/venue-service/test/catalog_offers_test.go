@@ -3,6 +3,7 @@ package test
 import (
 	"fmt"
 	"strconv"
+	"strings"
 	"testing"
 
 	grpcserver "github.com/acme/venue-service/internal/grpc"
@@ -63,7 +64,13 @@ func TestCatalogOffers(t *testing.T) {
 		require.Equal(t, want, actual)
 	}
 	check()
-	_, err := f.pool.Exec(ctx, "UPDATE seats SET status='SOLD' WHERE section_id=$1", cheap)
+	upper := strings.ToUpper(mixed)
+	got, err := server.ListPlanOffers(ctx, &venuev1.ListPlanOffersRequest{PlanIds: []string{upper, "not-a-plan"}})
+	require.NoError(t, err)
+	require.Len(t, got.Offers, 1)
+	require.Equal(t, upper, got.Offers[0].PlanId)
+	require.Equal(t, "9.00", got.Offers[0].LowestZonePrice)
+	_, err = f.pool.Exec(ctx, "UPDATE seats SET status='SOLD' WHERE section_id=$1", cheap)
 	require.NoError(t, err)
 	check()
 	_, err = f.pool.Exec(ctx, "UPDATE seats SET status='BLOCKED' WHERE plan_id=$1", seats)

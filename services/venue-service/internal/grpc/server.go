@@ -6,10 +6,12 @@ import (
 	"fmt"
 	"net"
 	"runtime/debug"
+	"slices"
 	"time"
 
 	"github.com/acme/venue-service/internal/autoassign"
 	"github.com/acme/venue-service/internal/repository"
+	"github.com/google/uuid"
 	"github.com/grpc-ecosystem/go-grpc-middleware/v2/interceptors/recovery"
 	ticketsv1 "github.com/org/ticketing/libs/grpc-stubs/go/tickets/v1"
 	venuev1 "github.com/org/ticketing/libs/grpc-stubs/go/venue/v1"
@@ -587,6 +589,9 @@ type offerReader interface {
 	ListPlanOffers(context.Context, []string) ([]repository.PlanOffer, error)
 }
 
+// ListPlanOffers answers each id as the caller spelled it. PostgreSQL returns ids in
+// lower case and refuses the whole list if one is not a UUID, so an unreadable id
+// is left out like an unknown plan.
 func (s *VenueGrpcServer) ListPlanOffers(ctx context.Context, req *venuev1.ListPlanOffersRequest) (*venuev1.ListPlanOffersResponse, error) {
 	if len(req.PlanIds) > 500 {
 		return nil, status.Error(codes.InvalidArgument, "at most 500 plans")
@@ -595,14 +600,32 @@ func (s *VenueGrpcServer) ListPlanOffers(ctx context.Context, req *venuev1.ListP
 	if !ok {
 		return nil, status.Error(codes.Unavailable, "plan offers unavailable")
 	}
-	offers, err := reader.ListPlanOffers(ctx, req.PlanIds)
+	asked := map[string][]string{}
+	ids := make([]string, 0, len(req.PlanIds))
+	for _, raw := range req.PlanIds {
+		id, err := uuid.Parse(raw)
+		if err != nil {
+			s.log.Warn("ignoring an unreadable plan id", zap.String("planId", raw))
+			continue
+		}
+		key := id.String()
+		if asked[key] == nil {
+			ids = append(ids, key)
+		}
+		if !slices.Contains(asked[key], raw) {
+			asked[key] = append(asked[key], raw)
+		}
+	}
+	offers, err := reader.ListPlanOffers(ctx, ids)
 	if err != nil {
 		s.log.Error("list plan offers", zap.Error(err))
 		return nil, status.Error(codes.Internal, "unable to read plan offers")
 	}
 	out := &venuev1.ListPlanOffersResponse{}
 	for _, o := range offers {
-		out.Offers = append(out.Offers, &venuev1.PlanOffer{PlanId: o.PlanID, LowestZonePrice: o.LowestZonePrice, SellsAtEventPrice: o.SellsAtEventPrice})
+		for _, id := range asked[o.PlanID] {
+			out.Offers = append(out.Offers, &venuev1.PlanOffer{PlanId: id, LowestZonePrice: o.LowestZonePrice, SellsAtEventPrice: o.SellsAtEventPrice})
+		}
 	}
 	return out, nil
 }
