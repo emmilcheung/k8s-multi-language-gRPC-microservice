@@ -171,7 +171,7 @@ describe("ticket server actions", () => {
           id, price: Math.trunc(Number(price)), priceDecimal: price,
           seatingPlan: seatingPlanId ? { id: seatingPlanId } : null,
         } })),
-        pageInfo: { endCursor: "100:cursor", hasNextPage: true },
+        pageInfo: { endCursor: "100:cursor", hasNextPage: false },
       } });
     }
     executeQueryMock.mockImplementation(async (_, { id }) => ({ seatingPlan: {
@@ -204,14 +204,14 @@ describe("ticket server actions", () => {
       for (const filter of [{ minPrice: 50, maxPrice: 100 }, { minPrice: 25, maxPrice: 50 }, { maxPrice: 50 }]) {
         executeQueryMock.mockResolvedValueOnce({ ticketsConnection: {
           edges: [{ node: { id: "show", priceDecimal: type === "ga" ? "0.00" : "125.00", seatingPlan: { id: "plan" } } }],
-          pageInfo: { endCursor: "100:next", hasNextPage: true },
+          pageInfo: { endCursor: "100:next", hasNextPage: false },
         } }).mockResolvedValueOnce({ seatingPlan: { status: "ACTIVE", sections: [
           { price: "20.00", availableSeats: 0 }, { price: "60.00", availableSeats: 1 },
         ] } });
         const page = await fetchTicketPageViaGraphQL("200:previous", filter);
         expect(page.tickets.map(t => t.price)).toEqual(filter.minPrice === 50 ? ["60.00"] : []);
         expect(page.cursor).toBe("100:next");
-        expect(page.hasMore).toBe(true);
+        expect(page.hasMore).toBe(false);
       }
     } finally {
       vi.unstubAllGlobals();
@@ -241,7 +241,7 @@ describe("ticket server actions", () => {
       executeQueryMock.mockResolvedValueOnce({ ticketsConnection: {
         edges: rows.map(row => ({ node: { id: row.id, priceDecimal: row.price,
           seatingPlan: row.seatingPlanId ? { id: row.seatingPlanId } : null } })),
-        pageInfo: { endCursor: "100:cursor", hasNextPage: true },
+        pageInfo: { endCursor: "100:cursor", hasNextPage: false },
       } });
     }
     const broken = (id: string, malformed: unknown) => {
@@ -263,7 +263,7 @@ describe("ticket server actions", () => {
       const result = await fetchTicketPageViaGraphQL("200:previous");
       expect(result.tickets.map(t => t.id)).toEqual(rows.slice(0, 11).map(t => t.id));
       expect(result.cursor).toBe(source === "REST" ? "100:balance-shape" : "100:cursor");
-      expect(result.hasMore).toBe(true);
+      expect(result.hasMore).toBe(false);
       expect(serverApiMock).toHaveBeenCalledTimes(source === "REST" ? 1 : 0);
     } finally {
       vi.unstubAllGlobals();
@@ -277,7 +277,7 @@ describe("ticket server actions", () => {
         { node: { id: "broken", price: 0, seatingPlan: { id: "plan" } } },
         { node: { id: "visible", price: 12, seatingPlan: null } },
       ],
-      pageInfo: { hasNextPage: true, endCursor: "100:next" },
+      pageInfo: { hasNextPage: false, endCursor: "100:next" },
     } }).mockRejectedValueOnce(new Error("Balances unavailable"));
     vi.stubGlobal("fetch", vi.fn().mockResolvedValue({
       ok: true,
@@ -285,7 +285,7 @@ describe("ticket server actions", () => {
     }));
     try {
       const page = await fetchTicketPageViaGraphQL(null);
-      expect(page).toMatchObject({ tickets: [{ id: "visible" }], cursor: "100:next", hasMore: true });
+      expect(page).toMatchObject({ tickets: [{ id: "visible" }], cursor: "100:next", hasMore: false });
       expect(serverApiMock).not.toHaveBeenCalled();
     } finally {
       vi.unstubAllGlobals();
@@ -545,7 +545,7 @@ describe("ticket server actions", () => {
 
     const page = await fetchTicketPageViaGraphQL(null);
 
-    expect(serverApiMock).toHaveBeenCalledWith("/api/tickets?limit=20&available=true");
+    expect(serverApiMock).toHaveBeenCalledWith("/api/tickets?limit=21&available=true");
     expect(page.tickets).toHaveLength(1);
     expect(page.tickets[0]?.id).toBe("rest-1");
     expect(page.hasMore).toBe(false);

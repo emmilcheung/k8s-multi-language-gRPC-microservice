@@ -488,8 +488,8 @@ describe("HomePage", () => {
     const { default: HomePage } = await import("@/app/page");
     render(await HomePage());
 
-    // Hero card takes first ticket; grid has 1 remaining event
-    expect(screen.getByText(/1\s*events/)).toBeInTheDocument();
+    // The page count includes the featured event.
+    expect(screen.getByText(/Events on this page \(2\)/)).toBeInTheDocument();
   });
 
   it("passes the search param into the server-side TicketFilter", async () => {
@@ -509,28 +509,31 @@ describe("HomePage", () => {
 
     expect(fetchTicketPageViaGraphQLMock).toHaveBeenCalledWith(
       null,
-      expect.objectContaining({ search: "laugh" })
+      expect.objectContaining({ search: "laugh" }), { date: null, bands: [] }
     );
     // With a filter active the hero is suppressed and results render in the grid.
     expect(screen.getByRole("heading", { name: /laugh out loud/i })).toBeInTheDocument();
   });
 
-  it("keeps the price band and search on the next page even when no candidates survive", async () => {
-    fetchTicketPageViaGraphQLMock.mockResolvedValue({ tickets: [], cursor: "os:2:b", hasMore: true });
+  it("keeps the price band and search while continuing past hidden matches", async () => {
+    fetchTicketPageViaGraphQLMock.mockResolvedValue({ tickets: [], cursor: "os:2:b", hasMore: false, unfinished: true });
     const { default: HomePage } = await import("@/app/page");
-    render(await HomePage({ searchParams: Promise.resolve({ q: "show", price: "50-100", after: "os:3:a" }) }));
+    const { catalogLinkCursor } = await import("@/lib/catalog-link");
+    const params = { q: "show", price: "50-100" };
+    render(await HomePage({ searchParams: Promise.resolve({ ...params, after: catalogLinkCursor("os:3:a", params) }) }));
     expect(fetchTicketPageViaGraphQLMock).toHaveBeenCalledWith("os:3:a",
-      expect.objectContaining({ search: "show", minPrice: 50, maxPrice: 100 }));
-    expect(screen.getByRole("link", { name: /next page/i })).toHaveAttribute("href", "/?q=show&price=50-100&after=os%3A2%3Ab");
+      expect.objectContaining({ search: "show", minPrice: 50, maxPrice: 100 }), { date: null, bands: [[50, 100]] });
+    const next = new URLSearchParams({ ...params, after: catalogLinkCursor("os:2:b", params) });
+    expect(screen.getByRole("link", { name: /keep looking/i })).toHaveAttribute("href", "/?" + next);
     expect(screen.getByRole("link", { name: /under .50/i })).toHaveAttribute("href", "/?q=show&maxPrice=50");
   });
 
   it("matches the selected bands without filling gaps or capping the open band", async () => {
-    const tickets = ["20.00", "60.00", "125.00"].map(price => makeTicket({ id: price, title: price, price, event: undefined }));
+    const tickets = ["20.00", "125.00"].map(price => makeTicket({ id: price, title: price, price, event: undefined }));
     fetchTicketPageViaGraphQLMock.mockResolvedValue({ tickets, cursor: null, hasMore: false });
     const { default: HomePage } = await import("@/app/page");
     render(await HomePage({ searchParams: Promise.resolve({ price: "0-25,100+" }) }));
-    expect(fetchTicketPageViaGraphQLMock).toHaveBeenCalledWith(null, { availableOnly: true, minPrice: 0 });
+    expect(fetchTicketPageViaGraphQLMock).toHaveBeenCalledWith(null, { availableOnly: true, minPrice: 0 }, { date: null, bands: [[0, 25], [100, null]] });
     expect(screen.getByText("$20.00")).toBeInTheDocument();
     expect(screen.getByText("$125.00")).toBeInTheDocument();
     expect(screen.queryByText("$60.00")).not.toBeInTheDocument();
@@ -600,7 +603,7 @@ describe("HomePage", () => {
     const headings = screen
       .getAllByRole("heading", { level: 3 })
       .map((h) => h.textContent ?? "")
-      .filter((t) => !/^\d+ events$/.test(t));
+      .filter((t) => !/^Events on this page \(\d+\)$/.test(t));
     // With active filter (q set) there is no hero — all three appear in the grid
     expect(headings).toEqual(["Relevance-First C", "Relevance-First A", "Relevance-First B"]);
   });
@@ -640,7 +643,7 @@ describe("HomePage", () => {
     const headings = screen
       .getAllByRole("heading", { level: 3 })
       .map((h) => h.textContent ?? "")
-      .filter((t) => !/^\d+ events$/.test(t));
+      .filter((t) => !/^Events on this page \(\d+\)$/.test(t));
     expect(headings).toEqual(["Sort-Date A", "Sort-Date B", "Sort-Date C"]);
   });
 
@@ -679,7 +682,7 @@ describe("HomePage", () => {
     const headings = screen
       .getAllByRole("heading", { level: 3 })
       .map((h) => h.textContent ?? "")
-      .filter((t) => !/^\d+ events$/.test(t));
+      .filter((t) => !/^Events on this page \(\d+\)$/.test(t));
     expect(headings).toEqual(["Sort-Price Cheap", "Sort-Price Mid", "Sort-Price Expensive"]);
   });
 });

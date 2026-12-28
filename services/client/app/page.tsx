@@ -1,5 +1,6 @@
 import Link from "next/link";
-import { fetchTicketPageViaGraphQL } from "@/app/actions/tickets";
+import { catalogCursor, catalogLinkCursor } from "@/lib/catalog-link";
+import { fetchTicketPageViaGraphQL, type TicketPage } from "@/app/actions/tickets";
 import { EventPoster } from "@/components/system";
 import { Input } from "@/components/ui/input";
 import { Button } from "@/components/ui/button";
@@ -118,40 +119,14 @@ export default async function HomePage({ searchParams }: HomePageProps = {}) {
     ...(availableOnly && { availableOnly }),
   };
 
-  const firstPage = await fetchTicketPageViaGraphQL(after, ticketFilter).catch(() => ({
-    failed: true,
-    tickets: [],
-    cursor: null,
-    hasMore: false,
-  }));
+  const cursor = after ? catalogCursor(after, resolvedParams) : null;
+  const mismatch = Boolean(after && !cursor);
+  const failure: TicketPage = { failed: true, tickets: [], cursor: null, hasMore: false };
+  const firstPage = mismatch ? failure : await fetchTicketPageViaGraphQL(cursor, ticketFilter, {
+    bands: bandRanges, date: dateFilter,
+  }).catch(() => failure);
 
-  const now = new Date();
-
-  // The API accepts one enclosing range. Keep gaps between selected price bands.
-  const filtered = firstPage.tickets.filter((ticket) => {
-    if (bandRanges.length > 1 && !bandRanges.some(([low, high]) =>
-      Number(ticket.price) >= low && (high == null || Number(ticket.price) <= high))) return false;
-    if (!dateFilter) return true;
-    if (!ticket.event?.startsAt) return false;
-    const startsAt = new Date(ticket.event.startsAt);
-    if (Number.isNaN(startsAt.getTime())) return false;
-    if (dateFilter === "tonight") {
-      return startsAt.toDateString() === now.toDateString();
-    }
-    if (dateFilter === "weekend") {
-      const day = startsAt.getDay();
-      return day === 0 || day === 6;
-    }
-    if (dateFilter === "week") {
-      const diffTime = startsAt.getTime() - now.getTime();
-      const diffDays = Math.ceil(diffTime / (1000 * 60 * 60 * 24));
-      return diffDays > 0 && diffDays <= 7;
-    }
-    if (dateFilter === "month") {
-      return startsAt.getMonth() === now.getMonth() && startsAt.getFullYear() === now.getFullYear();
-    }
-    return true;
-  });
+  const filtered = firstPage.tickets;
 
   const tickets = shouldClientSort(q, resolvedParams.sort)
     ? filtered.sort((a, b) => {
@@ -169,7 +144,7 @@ export default async function HomePage({ searchParams }: HomePageProps = {}) {
   let heroTicket: typeof firstPage.tickets[0] | undefined;
   let gridTickets: typeof firstPage.tickets;
 
-  if (hasActiveFilter) {
+  if (hasActiveFilter || after) {
     heroTicket = undefined;
     gridTickets = tickets;
   } else {
@@ -299,7 +274,7 @@ export default async function HomePage({ searchParams }: HomePageProps = {}) {
           <div className="flex items-center justify-between">
             <div className="flex items-center gap-3">
               <h3 className="text-sm font-semibold text-ink">
-                {firstPage.failed ? "Events" : `${gridTickets.length} events`}
+                {firstPage.failed ? "Events" : `Events on this page (${tickets.length})`}
               </h3>
             </div>
             <div className="flex items-center gap-2">
@@ -308,7 +283,7 @@ export default async function HomePage({ searchParams }: HomePageProps = {}) {
               </Link>
               <div className="flex border border-line rounded-md overflow-hidden">
                 <Link
-                  href={buildHref({ view: "grid" })}
+                  href={buildHref({ view: "grid", after })}
                   aria-label="Grid view"
                   className={cn("px-2 py-1.5", view === "grid" ? "bg-ink text-card" : "bg-card text-mute")}
                 >
@@ -320,7 +295,7 @@ export default async function HomePage({ searchParams }: HomePageProps = {}) {
                   </svg>
                 </Link>
                 <Link
-                  href={buildHref({ view: "list" })}
+                  href={buildHref({ view: "list", after })}
                   aria-label="List view"
                   className={cn("px-2 py-1.5", view === "list" ? "bg-ink text-card" : "bg-card text-mute")}
                 >
@@ -337,8 +312,8 @@ export default async function HomePage({ searchParams }: HomePageProps = {}) {
           {/* Grid of events */}
           {firstPage.failed ? (
             <div role="alert" className="py-16 text-center">
-              <p>We couldn’t load this page of events.</p>
-              <a className="underline" href={buildHref({ after })}>Retry</a>
+              <p>{mismatch ? "This link does not match this search." : "We couldn’t load this page of events."}</p>
+              {!mismatch && <a className="underline" href={buildHref({ after })}>Retry</a>}
               {after && <Link className="ml-4 underline" href={buildHref({ after: null })}>Start over</Link>}
             </div>
           ) : gridTickets.length > 0 ? (
@@ -363,16 +338,17 @@ export default async function HomePage({ searchParams }: HomePageProps = {}) {
                 );
               })}
             </div>
-          ) : (
-            <div className="flex items-center justify-center py-16">
-              <div className="text-center">
-                <p className="text-sm text-mute">{firstPage.hasMore ? "No matches on this page" : "No events available"}</p>
-              </div>
+          ) : heroTicket ? null : (
+            <div className="py-16 text-center">
+              <p className="text-sm text-mute">
+                {firstPage.unfinished ? "No matches so far" : after ? "No more events" : "No events available"}
+              </p>
+              {after && <Link className="underline" href={buildHref({ after: null })}>Start over</Link>}
             </div>
           )}
-          {firstPage.hasMore && firstPage.cursor && firstPage.cursor !== after && (
-            <Link href={buildHref({ after: firstPage.cursor })} className="self-center underline">
-              Next page
+          {(firstPage.hasMore || firstPage.unfinished) && firstPage.cursor && firstPage.cursor !== cursor && (
+            <Link href={buildHref({ after: catalogLinkCursor(firstPage.cursor, resolvedParams) })} className="self-center underline">
+              {firstPage.hasMore ? "Next page" : "Keep looking"}
             </Link>
           )}
         </div>

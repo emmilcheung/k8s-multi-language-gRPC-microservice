@@ -17,6 +17,7 @@ import {
   type TicketFilter,
 } from "@/lib/graphql/generated";
 import { z } from "zod";
+import { matchesDate, type BrowseChecks } from "@/lib/catalog-filter";
 import { listingOffer } from "@/lib/listing-price";
 import type { Ticket } from "@/lib/types";
 import { createSeatingPlanForTicket } from "./venues";
@@ -30,10 +31,17 @@ export interface TicketPage {
   /** Opaque continuation in the original backend’s sort order. */
   cursor: string | null;
   failed?: boolean;
+  /** At least one more event passed every check. */
   hasMore: boolean;
+  /** The read limit was reached first; `cursor` resumes after the last row examined. */
+  unfinished?: boolean;
 }
 
 const PAGE_SIZE = 20;
+const MAX_BATCHES = 5;
+const FOLLOW_UP_ROWS = 100;
+const PLAN_CONCURRENCY = 8;
+const MAX_PLAN_CHECKS = 32;
 
 const failedPage: TicketPage = { tickets: [], cursor: null, hasMore: false, failed: true };
 
@@ -56,6 +64,7 @@ const listingPlan = z.object({
 async function availablePlanTicket(ticket: Ticket, planId: string): Promise<Ticket | null> {
   const planRes = await fetch(`${base()}/api/seating-plans/${planId}`, {
     cache: "no-store",
+    signal: AbortSignal.timeout(5_000),
   });
   if (!planRes.ok) return null;
 
@@ -68,6 +77,7 @@ async function availablePlanTicket(ticket: Ticket, planId: string): Promise<Tick
 
   const availabilityRes = await fetch(`${base()}/api/seating-plans/${planId}/availability`, {
     cache: "no-store",
+    signal: AbortSignal.timeout(5_000),
   });
   if (!availabilityRes.ok) return null;
 
@@ -75,94 +85,112 @@ async function availablePlanTicket(ticket: Ticket, planId: string): Promise<Tick
   return Number.isSafeInteger(available) && available > 0 ? ticket : null;
 }
 
-/**
- * Fetches one page of available (unreserved) tickets using cursor-based
- * pagination via GraphQL. Pass `after=null` for the first page; subsequent pages use the
- * `cursor` returned from the previous call.
- *
- * This is a Server Action so it can be called from Client Components without
- * exposing the internal API URL or auth cookie logic to the browser.
- */
-export async function fetchTicketPageViaGraphQL(after: string | null, filter?: TicketFilter): Promise<TicketPage> {
+type Batch = { rows: Array<{ ticket: Ticket; cursor: string }>; end: string | null; more: boolean };
+
+async function graphqlBatch(first: number, after: string | null, filter?: TicketFilter): Promise<Batch> {
+  const cookieHeader = (await cookies()).toString();
+  const data = await executeQuery(TicketsBrowseDocument, { first, after: after || undefined, filter }, { cookie: cookieHeader });
+  if (!data.ticketsConnection) throw new Error("Missing catalog page");
+  const { endCursor, hasNextPage } = data.ticketsConnection.pageInfo;
+  const ordering = after ? cursorKind(after) : null;
+  const nextOrdering = endCursor ? cursorKind(endCursor) : null;
+  if ((hasNextPage && !endCursor) ||
+      (endCursor && (!nextOrdering || endCursor === after || (ordering && ordering !== nextOrdering)))) {
+    throw new Error("Invalid catalog continuation");
+  }
+  return {
+    end: endCursor ?? null,
+    more: hasNextPage,
+    rows: data.ticketsConnection.edges.map(({ node, cursor }) => ({ cursor, ticket: {
+      id: node.id, title: node.title, price: node.priceDecimal, available: node.available,
+      ticketType: node.ticketType, seatingPlanId: node.seatingPlan?.id ?? null,
+      event: node.event ? { title: node.event.title, startsAt: node.event.startsAt, venueName: node.event.venueName } : undefined,
+    } as unknown as Ticket })),
+  };
+}
+
+async function restBatch(first: number, after: string | null, filter?: TicketFilter): Promise<Batch> {
+  const params = new URLSearchParams({ limit: String(first), available: "true" });
+  if (after) params.set("after", after);
+  if (filter?.search) params.set("search", filter.search);
+  const tickets = await serverApi<Ticket[]>(`/api/tickets?${params.toString()}`);
+  const rows = tickets.map(ticket => ({ ticket, cursor: ticket.createdAt ? `${Date.parse(ticket.createdAt)}:${ticket.id}` : ticket.id }));
+  const end = rows.at(-1)?.cursor ?? null;
+  const more = rows.length === first;
+  if (more && (!end || cursorKind(end) !== "mongo" || end === after)) throw new Error("Invalid catalog continuation");
+  return { rows, end, more };
+}
+
+export async function fetchTicketPageViaGraphQL(after: string | null, filter?: TicketFilter, checks: BrowseChecks = {}): Promise<TicketPage> {
   const ordering = after ? cursorKind(after) : null;
   if (after && (!ordering || (ordering === "ranked" && !filter?.search))) return failedPage;
-
-  const applySeatedVisibility = async (tickets: Ticket[]): Promise<Ticket[]> => {
-    const visible = await Promise.all(
-      tickets.map(async (ticket) => {
-        if (!ticket.seatingPlanId) return ticket;
-        // A failed fetch or malformed response belongs to this event alone.
-        return availablePlanTicket(ticket, ticket.seatingPlanId).catch(() => null);
-      })
-    );
-    // REST has no price bands, and a live zone minimum can differ from the indexed price.
-    return visible.filter((ticket): ticket is Ticket => {
-      if (!ticket) return false;
-      const price = Number(ticket.price);
-      return (filter?.minPrice == null || price >= filter.minPrice)
-        && (filter?.maxPrice == null || price <= filter.maxPrice);
-    });
+  const now = new Date();
+  const priced = (t: Ticket) => {
+    const price = Number(t.price);
+    return (filter?.minPrice == null || price >= filter.minPrice)
+      && (filter?.maxPrice == null || price <= filter.maxPrice)
+      && (!checks.bands?.length || checks.bands.some(([lo, hi]) => price >= lo && (hi == null || price <= hi)));
   };
 
-  try {
-    const cookieStore = await cookies();
-    const cookieHeader = cookieStore.toString();
+  const tickets: Ticket[] = [];
+  let scanned = after;
+  let remainingPlans = MAX_PLAN_CHECKS;
+  let read = graphqlBatch;
 
-    const data = await executeQuery(
-      TicketsBrowseDocument,
-      { first: PAGE_SIZE, after: after || undefined, filter },
-      { cookie: cookieHeader }
-    );
-
-    if (!data.ticketsConnection) throw new Error("Missing catalog page");
-    const { endCursor, hasNextPage } = data.ticketsConnection.pageInfo;
-    // Older resolvers can silently return page one in a different sort order.
-    const nextOrdering = endCursor ? cursorKind(endCursor) : null;
-    if ((hasNextPage && !endCursor) ||
-        (endCursor && (!nextOrdering || endCursor === after || (ordering && ordering !== nextOrdering)))) {
-      throw new Error("Invalid catalog continuation");
-    }
-
-    const gqlTickets = data.ticketsConnection.edges.map((edge) => ({
-      id: edge.node.id,
-      title: edge.node.title,
-      price: edge.node.priceDecimal,
-      available: edge.node.available,
-      ticketType: edge.node.ticketType,
-      seatingPlanId: edge.node.seatingPlan?.id ?? null,
-      event: edge.node.event ? {
-        title: edge.node.event.title,
-        startsAt: edge.node.event.startsAt,
-        venueName: edge.node.event.venueName,
-      } : undefined,
-    }));
-
-    const visibleTickets = await applySeatedVisibility(gqlTickets as unknown as Ticket[]);
-    return {
-      tickets: visibleTickets as unknown as Ticket[],
-      cursor: endCursor ?? null,
-      hasMore: hasNextPage,
-    };
-  } catch {
-    if (ordering === "ranked") return failedPage;
-    try {
-      const params = new URLSearchParams({ limit: String(PAGE_SIZE), available: "true" });
-      if (after) params.set("after", after);
-      if (filter?.search) params.set("search", filter.search);
-      const restTickets = await serverApi<Ticket[]>(`/api/tickets?${params.toString()}`);
-      const visibleTickets = await applySeatedVisibility(restTickets);
-      const last = restTickets.at(-1);
-      const cursor = last?.createdAt ? `${Date.parse(last.createdAt)}:${last.id}` : last?.id ?? null;
-      if (restTickets.length === PAGE_SIZE && (!cursor || cursorKind(cursor) !== "mongo" || cursor === after)) return failedPage;
-      return {
-        tickets: visibleTickets,
-        cursor,
-        hasMore: restTickets.length === PAGE_SIZE,
-      };
-    } catch {
-      return failedPage;
-    }
+  // Never advance past an unchecked row. In particular, a run of hidden plans
+  // between cards 20 and 21 need not be checked again on the next page.
+  function continuation(confirmed: boolean): TicketPage {
+    if (!scanned || scanned === after || !cursorKind(scanned)) return failedPage;
+    return { tickets, cursor: scanned, hasMore: confirmed, unfinished: !confirmed };
   }
+
+  for (let batchNo = 0; batchNo < MAX_BATCHES; batchNo++) {
+    const first = batchNo === 0 ? PAGE_SIZE + 1 : FOLLOW_UP_ROWS;
+    let batch: Batch;
+    try {
+      batch = await read(first, scanned, filter);
+    } catch {
+      // Switch sources only before consuming any rows, and never for ranked cursors.
+      if (batchNo > 0) return tickets.length ? continuation(false) : failedPage;
+      if (ordering === "ranked") return failedPage;
+      read = restBatch;
+      try {
+        batch = await read(first, scanned, filter);
+      } catch {
+        return failedPage;
+      }
+    }
+
+    for (let i = 0; i < batch.rows.length;) {
+      const chunk = batch.rows.slice(i, i + PLAN_CONCURRENCY);
+      const pending: Array<Promise<Ticket | null> | Ticket | null> = [];
+      for (const { ticket } of chunk) {
+        if (!matchesDate(ticket, checks.date, now)) {
+          pending.push(null);
+        } else if (ticket.seatingPlanId) {
+          // Only the live price can decide whether a linked plan matches.
+          if (!remainingPlans) break;
+          remainingPlans--;
+          pending.push(availablePlanTicket(ticket, ticket.seatingPlanId).catch(() => null));
+        } else {
+          pending.push(ticket);
+        }
+      }
+      const checked = await Promise.all(pending);
+      for (const ticket of checked) {
+        if (ticket && priced(ticket)) {
+          if (tickets.length === PAGE_SIZE) return continuation(true);
+          tickets.push(ticket);
+        }
+        scanned = batch.rows[i++].cursor;
+      }
+      if (checked.length < chunk.length) return continuation(false);
+    }
+    if (!batch.more) return { tickets, cursor: batch.end, hasMore: false };
+    // Ranked search can skip a whole batch of unavailable hits.
+    scanned = batch.end;
+  }
+  return continuation(false);
 }
 
 export interface TicketState {
