@@ -5,7 +5,8 @@ type EventPosterProps = {
   title: string;
   venue: string;
   date: string;
-  priceFromCents: number;
+  /** Null when the live price could not be read. */
+  priceFromCents: number | null;
   tag?: string;
   href?: string;
   className?: string;
@@ -20,8 +21,6 @@ export function EventPoster({
   href,
   className,
 }: EventPosterProps) {
-  const formattedPrice = `$${(priceFromCents / 100).toFixed(2)}`;
-
   const card = (
     <div
       className={cn(
@@ -46,9 +45,13 @@ export function EventPoster({
 
       {/* Price (bottom-right) */}
       <div className="flex justify-end">
-        <span className="text-sm font-mono tabular-nums text-ink">
-          {formattedPrice}
-        </span>
+        {priceFromCents === null ? (
+          <span className="text-xs text-mute">Price unavailable right now</span>
+        ) : (
+          <span className="text-sm font-mono tabular-nums text-ink">
+            {`$${(priceFromCents / 100).toFixed(2)}`}
+          </span>
+        )}
       </div>
 
       {/* Tag (if provided) */}

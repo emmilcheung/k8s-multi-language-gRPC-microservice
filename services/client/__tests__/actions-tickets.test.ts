@@ -227,7 +227,7 @@ describe("ticket server actions", () => {
     expect(page.tickets).toEqual([]);
   });
 
-  it.each(["GraphQL", "REST"])("isolates unreadable plans, availability and balances on the %s path", async source => {
+  it.each(["GraphQL", "REST"])("keeps events with unreadable plans, availability or balances, without a price, on the %s path", async source => {
     const failures = ["plan", "availability", "balance"].flatMap(read =>
       ["rejected", "json", "shape"].map(failure => read + "-" + failure));
     const rows = [
@@ -261,7 +261,8 @@ describe("ticket server actions", () => {
     }));
     try {
       const result = await fetchTicketPageViaGraphQL("200:previous");
-      expect(result.tickets.map(t => t.id)).toEqual(rows.slice(0, 11).map(t => t.id));
+      expect(result.tickets.map(t => [t.id, t.price])).toEqual(
+        rows.map(row => [row.id, row.seatingPlanId ? null : "20.00"]));
       expect(result.cursor).toBe(source === "REST" ? "100:balance-shape" : "100:cursor");
       expect(result.hasMore).toBe(false);
       expect(serverApiMock).toHaveBeenCalledTimes(source === "REST" ? 1 : 0);
@@ -271,7 +272,7 @@ describe("ticket server actions", () => {
     }
   });
 
-  it("hides only the event whose zone balances failed", async () => {
+  it("leaves only the event whose zone balances failed without a price", async () => {
     executeQueryMock.mockResolvedValueOnce({ ticketsConnection: {
       edges: [
         { node: { id: "broken", price: 0, seatingPlan: { id: "plan" } } },
@@ -285,7 +286,7 @@ describe("ticket server actions", () => {
     }));
     try {
       const page = await fetchTicketPageViaGraphQL(null);
-      expect(page).toMatchObject({ tickets: [{ id: "visible" }], cursor: "100:next", hasMore: false });
+      expect(page).toMatchObject({ tickets: [{ id: "broken", price: null }, { id: "visible" }], cursor: "100:next", hasMore: false });
       expect(serverApiMock).not.toHaveBeenCalled();
     } finally {
       vi.unstubAllGlobals();

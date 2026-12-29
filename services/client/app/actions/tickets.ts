@@ -19,7 +19,8 @@ import {
 import { z } from "zod";
 import { cursorKind, matchesDate, type BrowseChecks } from "@/lib/catalog-filter";
 import { listingOffer } from "@/lib/listing-price";
-import type { Ticket } from "@/lib/types";
+import { withTimeLimit } from "@/lib/time-limit";
+import type { ListedTicket, Ticket } from "@/lib/types";
 import { createSeatingPlanForTicket } from "./venues";
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
@@ -27,7 +28,7 @@ const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
 // ─── Pagination ───────────────────────────────────────────────────────────────
 
 export interface TicketPage {
-  tickets: Ticket[];
+  tickets: ListedTicket[];
   /** Opaque continuation in the original backend’s sort order. */
   cursor: string | null;
   failed?: boolean;
@@ -35,6 +36,8 @@ export interface TicketPage {
   hasMore: boolean;
   /** The read limit was reached first; `cursor` resumes after the last row examined. */
   unfinished?: boolean;
+  /** A price filter was on and some events were left out because their price could not be read. */
+  unchecked?: boolean;
 }
 
 const PAGE_SIZE = 20;
@@ -42,11 +45,19 @@ const MAX_BATCHES = 5;
 const FOLLOW_UP_ROWS = 100;
 const PLAN_CONCURRENCY = 8;
 const MAX_PLAN_CHECKS = 32;
+/** One catalog read, including its retries. */
+const READ_MS = 6_000;
+/** One event's price and availability. */
+const LOOKUP_MS = 2_500;
+/** All price and availability lookups of one page together. */
+const ALL_LOOKUPS_MS = 5_000;
+/** No further catalog read starts after this. */
+const PAGE_MS = 10_000;
 
 const failedPage: TicketPage = { tickets: [], cursor: null, hasMore: false, failed: true };
 
+const planState = z.object({ status: z.enum(["active", "draft", "inactive"]) });
 const listingPlan = z.object({
-  status: z.literal("active"),
   assignmentMode: z.enum(["auto", "manual"]),
   pricingMode: z.enum(["single", "section", "seat"]).optional(),
   sections: z.array(z.object({
@@ -55,35 +66,49 @@ const listingPlan = z.object({
   })).min(1),
 });
 
-async function availablePlanTicket(ticket: Ticket, planId: string): Promise<Ticket | null> {
-  const planRes = await fetch(`${base()}/api/seating-plans/${planId}`, {
-    cache: "no-store",
-    signal: AbortSignal.timeout(5_000),
-  });
-  if (!planRes.ok) return null;
+const seatCounts = z.object({ counts: z.object({ available: z.number().int().nonnegative() }) });
 
-  const plan = listingPlan.parse(await planRes.json());
+/** Reads a plan resource. Null means venue-service answered that there is no such plan. */
+async function readPlan(path: string, signal: AbortSignal): Promise<unknown> {
+  const res = await fetch(`${base()}/api/seating-plans/${path}`, { cache: "no-store", signal });
+  if (res.status === 404) return null;
+  if (!res.ok) throw new Error(`Plan read failed: ${res.status}`);
+  return res.json();
+}
+
+/**
+ * The ticket at its live price, or null when it is clearly not for sale.
+ * Throws when there is no answer, or none that can be read.
+ */
+async function availablePlanTicket(ticket: Ticket, planId: string, signal: AbortSignal): Promise<Ticket | null> {
+  const body = await readPlan(planId, signal);
+  if (body === null || planState.parse(body).status !== "active") return null;
+
+  const plan = listingPlan.parse(body);
   if (plan.pricingMode === "section" || plan.sections.some(s => s.type === "ga" || s.price != null)) {
-    const balances = await executeQuery(ZoneBalancesDocument, { id: planId });
+    const balances = await executeQuery(ZoneBalancesDocument, { id: planId }, { signal });
     const offer = listingOffer(balances.seatingPlan, ticket.price);
     return offer ? { ...ticket, ...offer } : null;
   }
 
-  const availabilityRes = await fetch(`${base()}/api/seating-plans/${planId}/availability`, {
-    cache: "no-store",
-    signal: AbortSignal.timeout(5_000),
-  });
-  if (!availabilityRes.ok) return null;
+  const seats = await readPlan(`${planId}/availability`, signal);
+  if (seats === null) return null;
+  return seatCounts.parse(seats).counts.available > 0 ? ticket : null;
+}
 
-  const available = (await availabilityRes.json())?.counts?.available;
-  return Number.isSafeInteger(available) && available > 0 ? ticket : null;
+/** The stored price and stock may be wrong for this event, so neither is passed on. */
+function withoutPrice({ id, title, ticketType, seatingPlanId, event }: Ticket): ListedTicket {
+  return {
+    id, title, ticketType, seatingPlanId, price: null,
+    event: event && { title: event.title, startsAt: event.startsAt, venueName: event.venueName },
+  };
 }
 
 type Batch = { rows: Array<{ ticket: Ticket; cursor: string }>; end: string | null; more: boolean };
 
-async function graphqlBatch(first: number, after: string | null, filter?: TicketFilter): Promise<Batch> {
+async function graphqlBatch(first: number, after: string | null, filter: TicketFilter | undefined, signal: AbortSignal): Promise<Batch> {
   const cookieHeader = (await cookies()).toString();
-  const data = await executeQuery(TicketsBrowseDocument, { first, after: after || undefined, filter }, { cookie: cookieHeader });
+  const data = await executeQuery(TicketsBrowseDocument, { first, after: after || undefined, filter }, { cookie: cookieHeader, signal });
   if (!data.ticketsConnection) throw new Error("Missing catalog page");
   const { endCursor, hasNextPage } = data.ticketsConnection.pageInfo;
   const ordering = after ? cursorKind(after, filter?.sort) : null;
@@ -135,30 +160,47 @@ export async function fetchTicketPageViaGraphQL(after: string | null, filter?: T
   const ordering = after ? cursorKind(after, filter?.sort) : null;
   if (after && (!ordering || (ordering !== "mongo" && !filter?.search))) return failedPage;
   const now = new Date();
-  const priced = (t: Ticket) => {
+  const priced = (t: ListedTicket) => {
     const price = Number(t.price);
     return (filter?.minPrice == null || price >= filter.minPrice)
       && (filter?.maxPrice == null || price <= filter.maxPrice)
       && (!checks.bands?.length || checks.bands.some(([lo, hi]) => price >= lo && (hi == null || price <= hi)));
   };
 
-  const tickets: Ticket[] = [];
+  const priceFiltered = filter?.minPrice != null || filter?.maxPrice != null || Boolean(checks.bands?.length);
+
+  const tickets: ListedTicket[] = [];
+  const started = Date.now();
+  let unchecked = false;
   let scanned = after;
   let remainingPlans = MAX_PLAN_CHECKS;
-  let read = graphqlBatch;
+  let lookupsEnd: number | undefined;
+  let source: typeof graphqlBatch = graphqlBatch;
+  const read = (first: number) => withTimeLimit(READ_MS, signal => source(first, scanned, filter, signal));
+
+  // Once the shared time is up the remaining events are listed without a price
+  // instead of adding to an outage.
+  const lookupsOver = () => lookupsEnd !== undefined && Date.now() >= lookupsEnd;
+  async function lookup(ticket: Ticket, planId: string): Promise<ListedTicket | null> {
+    lookupsEnd ??= Date.now() + ALL_LOOKUPS_MS;
+    const left = Math.min(LOOKUP_MS, lookupsEnd - Date.now());
+    if (left <= 0) return withoutPrice(ticket);
+    return withTimeLimit(left, signal => availablePlanTicket(ticket, planId, signal))
+      .catch(() => withoutPrice(ticket));
+  }
 
   // Never advance past an unchecked row. In particular, a run of hidden plans
   // between cards 20 and 21 need not be checked again on the next page.
   function continuation(confirmed: boolean): TicketPage {
     if (!scanned || scanned === after || !cursorKind(scanned, filter?.sort)) return failedPage;
-    return { tickets, cursor: scanned, hasMore: confirmed, unfinished: !confirmed };
+    return { tickets, cursor: scanned, hasMore: confirmed, unfinished: !confirmed, ...(unchecked && { unchecked }) };
   }
 
   for (let batchNo = 0; batchNo < MAX_BATCHES; batchNo++) {
     const first = batchNo === 0 ? PAGE_SIZE + 1 : FOLLOW_UP_ROWS;
     let batch: Batch;
     try {
-      batch = await read(first, scanned, filter);
+      batch = await read(first);
     } catch (error) {
       // Switch sources only before consuming any rows, and never for ranked cursors.
       if (batchNo > 0) return tickets.length && !filter?.sort ? continuation(false) : failedPage;
@@ -166,9 +208,9 @@ export async function fetchTicketPageViaGraphQL(after: string | null, filter?: T
       // A resolver refusal (including a size limit or unavailable venue) is
       // authoritative. Re-running it with a different filter could lose rows.
       if (filter?.sort && error instanceof ApiError && error.body?.graphQLErrors?.length) return failedPage;
-      read = restBatch;
+      source = restBatch;
       try {
-        batch = await read(first, scanned, filter);
+        batch = await read(first);
       } catch {
         return failedPage;
       }
@@ -176,22 +218,27 @@ export async function fetchTicketPageViaGraphQL(after: string | null, filter?: T
 
     for (let i = 0; i < batch.rows.length;) {
       const chunk = batch.rows.slice(i, i + PLAN_CONCURRENCY);
-      const pending: Array<Promise<Ticket | null> | Ticket | null> = [];
+      const pending: Array<Promise<ListedTicket | null> | ListedTicket | null> = [];
       for (const { ticket } of chunk) {
         if (!matchesDate(ticket, checks.date, now)) {
           pending.push(null);
         } else if (ticket.seatingPlanId) {
           // Only the live price can decide whether a linked plan matches.
-          if (!remainingPlans) break;
-          remainingPlans--;
-          pending.push(availablePlanTicket(ticket, ticket.seatingPlanId).catch(() => null));
+          if (!lookupsOver()) {
+            if (!remainingPlans) break;
+            remainingPlans--;
+          }
+          pending.push(lookup(ticket, ticket.seatingPlanId));
         } else {
           pending.push(ticket);
         }
       }
       const checked = await Promise.all(pending);
       for (const ticket of checked) {
-        if (ticket && priced(ticket)) {
+        // Without a price nobody can say that the event matches the filter.
+        if (ticket?.price === null && priceFiltered) {
+          unchecked = true;
+        } else if (ticket && (ticket.price === null || priced(ticket))) {
           if (tickets.length === PAGE_SIZE) return continuation(true);
           tickets.push(ticket);
         }
@@ -199,10 +246,11 @@ export async function fetchTicketPageViaGraphQL(after: string | null, filter?: T
       }
       if (checked.length < chunk.length) return continuation(false);
     }
-    if (!batch.more) return { tickets, cursor: batch.end, hasMore: false };
+    if (!batch.more) return { tickets, cursor: batch.end, hasMore: false, ...(unchecked && { unchecked }) };
     // Ranked search can skip a whole batch of unavailable hits.
     scanned = batch.end;
-    if (scanned && cursorKind(scanned, filter?.sort) === "indexed") read = graphqlBatch;
+    if (scanned && cursorKind(scanned, filter?.sort) === "indexed") source = graphqlBatch;
+    if (lookupsOver() || Date.now() - started >= PAGE_MS) break;
   }
   return continuation(false);
 }
