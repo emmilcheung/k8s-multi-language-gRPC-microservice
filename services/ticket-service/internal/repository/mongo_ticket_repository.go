@@ -937,20 +937,11 @@ func (r *MongoTicketRepository) FindAll(ctx context.Context, p PaginationParams)
 
 	// Linked plans can store zero or an old price after switching to section
 	// pricing. The catalog applies the bounds to the live offer for those plans.
-	var bounds bson.A
-	// A price that cannot be read is inside no range.
-	price := bson.M{"$convert": bson.M{"input": "$price", "to": "double", "onError": nil}}
-	if p.MinPrice != nil {
-		bounds = append(bounds, bson.M{"$gte": bson.A{price, *p.MinPrice}})
-	}
-	if p.MaxPrice != nil {
-		bounds = append(bounds, bson.M{"$lte": bson.A{price, *p.MaxPrice}})
-	}
-	if len(bounds) > 0 {
-		bounds = append(bounds, bson.M{"$ne": bson.A{price, nil}})
-		exprConditions = append(exprConditions, bson.M{"$or": bson.A{
-			bson.M{"$and": bounds},
-			bson.M{"$ne": bson.A{bson.M{"$ifNull": bson.A{"$seatingPlanId", ""}}, ""}},
+	if p.MinPrice != nil || p.MaxPrice != nil {
+		both, _ := filter["$and"].(bson.A)
+		filter["$and"] = append(both, bson.M{"$or": bson.A{
+			bson.M{"seatingPlanId": bson.M{"$nin": bson.A{nil, ""}}},
+			priceRange(p.MinPrice, p.MaxPrice),
 		}})
 	}
 

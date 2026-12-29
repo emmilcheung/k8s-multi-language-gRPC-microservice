@@ -243,6 +243,63 @@ func TestCatalogOrder_ShouldKeepThePage_WhenOneRecordIsBad(t *testing.T) {
 		require.Equal(t, []string{"c0", "c1", "c2", "c3"}, walk(t, repository.PaginationParams{Sort: "PRICE", Search: "cents", MinPrice: &bound, MaxPrice: &bound}))
 	})
 
+	t.Run("price limit against the amount shown", func(t *testing.T) {
+		for id, price := range map[string]string{
+			"r50.00": "50.004", "r50.01": "50.005", "r25.00": "24.995", "r24.99": "24.994", "r1.01": "1.005", "r1.00": "1.0049", "r19.99": "19.99", "rbad": "-5.00", "rword": "abc",
+		} {
+			add(t, "shown", id, price, "", nil)
+			add(t, "linked", id+"z", price, "plan "+id, nil)
+			venue.offers = append(venue.offers, &venuev1.PlanOffer{PlanId: "plan " + id, SellsAtEventPrice: true})
+		}
+		for _, tc := range []struct {
+			low, high float64
+			want      []string
+		}{
+			{26, 50, []string{"r50.00"}},
+			{25, 40, []string{"r25.00"}},
+			{0, 1, []string{"r1.00"}},
+			{1.01, 1.01, []string{"r1.01"}},
+			{19.99, 19.99, []string{"r19.99"}},
+			{0, 100, []string{"r1.00", "r1.01", "r19.99", "r24.99", "r25.00", "r50.00", "r50.01"}},
+		} {
+			p := repository.PaginationParams{MinPrice: &tc.low, MaxPrice: &tc.high}
+			p.Search = "shown"
+			list, err := repo.FindAll(ctx, p)
+			require.NoError(t, err)
+			var ids []string
+			for _, ticket := range list {
+				ids = append(ids, ticket.ID)
+			}
+			require.ElementsMatch(t, tc.want, ids, "relevance %v-%v", tc.low, tc.high)
+			p.Sort = "DATE"
+			require.ElementsMatch(t, tc.want, walk(t, p), "date %v-%v", tc.low, tc.high)
+			p.Sort = "PRICE"
+			require.Equal(t, tc.want, walk(t, p), "price %v-%v", tc.low, tc.high)
+
+			p.Search = "linked"
+			var linked []string
+			for _, id := range tc.want {
+				linked = append(linked, id+"z")
+			}
+			require.Equal(t, linked, walk(t, p), "price of a plan %v-%v", tc.low, tc.high)
+			// The other orders leave the price of a plan to the catalog, which reads the plan.
+			for _, sort := range []string{"", "DATE"} {
+				p.Sort, p.Limit = sort, 100
+				list, err = repo.FindAll(ctx, p)
+				require.NoError(t, err)
+				require.Len(t, list, 9)
+			}
+		}
+	})
+
+	t.Run("bad price that no zone sells at", func(t *testing.T) {
+		add(t, "unused", "u1", "10", "", nil)
+		add(t, "unused", "u2", "-5.00", "own prices", nil)
+		add(t, "unused", "u3", "12", "", nil)
+		venue.offers = []*venuev1.PlanOffer{{PlanId: "own prices", LowestZonePrice: "11.00"}}
+		require.Equal(t, []string{"u1", "u2", "u3"}, walk(t, repository.PaginationParams{Sort: "PRICE", Search: "unused"}))
+	})
+
 	t.Run("event without a stored start", func(t *testing.T) {
 		start := time.Now().Add(48 * time.Hour)
 		add(t, "starts", "s1", "10", "", &repository.TicketEvent{StartsAt: start})

@@ -195,9 +195,7 @@ func (s *TicketService) priceRows(ctx context.Context, p repository.PaginationPa
 			s.log.Warn("leaving a ticket out of price order", zap.String("ticketId", t.ID), zap.Error(err))
 			continue
 		}
-		// Limits arrive as floats, so round the price the same way: 19.99 is within 19.99.
-		amount, _ := value.Float64()
-		if (p.MinPrice != nil && amount < *p.MinPrice) || (p.MaxPrice != nil && amount > *p.MaxPrice) {
+		if !repository.InPriceRange(price, p.MinPrice, p.MaxPrice) {
 			continue
 		}
 		if after != nil && (value.Cmp(after) < 0 || (value.Cmp(after) == 0 && t.ID <= p.SortID)) {

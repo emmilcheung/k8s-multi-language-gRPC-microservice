@@ -120,8 +120,9 @@ func TestQuery_CategoryAndPriceFilters(t *testing.T) {
 		"must_not": map[string]any{"term": map[string]any{"seatingPlanId": ""}},
 	}}, alternatives[1])
 	priceFilter := alternatives[0].(map[string]any)["range"].(map[string]any)["price"].(map[string]any)
-	assert.Equal(t, float64(10), priceFilter["gte"])
-	assert.Equal(t, float64(100), priceFilter["lte"])
+	// Wider than asked by more than the index can be off, and by less than two cents.
+	assert.Equal(t, 9.985, priceFilter["gte"])
+	assert.Equal(t, 100.015, priceFilter["lte"])
 }
 
 // TestQuery_CursorParsing exercises the search_after cursor logic.

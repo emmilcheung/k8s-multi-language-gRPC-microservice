@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -230,11 +229,9 @@ func (s *TicketService) ListTickets(ctx context.Context, p repository.Pagination
 
 var ErrSeatedPriceLocked = errors.New("the ticket price cannot change after sales open; add a zone with its own price")
 
-var decimalPriceRE = regexp.MustCompile(repository.PricePattern)
-
 // ValidPrice checks the decimal format accepted by the ticket API.
 func ValidPrice(raw string) bool {
-	return decimalPriceRE.MatchString(raw)
+	return repository.ValidPrice(raw)
 }
 
 // Compare exact amounts without rounding away any of the four fractional digits.
@@ -523,6 +520,12 @@ func (s *TicketService) SearchTickets(ctx context.Context, p repository.Paginati
 			if ticket.SeatingPlanID == "" && ticket.Sold >= ticket.Quota {
 				continue // GA ticket with no remaining inventory
 			}
+		}
+
+		// The index holds a float rounded to cents, so the query returns a little more
+		// than was asked for. Events with a plan are priced from the plan, by the catalog.
+		if ticket.SeatingPlanID == "" && !repository.InPriceRange(ticket.Price, p.MinPrice, p.MaxPrice) {
+			continue
 		}
 
 		// Build the cursor from the sort tuple: "os:<score>:<id>".

@@ -74,12 +74,15 @@ func (c *Client) Query(ctx context.Context, p QueryParams) ([]Hit, error) {
 			"term": map[string]any{"category": p.Category},
 		})
 	}
+	// The index holds a float in whole cents, which can be a cent off the amount shown.
+	// Ask for a little more; SearchTickets applies the exact limits to the stored price.
+	const margin = 0.015
 	rangeFilter := map[string]any{}
 	if p.MinPrice != nil {
-		rangeFilter["gte"] = *p.MinPrice
+		rangeFilter["gte"] = *p.MinPrice - margin
 	}
 	if p.MaxPrice != nil {
-		rangeFilter["lte"] = *p.MaxPrice
+		rangeFilter["lte"] = *p.MaxPrice + margin
 	}
 	if len(rangeFilter) > 0 {
 		// The indexed price may predate section pricing. Keep linked plans

@@ -3,6 +3,8 @@ package repository
 import (
 	"context"
 	"fmt"
+	"math/big"
+	"regexp"
 	"strconv"
 	"time"
 
@@ -17,6 +19,60 @@ const CatalogGrace = 12 * time.Hour
 // PricePattern is the stored price format. MongoDB and Go both read it: \z, unlike
 // $, does not let a trailing newline through in MongoDB.
 const PricePattern = `^[0-9]{1,15}(\.[0-9]{1,4})?\z`
+
+var priceRE = regexp.MustCompile(PricePattern)
+
+// ValidPrice checks the decimal format accepted by the ticket API.
+func ValidPrice(raw string) bool {
+	return priceRE.MatchString(raw)
+}
+
+// priceBound is the stored price half a cent past a limit, below a minimum (side -1)
+// or above a maximum (side 1). The amount a buyer sees is rounded half up to cents,
+// so a minimum lets prices in from there, and a maximum up to there. A limit between
+// two cents counts as the nearest cent inside the range.
+func priceBound(limit float64, side int64) *big.Rat {
+	bound, ok := new(big.Rat).SetString(strconv.FormatFloat(limit, 'f', -1, 64))
+	if !ok { // NaN and infinities never come from a query
+		return new(big.Rat)
+	}
+	bound.Mul(bound, big.NewRat(100*side, 1))
+	bound.SetInt(new(big.Int).Div(bound.Num(), bound.Denom())) // rounds down
+	bound.Add(bound, big.NewRat(1, 2))
+	return bound.Mul(bound, big.NewRat(side, 100))
+}
+
+// InPriceRange reports whether the amount a buyer sees for price is within the limits.
+// A price that cannot be read is inside no range.
+func InPriceRange(price string, low, high *float64) bool {
+	if low == nil && high == nil {
+		return true
+	}
+	if !ValidPrice(price) {
+		return false
+	}
+	amount, _ := new(big.Rat).SetString(price)
+	return (low == nil || amount.Cmp(priceBound(*low, -1)) >= 0) &&
+		(high == nil || amount.Cmp(priceBound(*high, 1)) < 0)
+}
+
+// priceRange is InPriceRange as a MongoDB condition.
+func priceRange(low, high *float64) bson.M {
+	bound := func(limit float64, side int64) bson.Decimal128 {
+		d, _ := bson.ParseDecimal128(priceBound(limit, side).FloatString(3)) // a plain decimal always parses
+		return d
+	}
+	// MongoDB may evaluate this before the pattern below, so it must not fail either.
+	amount := bson.M{"$convert": bson.M{"input": "$price", "to": "decimal", "onError": nil, "onNull": nil}}
+	bounds := bson.A{}
+	if low != nil {
+		bounds = append(bounds, bson.M{"$gte": bson.A{amount, bound(*low, -1)}})
+	}
+	if high != nil {
+		bounds = append(bounds, bson.M{"$lt": bson.A{amount, bound(*high, 1)}})
+	}
+	return bson.M{"price": bson.M{"$regex": PricePattern}, "$expr": bson.M{"$and": bounds}}
+}
 
 // noStart is how an event stored without a start decodes, so both mean undated.
 var noStart = time.Time{}
