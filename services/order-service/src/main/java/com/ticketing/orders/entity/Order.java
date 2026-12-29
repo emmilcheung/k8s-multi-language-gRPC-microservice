@@ -96,11 +96,45 @@ public class Order {
     @Column(name = "captured_amount")
     private Integer capturedAmount;
 
+    @Column(name = "captured_payment_id")
+    private UUID capturedPaymentId;
+
+    @Column(name = "refund_payment_id")
+    private UUID refundPaymentId;
+
+    @Column(name = "refund_id")
+    private UUID refundId;
+
+    @Column(name = "refund_amount")
+    private Integer refundAmount;
+
     @Column(name = "refunded_at")
     private OffsetDateTime refundedAt;
 
     public OffsetDateTime getRefundedAt() { return refundedAt; }
-    public void setRefundedAt(OffsetDateTime refundedAt) { this.refundedAt = refundedAt; }
+    public UUID getCapturedPaymentId() { return capturedPaymentId; }
+    public void setCapturedPaymentId(UUID id) { capturedPaymentId = id; }
+    public UUID getRefundPaymentId() { return refundPaymentId; }
+    public UUID getRefundId() { return refundId; }
+    public Integer getRefundAmount() { return refundAmount; }
+
+    public void recordRefund(UUID payment, UUID refund, int amount, OffsetDateTime time) {
+        refundPaymentId = payment;
+        refundId = refund;
+        refundAmount = amount;
+        refundedAt = time;
+    }
+
+    public void discardUnmatchedRefund() {
+        refundPaymentId = null;
+        refundId = null;
+        refundAmount = null;
+        refundedAt = null;
+    }
+
+    public boolean hasVisibleRefund() {
+        return refundedAt != null && status != OrderStatus.CANCELLED;
+    }
 
     @Version
     @Column(nullable = false)

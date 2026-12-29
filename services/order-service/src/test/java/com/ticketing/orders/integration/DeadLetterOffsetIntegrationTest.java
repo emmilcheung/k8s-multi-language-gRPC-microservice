@@ -238,7 +238,7 @@ class DeadLetterOffsetIntegrationTest {
             assertThat(copiesInDlq(topic, poisons.get(topic))).as("copies in %s.dlq", topic).isEqualTo(1);
         }
         for (UUID id : valid.get(CAPTURED)) {
-            verify(orderService, times(1)).markComplete(id, null);
+            verify(orderService, times(1)).markComplete(id, null, null);
         }
         for (UUID id : valid.get(INITIATED)) {
             verify(orderService, times(1)).markAwaitingPayment(id);
@@ -323,6 +323,12 @@ class DeadLetterOffsetIntegrationTest {
     // ── helpers ───────────────────────────────────────────────────────────────
 
     private static String validEvent(String topic, UUID id) {
+        if (topic.equals("payments.refund.completed")) {
+            return """
+                    {"type":"payments.refund.completed","source":"payment-service","time":"2026-01-02T00:00:00Z",
+                     "data":{"orderId":"%s","userId":"%s","paymentId":"%s","refundId":"%s","amount":2345}}
+                    """.formatted(id, UUID.randomUUID(), UUID.randomUUID(), UUID.randomUUID());
+        }
         return topic.startsWith("tickets.") ? ticketEvent(id, "10.00") : orderEvent(id);
     }
 

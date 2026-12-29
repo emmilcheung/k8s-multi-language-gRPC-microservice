@@ -667,35 +667,51 @@ public class OrderService {
         });
     }
 
-    /**
-     * Serialize with capture and expiry. A full refund proves capture even when its
-     * notification overtakes capture on Kafka. Settle any still-held reservation
-     * without issuing passes. A released reservation needs no further action here.
-     */
+    /** Only capture decides fulfillment. Record the money movement under the same row lock. */
     @Transactional
     public void markRefunded(RefundCompleted refund) {
         Order order = orderRepository.findByIdWithTicketForUpdate(refund.orderId())
                 .orElseThrow(() -> new IllegalArgumentException("Unknown refund order"));
+        if (order.getStatus() == OrderStatus.CANCELLED) {
+            return;
+        }
         if (!order.getUserId().equals(refund.userId())) {
             throw new IllegalArgumentException("Refund owner mismatch");
         }
-        if (order.getStatus() == OrderStatus.CANCELLED || order.getRefundedAt() != null) {
+        if (order.getCapturedPaymentId() != null && !order.getCapturedPaymentId().equals(refund.paymentId())) {
+            throw new IllegalArgumentException("Refund payment mismatch");
+        }
+        if (order.getRefundedAt() != null) {
+            if (!order.getRefundPaymentId().equals(refund.paymentId())
+                    || !order.getRefundId().equals(refund.refundId())) {
+                throw new IllegalArgumentException("Conflicting refund identity");
+            }
             return;
         }
-        if (order.getCapturedAmount() != null && order.getCapturedAmount() != refund.amount()) {
-            throw new IllegalArgumentException("Full refund amount mismatch");
-        }
-        if (order.isAwaitingPayment()) {
-            finalizeReservation(order);
-            order.setStatus(OrderStatus.COMPLETE);
-        }
-        order.setCapturedAmount(refund.amount());
-        order.setRefundedAt(refund.time());
+        order.recordRefund(refund.paymentId(), refund.refundId(), refund.amount(), refund.time());
+        warnIfAmountsDiffer(order);
         orderRepository.save(order);
+        if (order.getStatus() == OrderStatus.COMPLETE) {
+            announceRefund(order);
+        }
+    }
 
+    /** Called only on the first transition to both complete and refunded. */
+    private void announceRefund(Order order) {
         List<OrderSeat> seats = orderSeatRepository.findAllByOrderId(order.getId());
-        writeOutbox(OrderRefundedEvent.TOPIC, order.getId().toString(),
-                OrderRefundedEvent.from(order, seats, refund));
+        writeOutbox(OrderRefundedEvent.TOPIC, order.getId().toString(), OrderRefundedEvent.from(order, seats));
+    }
+
+    private void warnIfAmountsDiffer(Order order) {
+        if (order.getRefundedAt() != null && order.getCapturedAmount() != null
+                && !order.getCapturedAmount().equals(order.getRefundAmount())) {
+            log.warn("Refund differs from capture orderId={} refundId={}", order.getId(), order.getRefundId());
+        }
+    }
+
+    @Transactional
+    public void markComplete(UUID orderId, Integer capturedAmount) {
+        markComplete(orderId, capturedAmount, null);
     }
 
     /**
@@ -718,11 +734,19 @@ public class OrderService {
      * @param capturedAmount amount charged in minor units, null if the event has none
      */
     @Transactional
-    public void markComplete(UUID orderId, Integer capturedAmount) {
+    public void markComplete(UUID orderId, Integer capturedAmount, UUID paymentId) {
         orderRepository.findByIdWithTicketForUpdate(orderId).ifPresent(order -> {
             if (order.getStatus() == OrderStatus.COMPLETE) {
+                if (paymentId != null && order.getCapturedPaymentId() != null
+                        && !paymentId.equals(order.getCapturedPaymentId())) {
+                    throw new IllegalArgumentException("Conflicting capture identity");
+                }
+                if (order.getCapturedPaymentId() == null && paymentId != null) {
+                    order.setCapturedPaymentId(paymentId);
+                }
                 if (order.getCapturedAmount() == null && capturedAmount != null) {
                     order.setCapturedAmount(capturedAmount);
+                    warnIfAmountsDiffer(order);
                     orderRepository.save(order);
                 }
                 return;
@@ -730,12 +754,20 @@ public class OrderService {
             if (order.getCancelReason() == CancelReason.UNFULFILLABLE_REFUNDED) {
                 return;
             }
+            boolean payable = order.isAwaitingPayment();
+            boolean finalized = payable && finalizeReservation(order);
+            order.setCapturedPaymentId(paymentId);
             order.setCapturedAmount(capturedAmount);
-            if (!order.isAwaitingPayment()) {
+            if (order.getRefundedAt() != null && paymentId != null && !paymentId.equals(order.getRefundPaymentId())) {
+                log.warn("Ignoring unrelated refund orderId={} refundId={}", order.getId(), order.getRefundId());
+                order.discardUnmatchedRefund();
+            }
+            warnIfAmountsDiffer(order);
+            if (!payable) {
                 markUnfulfillable(order, "ORDER_CANCELLED");
                 return;
             }
-            if (!finalizeReservation(order)) {
+            if (!finalized) {
                 order.setStatus(OrderStatus.CANCELLED);
                 List<OrderSeat> seats = orderSeatRepository.findAllByOrderId(orderId);
                 writeOutbox("orders.order.cancelled", order.getId().toString(),
@@ -746,6 +778,10 @@ public class OrderService {
 
             order.setStatus(OrderStatus.COMPLETE);
             orderRepository.save(order);
+            if (order.getRefundedAt() != null) {
+                announceRefund(order);
+                return;
+            }
 
             List<OrderSeat> seats = orderSeatRepository.findAllByOrderId(orderId);
             List<String> seatIds = seats.stream()

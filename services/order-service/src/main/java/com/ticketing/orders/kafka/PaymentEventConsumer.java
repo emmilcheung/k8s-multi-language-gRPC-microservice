@@ -49,18 +49,33 @@ public class PaymentEventConsumer {
             containerFactory = "kafkaListenerContainerFactory"
     )
     public void onPaymentCaptured(ConsumerRecord<String, String> record, Acknowledgment ack) {
+        JsonNode data;
+        UUID orderId;
         try {
-            JsonNode root = objectMapper.readTree(record.value());
-            JsonNode data = root.path("data");
-            UUID orderId = UUID.fromString(data.path("orderId").asText());
-
-            orderService.markComplete(orderId, capturedAmount(data, orderId));
-            log.info("Processed payment captured event orderId={}", orderId);
-            ack.acknowledge();
-        } catch (Exception e) {
-            log.error("Failed to process payment captured event: {}", e.getMessage(), e);
-            throw new RuntimeException("Payment event processing failed", e);
+            data = objectMapper.readTree(record.value()).path("data");
+            orderId = canonicalId(data.path("orderId").asText());
+        } catch (RuntimeException ignored) {
+            throw new IllegalArgumentException("Invalid capture event");
         }
+        UUID paymentId = null;
+        try {
+            paymentId = canonicalId(data.path("paymentId").asText());
+        } catch (IllegalArgumentException ignored) {
+            log.warn("Capture has no usable payment ID orderId={}", orderId);
+        }
+        orderService.markComplete(orderId, capturedAmount(data, orderId), paymentId);
+        ack.acknowledge();
+    }
+
+    private static UUID canonicalId(String value) {
+        if (value == null || value.length() != 36) {
+            throw new IllegalArgumentException("Invalid UUID");
+        }
+        UUID id = UUID.fromString(value);
+        if (!id.toString().equalsIgnoreCase(value)) {
+            throw new IllegalArgumentException("Invalid UUID");
+        }
+        return id;
     }
 
     /** A missing or unusable amount must not stop a paid order from completing. */

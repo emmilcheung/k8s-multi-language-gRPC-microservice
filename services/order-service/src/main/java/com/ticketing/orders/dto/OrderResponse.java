@@ -53,7 +53,7 @@ public class OrderResponse {
         OrderResponse r = new OrderResponse();
         r.id = order.getId();
         r.userId = order.getUserId();
-        r.status = order.getRefundedAt() == null ? order.getStatus() : OrderStatus.REFUNDED;
+        r.status = order.hasVisibleRefund() ? OrderStatus.REFUNDED : order.getStatus();
         r.cancelReason = order.getCancelReason();
         r.expiresAt = order.getExpiresAt();
         r.reservationId = order.getReservationId();

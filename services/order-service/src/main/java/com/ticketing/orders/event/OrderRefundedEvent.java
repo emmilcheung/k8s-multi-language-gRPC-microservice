@@ -18,11 +18,11 @@ public record OrderRefundedEvent(String specversion, String type, String source,
                        List<UUID> seatIds, UUID paymentId, UUID refundId, int amount,
                        OffsetDateTime refundedAt) {}
 
-    public static OrderRefundedEvent from(Order order, List<OrderSeat> seats, RefundCompleted refund) {
+    public static OrderRefundedEvent from(Order order, List<OrderSeat> seats) {
         Data data = new Data(order.getId(), order.getUserId(), order.getTicket().getId(),
                 order.getReservationId(), order.getOrderType(), order.getQuantity(),
                 order.getPlanId(), order.getSectionId(), seats.stream().map(OrderSeat::getSeatId).toList(),
-                refund.paymentId(), refund.refundId(), refund.amount(), order.getRefundedAt());
+                order.getRefundPaymentId(), order.getRefundId(), order.getRefundAmount(), order.getRefundedAt());
         return new OrderRefundedEvent("1.0", TOPIC, "order-service", UUID.randomUUID(),
                 Instant.now().toString(), "application/json", data);
     }
