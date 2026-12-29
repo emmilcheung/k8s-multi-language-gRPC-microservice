@@ -332,6 +332,40 @@ describe("passes still being issued", () => {
   });
 });
 
+describe("refunded order", () => {
+  beforeEach(() => {
+    serverApiMock.mockResolvedValue(order({ status: "REFUNDED" }));
+  });
+
+  it.each(["admission", "transfer"])("links to the refund without polling on %s", async (page) => {
+    vi.useFakeTimers();
+    for (const notHeld of [false, true]) {
+      lookup(passes([], { notHeld }));
+      if (page === "admission") await admission();
+      else await transfer();
+
+      expect(screen.getByRole("heading", { name: /this order was refunded/i })).toBeInTheDocument();
+      expect(screen.getByRole("link", { name: /view order/i })).toHaveAttribute("href", "/orders/order-1");
+      expect(document.body).not.toHaveTextContent(/payment|once the order is paid|being prepared/i);
+      await act(() => vi.advanceTimersByTimeAsync(6000));
+      expect(refreshMock).not.toHaveBeenCalled();
+      cleanup();
+    }
+  });
+
+  it("still displays an issued pass", async () => {
+    lookup(passes([held(1)]));
+    await admission();
+    expect(qrToken()).toBe("token-1");
+  });
+
+  it("still offers transfer for an issued pass", async () => {
+    lookup(passes([held(1)]));
+    await transfer({ pass: "cred-1" });
+    expect(screen.getByLabelText(/their email/i)).toBeInTheDocument();
+  });
+});
+
 describe("cancelled order", () => {
   it.each([
     ["no passes", passes([])],

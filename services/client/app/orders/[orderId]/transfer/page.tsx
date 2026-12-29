@@ -78,6 +78,15 @@ export default async function TransferPage({ params, searchParams }: Props) {
   const comingMessage = `${stillIssuing} more ${stillIssuing === 1 ? "ticket is" : "tickets are"} being prepared.`;
 
   if (held.passes.length === 0) {
+    if (order.status === "refunded") {
+      return (
+        <PassNotice
+          title="This order was refunded"
+          message="There are no tickets to send for this order."
+          orderId={order.id}
+        />
+      );
+    }
     if (held.notHeld && stillIssuing > 0) {
       return (
         <PassNotice
