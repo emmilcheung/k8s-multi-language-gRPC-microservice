@@ -2,10 +2,10 @@
 
 import { Badge } from "@/components/ui/badge";
 import { CalendarDays, MapPin } from "lucide-react";
-import type { Ticket } from "@/lib/types";
+import type { EventTicket } from "@/lib/types";
 
 interface QuickFactsProps {
-  ticket: Ticket;
+  ticket: EventTicket;
   gaRemaining: number | null;
   zoned?: boolean;
   paused?: boolean;
@@ -51,9 +51,13 @@ export function QuickFacts({ ticket, gaRemaining, zoned, paused }: QuickFactsPro
         <div className="text-xs text-mute uppercase tracking-wider font-medium">
           {zoned ? "From" : "Price"}
         </div>
-        <span className="text-sm font-semibold text-ink font-mono tabular-nums">
-          ${parseFloat(ticket.price).toFixed(2)}
-        </span>
+        {ticket.price === null ? (
+          <span className="text-sm text-mute">Price unavailable right now</span>
+        ) : (
+          <span className="text-sm font-semibold text-ink font-mono tabular-nums">
+            ${parseFloat(ticket.price).toFixed(2)}
+          </span>
+        )}
       </div>
 
       {/* Status / Availability */}
@@ -61,7 +65,9 @@ export function QuickFacts({ ticket, gaRemaining, zoned, paused }: QuickFactsPro
         <div className="text-xs text-mute uppercase tracking-wider font-medium">
           Status
         </div>
-        {gaRemaining != null ? (
+        {ticket.price === null ? (
+          <span className="text-sm text-mute">See the seat map</span>
+        ) : gaRemaining != null ? (
           <span className="text-sm font-semibold text-ink font-mono tabular-nums">
             {gaRemaining} left
           </span>

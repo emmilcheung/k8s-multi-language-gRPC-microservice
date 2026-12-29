@@ -1027,7 +1027,8 @@ describe("TicketDetailPage", () => {
     expect(screen.getByRole("heading", { name: /related events/i })).toBeInTheDocument();
     expect(screen.getByRole("link", { name: /browse all/i })).toHaveAttribute("href", "/");
     expect(screen.getByRole("link", { name: /floor show/i })).toHaveTextContent("$16.25");
-    expect(screen.queryByText("Unreadable")).not.toBeInTheDocument();
+    expect(screen.getByRole("link", { name: /unreadable/i })).toHaveTextContent("Price unavailable right now");
+    expect(screen.getByRole("link", { name: /unreadable/i })).not.toHaveTextContent("$");
     expect(screen.getByRole("link", { name: /late night set/i })).toHaveTextContent("$35.75");
     expect(screen.getByRole("link", { name: /late night set/i })).toHaveAttribute(
       "href",

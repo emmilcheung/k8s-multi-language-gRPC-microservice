@@ -22,7 +22,8 @@ import {
   TicketsBrowseDocument,
 } from "@/lib/graphql/generated";
 import { listingOffer } from "@/lib/listing-price";
-import type { Ticket } from "@/lib/types";
+import { withTimeLimit } from "@/lib/time-limit";
+import type { EventTicket, Ticket } from "@/lib/types";
 import { buttonVariants } from "@/components/ui/button-variants";
 import { Badge } from "@/components/ui/badge";
 import { Card, CardHeader, CardTitle, CardContent } from "@/components/ui/card";
@@ -87,6 +88,54 @@ async function getTicket(ticketId: string): Promise<Ticket> {
   };
 }
 
+/** One plan's price and availability, and all related lookups together. */
+const LOOKUP_MS = 2_500;
+const RELATED_MS = 5_000;
+const RELATED_EVENTS = 3;
+const RELATED_CANDIDATES = 20;
+const RELATED_CONCURRENCY = 5;
+
+/**
+ * Null means that there is no such plan. Throws when there is no answer in
+ * time. The request itself cannot carry the abort signal: Next.js would stop
+ * caching the page.
+ */
+async function getPlan(id: string, ms = LOOKUP_MS) {
+  const { seatingPlan } = await withTimeLimit(ms, () => executePublicQuery(ZoneBalancesDocument, { id }));
+  if (seatingPlan === undefined) throw new Error("Missing seating plan answer");
+  return seatingPlan;
+}
+
+/** Up to three other events that can be bought. The price is null when it could not be read. */
+async function getRelatedEvents(ticketId: string) {
+  const deadline = Date.now() + RELATED_MS;
+  const data = await withTimeLimit(RELATED_MS, () =>
+    executePublicQuery(TicketsBrowseDocument, { first: RELATED_CANDIDATES + 1 }));
+  const candidates = (data.ticketsConnection?.edges ?? [])
+    .map(edge => edge.node)
+    .filter(node => node.id !== ticketId && (node.seatingPlan || !(node.available <= 0)))
+    .slice(0, RELATED_CANDIDATES);
+
+  type Related = Pick<(typeof candidates)[number], "id" | "title" | "event"> & { price: string | null };
+  const related: Related[] = [];
+  for (let i = 0; i < candidates.length && related.length < RELATED_EVENTS; i += RELATED_CONCURRENCY) {
+    const offers = await Promise.all(candidates.slice(i, i + RELATED_CONCURRENCY).map(
+      async ({ id, title, event, seatingPlan, priceDecimal }): Promise<Related | null> => {
+        if (!seatingPlan) return { id, title, event, price: priceDecimal };
+        try {
+          const left = Math.min(LOOKUP_MS, deadline - Date.now());
+          if (left <= 0) return { id, title, event, price: null };
+          const offer = listingOffer(await getPlan(seatingPlan.id, left), priceDecimal);
+          return offer && { id, title, event, price: offer.price };
+        } catch {
+          return { id, title, event, price: null };
+        }
+      }));
+    related.push(...offers.filter(item => item !== null));
+  }
+  return related.slice(0, RELATED_EVENTS);
+}
+
 export async function generateMetadata() {
   return { title: "Ticket — Ticketing" };
 }
@@ -94,7 +143,7 @@ export async function generateMetadata() {
 export default async function TicketDetailPage({ params }: Props) {
   const { ticketId } = await params;
 
-  let ticket: Ticket;
+  let ticket: EventTicket;
   try {
     ticket = await getTicket(ticketId);
   } catch (error) {
@@ -108,11 +157,12 @@ export default async function TicketDetailPage({ params }: Props) {
   // Zoned tickets store zero quota and may have a zero base price. Only the
   // plan knows the actual supply and the prices shown at checkout.
   const plan = ticket.seatingPlanId
-    ? await executePublicQuery(ZoneBalancesDocument, { id: ticket.seatingPlanId })
-        .then(data => data.seatingPlan).catch(() => null)
+    ? await getPlan(ticket.seatingPlanId).catch(() => undefined)
     : null;
-  const zones = plan?.assignmentMode === "AUTO" && plan.sections.some(s => s.type === "GA")
+  const listed = plan?.assignmentMode === "AUTO" && plan.sections.some(s => s.type === "GA")
     ? plan.sections : null;
+  const zones = listed?.every(zone => Number.isFinite(Number(zone.price ?? ticket.price))) ? listed : null;
+  const unknown = plan === undefined || (listed !== null && !zones);
   const paused = !!zones && plan?.status !== "ACTIVE";
   const basePrice = ticket.price;
   if (zones) {
@@ -121,42 +171,18 @@ export default async function TicketDetailPage({ params }: Props) {
     const price = Math.min(...(selling.length ? selling : zones).map(zone => Number(zone.price ?? basePrice)));
     ticket = { ...ticket, price: price.toFixed(2), available, ticketType: "GA zones" };
   }
+  if (unknown) {
+    // The stored price and stock may be wrong for this event, and everything
+    // on the ticket is sent to the browser.
+    ticket = { ...ticket, price: null, quota: undefined, reserved: undefined, sold: undefined, available: undefined };
+  }
 
   // GA max-per-order: honour maxPerUser if set; fall back to quota cap at 10; default 1.
   const gaMaxQuantity = ticket.quota
     ? Math.min(ticket.maxPerUser ?? ticket.quota, Math.min(ticket.quota, 10))
     : 1;
 
-  let relatedEvents: Array<{
-    id: string;
-    title: string;
-    priceDecimal: string;
-    event?: {
-      title?: string | null;
-      startsAt?: string | null;
-      venueName?: string | null;
-    } | null;
-  }> = [];
-  try {
-    const data = await executePublicQuery(TicketsBrowseDocument, { first: 4 });
-    const candidates = (data?.ticketsConnection?.edges ?? [])
-      .map((edge) => edge.node)
-      .filter((node) => node.id !== ticket.id)
-      .slice(0, 3);
-    const offers = await Promise.all(candidates.map(async item => {
-      if (!item.seatingPlan) return item;
-      try {
-        const balances = await executePublicQuery(ZoneBalancesDocument, { id: item.seatingPlan.id });
-        const offer = listingOffer(balances.seatingPlan, item.priceDecimal);
-        return offer ? { ...item, priceDecimal: offer.price } : null;
-      } catch {
-        return null;
-      }
-    }));
-    relatedEvents = offers.filter(item => item !== null);
-  } catch {
-    relatedEvents = [];
-  }
+  const relatedEvents = await getRelatedEvents(ticket.id).catch(() => []);
 
   // GA availability: compute coarse bucket from quota counters.
   // For seated tickets the seats page handles per-section availability.
@@ -225,13 +251,15 @@ export default async function TicketDetailPage({ params }: Props) {
 
             {/* Top-left badges */}
             <div className="absolute top-4 left-4 flex gap-2 z-10">
-              <Badge
-                tone="neutral"
-                dot
-                className="bg-black/40 text-white border-white/25"
-              >
-                {availabilityLabel}
-              </Badge>
+              {!unknown && (
+                <Badge
+                  tone="neutral"
+                  dot
+                  className="bg-black/40 text-white border-white/25"
+                >
+                  {availabilityLabel}
+                </Badge>
+              )}
               <Badge
                 tone="neutral"
                 className="bg-black/40 text-white border-white/25"
@@ -338,7 +366,7 @@ export default async function TicketDetailPage({ params }: Props) {
                       {ticket.ticketType ?? "General Admission"}
                     </span>
                     <span className="text-sm font-semibold font-mono tabular-nums text-ink">
-                      ${parseFloat(ticket.price).toFixed(2)}
+                      ${Number(ticket.price).toFixed(2)}
                     </span>
                   </div>
                   <div className="flex items-center justify-between">
@@ -385,7 +413,7 @@ export default async function TicketDetailPage({ params }: Props) {
                       title={item.event?.title || item.title}
                       venue={item.event?.venueName || "Venue TBA"}
                       date={date}
-                      priceFromCents={Math.round(Number(item.priceDecimal) * 100)}
+                      priceFromCents={item.price === null ? null : Math.round(Number(item.price) * 100)}
                       href={`/tickets/${item.id}`}
                     />
                   );
