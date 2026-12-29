@@ -11,8 +11,10 @@ import com.ticketing.orders.entity.OrderType;
 import com.ticketing.orders.entity.OutboxMessage;
 import com.ticketing.orders.event.OrderCreatedEvent;
 import com.ticketing.orders.exception.NotFoundException;
+import com.ticketing.orders.exception.OrderTotalTooHighException;
 import com.ticketing.orders.grpc.SeatDetail;
 import com.ticketing.orders.kafka.KafkaTraceContext;
+import com.ticketing.orders.pricing.OrderAmounts;
 import com.ticketing.orders.repository.OrderRepository;
 import com.ticketing.orders.repository.OrderSeatRepository;
 import com.ticketing.orders.repository.OrderTicketRepository;
@@ -24,6 +26,7 @@ import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
 import java.math.BigDecimal;
+import java.math.RoundingMode;
 import java.time.OffsetDateTime;
 import java.util.List;
 import java.util.UUID;
@@ -89,6 +92,7 @@ public class SeatedOrderTransactionService {
      * @param requestFingerprint sha256 of the request body when created with an Idempotency-Key, else null
      * @return the created order as a response DTO (with seat summaries)
      * @throws NotFoundException if the local OrderTicket replica does not exist
+     * @throws OrderTotalTooHighException if the total is more than one order may have
      */
     @Transactional
     public OrderResponse createSeatedOrderTransactional(
@@ -101,6 +105,13 @@ public class SeatedOrderTransactionService {
             OrderType orderType,
             UUID sectionId,
             String requestFingerprint) {
+
+        // The prices come from the reservation, rounded as order_seats stores them.
+        OrderAmounts amounts = OrderAmounts.ofSeats(
+                seats.stream().map(seat -> new BigDecimal(seat.getPrice())).toList());
+        if (amounts.exceedsOrderLimit()) {
+            throw new OrderTotalTooHighException();
+        }
 
         // Require the local ticket replica — for seated orders we do not have a
         // fresh gRPC title/price in the venue response, so we fall back to what
@@ -123,7 +134,7 @@ public class SeatedOrderTransactionService {
                         UUID.fromString(seat.getSeatId()),
                         UUID.fromString(seat.getSectionId()),
                         seat.getSeatLabel(),
-                        new BigDecimal(seat.getPrice())))
+                        new BigDecimal(seat.getPrice()).setScale(2, RoundingMode.HALF_UP)))
                 .collect(Collectors.toList());
         orderSeatRepository.saveAll(orderSeats);
 
@@ -137,7 +148,7 @@ public class SeatedOrderTransactionService {
                         userId.toString(),
                         ticketId.toString(),
                         ticket.getTitle(),
-                        ticket.getPrice(),
+                        amounts.unitPrice(),
                         order.getExpiresAt().toString(),
                         reservationId.toString(),
                         quantity,

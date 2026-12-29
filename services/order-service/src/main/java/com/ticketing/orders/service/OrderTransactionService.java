@@ -8,8 +8,10 @@ import com.ticketing.orders.entity.OrderStatus;
 import com.ticketing.orders.entity.OrderTicket;
 import com.ticketing.orders.entity.OutboxMessage;
 import com.ticketing.orders.event.OrderCreatedEvent;
+import com.ticketing.orders.exception.OrderTotalTooHighException;
 import com.ticketing.orders.grpc.ReserveQuotaResponse;
 import com.ticketing.orders.kafka.KafkaTraceContext;
+import com.ticketing.orders.pricing.OrderAmounts;
 import com.ticketing.orders.repository.OrderRepository;
 import com.ticketing.orders.repository.OrderTicketRepository;
 import com.ticketing.orders.repository.OutboxRepository;
@@ -70,6 +72,9 @@ public class OrderTransactionService {
      * <p>If this transaction fails, the caller is responsible for calling
      * ReleaseReservation as compensation.
      *
+     * <p>The price is the one in the reservation's answer, and it is stored on the order. The
+     * local ticket copy can lag behind an edit, and it keeps changing after the order is made.
+     *
      * @param userId         the authenticated user placing the order
      * @param ticketId       the ticket being purchased
      * @param reserveResponse the gRPC ReserveQuota response (contains title, price, etc.)
@@ -77,11 +82,17 @@ public class OrderTransactionService {
      * @param quantity       number of units being purchased
      * @param requestFingerprint sha256 of the request body when created with an Idempotency-Key, else null
      * @return the created order as a response DTO
+     * @throws OrderTotalTooHighException if the total is more than one order may have
      */
     @Transactional
     public OrderResponse createOrderTransactional(
             UUID userId, UUID ticketId, ReserveQuotaResponse reserveResponse,
             UUID reservationId, int quantity, String requestFingerprint) {
+
+        OrderAmounts amounts = OrderAmounts.ofUnits(new BigDecimal(reserveResponse.getPrice()), quantity);
+        if (amounts.exceedsOrderLimit()) {
+            throw new OrderTotalTooHighException();
+        }
 
         // Upsert the local ticket replica from the authoritative gRPC response.
         // In normal production flow this row already exists (written by TicketEventConsumer
@@ -99,6 +110,7 @@ public class OrderTransactionService {
         OffsetDateTime expiresAt = OffsetDateTime.now().plusMinutes(expirationMinutes);
         Order order = new Order(userId, OrderStatus.CREATED, expiresAt, ticket, reservationId, quantity);
         order.setRequestFingerprint(requestFingerprint);
+        order.setUnitPrice(amounts.unitPrice());
         orderRepository.save(order);
 
         // Write outbox message in the same transaction — this is the invariant that
@@ -110,7 +122,7 @@ public class OrderTransactionService {
                         userId.toString(),
                         ticketId.toString(),
                         ticket.getTitle(),
-                        ticket.getPrice(),
+                        amounts.unitPrice(),
                         order.getExpiresAt().toString(),
                         reservationId.toString(),
                         quantity,

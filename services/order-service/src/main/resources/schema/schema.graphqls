@@ -13,7 +13,7 @@ type Order @key(fields: "id") {
   createdAt: String!
   # Reserved seats for seated orders; empty for GA orders.
   seats: [OrderSeat!]!
-  # Fee breakdown (computed on read)
+  # What the order cost when it was made, or was charged once paid; not today's price
   subtotal: String!
   serviceFee: String!
   facilityFee: String!

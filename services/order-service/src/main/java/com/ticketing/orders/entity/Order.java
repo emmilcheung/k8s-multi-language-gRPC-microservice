@@ -12,6 +12,7 @@ import jakarta.persistence.PrePersist;
 import jakarta.persistence.PreUpdate;
 import jakarta.persistence.Table;
 import jakarta.persistence.Version;
+import java.math.BigDecimal;
 import java.time.OffsetDateTime;
 import java.util.UUID;
 
@@ -83,6 +84,14 @@ public class Order {
     @Column(name = "cancel_reason", length = 40)
     private CancelReason cancelReason;
 
+    /**
+     * Price of one ticket when the order was made; later price edits never touch it. Null for
+     * a seated order, whose prices are in {@code order_seats}, and for a general-admission
+     * order completed before this column existed.
+     */
+    @Column(name = "unit_price", precision = 12, scale = 2, updatable = false)
+    private BigDecimal unitPrice;
+
     /** Amount payment-service charged, in minor units; null if not known. */
     @Column(name = "captured_amount")
     private Integer capturedAmount;
@@ -107,6 +116,14 @@ public class Order {
     @PreUpdate
     void preUpdate() {
         this.updatedAt = OffsetDateTime.now();
+    }
+
+    public BigDecimal getUnitPrice() {
+        return unitPrice;
+    }
+
+    public void setUnitPrice(BigDecimal unitPrice) {
+        this.unitPrice = unitPrice;
     }
 
     public Integer getCapturedAmount() {

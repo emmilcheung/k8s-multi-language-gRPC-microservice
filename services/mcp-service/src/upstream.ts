@@ -14,6 +14,7 @@ export type FailureCode =
   | 'RATE_LIMITED'
   | 'IDEMPOTENCY_KEY_EXHAUSTED'
   | 'IDEMPOTENCY_KEY_REUSED'
+  | 'ORDER_TOTAL_TOO_HIGH'
   | 'NO_DEFAULT_PAYMENT_METHOD'
   | 'SEATING_PLAN_IS_AUTO_ASSIGN'
   | 'SEATING_PLAN_IS_MANUAL'
@@ -34,6 +35,8 @@ const MESSAGES: Record<FailureCode, string> = {
     'This idempotency key belongs to an earlier attempt whose reservation is no longer active. Retry with a new idempotencyKey.',
   IDEMPOTENCY_KEY_REUSED:
     'This idempotency key was already used with different arguments. Use a new idempotencyKey for a different request.',
+  ORDER_TOTAL_TOO_HIGH:
+    'The total is too high for one order. An order can be at most $999,999.99, fees included. Nothing was ordered or held. Choose fewer tickets and use a new idempotencyKey.',
   NO_DEFAULT_PAYMENT_METHOD:
     'No default payment method is set. Ask the user to set one in Settings, or use pay_for_order with a savedPaymentMethodId from list_payment_methods.',
   SEATING_PLAN_IS_AUTO_ASSIGN:
@@ -82,9 +85,11 @@ interface UpstreamOptions {
   timeoutMs?: number;
 }
 
-const IDEMPOTENCY_CODES = new Set<FailureCode>([
+/** Codes order-service sends that tell the agent what to change. */
+const ORDER_REFUSAL_CODES = new Set<FailureCode>([
   'IDEMPOTENCY_KEY_EXHAUSTED',
   'IDEMPOTENCY_KEY_REUSED',
+  'ORDER_TOTAL_TOO_HIGH',
 ]);
 
 async function readJson(res: Response): Promise<unknown> {
@@ -108,7 +113,7 @@ async function classify(res: Response): Promise<FailureCode> {
     const body = (await readJson(res)) as
       { error?: { code?: unknown } } | undefined;
     const code = body?.error?.code as FailureCode;
-    if (IDEMPOTENCY_CODES.has(code)) return code;
+    if (ORDER_REFUSAL_CODES.has(code)) return code;
     return status === 409 ? 'CONFLICT' : 'INVALID_REQUEST';
   }
   if (status === 400) return 'INVALID_REQUEST';

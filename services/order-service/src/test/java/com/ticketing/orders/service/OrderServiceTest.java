@@ -15,6 +15,7 @@ import com.ticketing.orders.exception.BadRequestException;
 import com.ticketing.orders.exception.ConflictException;
 import com.ticketing.orders.exception.ForbiddenException;
 import com.ticketing.orders.exception.NotFoundException;
+import com.ticketing.orders.exception.OrderTotalTooHighException;
 import com.ticketing.orders.grpc.AutoAssignAndReserveResponse;
 import com.ticketing.orders.grpc.GetSeatingPlanResponse;
 import com.ticketing.orders.grpc.GetTicketResponse;
@@ -33,6 +34,9 @@ import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.ArgumentCaptor;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
@@ -1452,5 +1456,146 @@ class OrderServiceTest {
                 .isInstanceOf(BadRequestException.class);
         verify(venueServiceClient, never()).reserveHeldSeats(any(), any(), any(), any(), any(), any());
         assertNothingWritten();
+    }
+
+    // ── An order that cannot be charged is not made ──────────────────────────
+
+    /** One request at {@code prices} per seat, or per ticket when there is no plan. */
+    private CreateOrderRequest pricedRequest(String kind, List<String> prices) {
+        CreateOrderRequest req = new CreateOrderRequest();
+        req.setTicketId(ticketId.toString());
+        req.setQuantity(prices.size());
+        when(orderTicketRepository.findById(ticketId)).thenReturn(Optional.of(ticket));
+        when(orderRepository.save(any(Order.class))).thenAnswer(inv -> inv.getArgument(0));
+        if ("ga".equals(kind)) {
+            when(ticketServiceClient.reserveQuota(
+                    eq(ticketId.toString()), any(UUID.class), eq(userId), eq(prices.size()), any(Instant.class)))
+                    .thenAnswer(inv -> buildReserveResponse(inv.getArgument(1), prices.size()).toBuilder()
+                            .setPrice(prices.getFirst()).build());
+            return req;
+        }
+        UUID planId = UUID.randomUUID();
+        UUID sectionId = UUID.randomUUID();
+        List<SeatDetail> seats = prices.stream()
+                .map(price -> buildSeatDetail(UUID.randomUUID(), sectionId, "A1").toBuilder()
+                        .setPrice(price).build())
+                .toList();
+        req.setPlanId(planId.toString());
+        if ("seated_manual".equals(kind)) {
+            stubActivePlan(planId, "manual");
+            req.setSeatIds(seats.stream().map(SeatDetail::getSeatId).toList());
+            when(venueServiceClient.reserveHeldSeats(
+                    anyString(), anyString(), any(UUID.class), eq(userId), anyList(), any(Instant.class)))
+                    .thenReturn(ReserveHeldSeatsResponse.newBuilder().setSuccess(true).addAllSeats(seats).build());
+        } else {
+            stubActivePlan(planId, "auto");
+            req.setSectionId(sectionId.toString());
+            when(venueServiceClient.autoAssignAndReserve(
+                    anyString(), anyString(), anyString(), any(UUID.class), eq(userId),
+                    eq(prices.size()), any(Instant.class)))
+                    .thenReturn(AutoAssignAndReserveResponse.newBuilder().setSuccess(true).addAllSeats(seats).build());
+        }
+        return req;
+    }
+
+    private OrderResponse place(String kind, CreateOrderRequest req, String key) {
+        return ("ga".equals(kind)
+                ? orderService.createOrder(userId, req, key)
+                : orderService.createSeatedOrder(userId, req, key)).order();
+    }
+
+    private void verifyReleased(String kind, int times) {
+        if ("ga".equals(kind)) {
+            verify(ticketServiceClient, times(times)).releaseReservation(any(UUID.class), eq("COMPENSATION"));
+        } else {
+            verify(venueServiceClient, times(times)).releaseSeatReservation(any(UUID.class), eq("COMPENSATION"));
+        }
+    }
+
+    @ParameterizedTest
+    @CsvSource({
+            "ga, 454544.08, 454544.08, 999999.98",
+            "seated_manual, 454544.08, 454544.08, 999999.98",
+            "seated_auto, 454544.08, 454544.08, 999999.98",
+            // Two equal prices cannot add up to exactly the limit.
+            "seated_manual, 454544.08, 454544.09, 999999.99",
+            "seated_auto, 454544.08, 454544.09, 999999.99"})
+    void orderUpToTheHighestTotal_isMade(String kind, String first, String second, String total) {
+        OrderResponse order = place(kind, pricedRequest(kind, List.of(first, second)), null);
+
+        assertThat(order.getTotal()).isEqualTo(total);
+        verify(orderRepository).save(any(Order.class));
+        verify(outboxRepository).save(any());
+        verifyReleased(kind, 0);
+    }
+
+    @Test
+    void gaOrderAtExactlyTheHighestTotal_isMade() {
+        OrderResponse order = place("ga",
+                pricedRequest("ga", Collections.nCopies(22, "41320.95")), null);
+
+        assertThat(order.getTotal()).isEqualTo("999999.99");
+        verifyReleased("ga", 0);
+    }
+
+    @ParameterizedTest
+    @CsvSource({
+            // $1,000,000.00, one cent above the limit.
+            "ga, 454544.09", "seated_manual, 454544.09", "seated_auto, 454544.09",
+            // Above what the integer columns hold.
+            "ga, 9999999999.99", "seated_manual, 9999999999.99", "seated_auto, 9999999999.99"})
+    void orderAboveTheHighestTotal_leavesNothingAndReturnsThePlaces(String kind, String price) {
+        CreateOrderRequest req = pricedRequest(kind, List.of(price, price));
+
+        for (int attempt = 1; attempt <= 2; attempt++) {
+            assertThatThrownBy(() -> place(kind, req, null))
+                    .isInstanceOf(OrderTotalTooHighException.class)
+                    .hasMessageContaining("too high for one order")
+                    .hasMessageContaining("$999,999.99");
+            verifyReleased(kind, attempt);
+        }
+        assertNothingWritten();
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"ga", "seated_manual", "seated_auto"})
+    void keyedOrderAboveTheHighestTotal_alsoReturnsThePlaces(String kind) {
+        CreateOrderRequest req = pricedRequest(kind, List.of("454544.09", "454544.09"));
+
+        assertThatThrownBy(() -> place(kind, req, KEY)).isInstanceOf(OrderTotalTooHighException.class);
+
+        verifyReleased(kind, 1);
+        assertNothingWritten();
+        assertThat(meterRegistry.counter("order.keyed.uncompensated", "flow", kind).count()).isZero();
+
+        // The key's reservation is released for good, so sending it again reserves nothing.
+        var released = new com.ticketing.orders.grpc.ReservationReleasedException("released");
+        when(ticketServiceClient.reserveQuota(
+                anyString(), any(UUID.class), any(UUID.class), anyInt(), any(Instant.class))).thenThrow(released);
+        when(venueServiceClient.reserveHeldSeats(
+                anyString(), anyString(), any(UUID.class), any(UUID.class), anyList(), any(Instant.class)))
+                .thenThrow(released);
+        when(venueServiceClient.autoAssignAndReserve(
+                anyString(), anyString(), anyString(), any(UUID.class), any(UUID.class), anyInt(), any(Instant.class)))
+                .thenThrow(released);
+        assertThatThrownBy(() -> place(kind, req, KEY))
+                .isInstanceOf(com.ticketing.orders.exception.IdempotencyKeyExhaustedException.class);
+        assertNothingWritten();
+        verifyReleased(kind, 1);
+    }
+
+    @Test
+    void paidOrderThatCannotBeFulfilled_keepsTheAmountThatWasCaptured() {
+        for (OrderStatus status : List.of(OrderStatus.AWAITING_PAYMENT, OrderStatus.CANCELLED)) {
+            Order order = gaOrder(status);
+            lockReturns(order);
+            when(ticketServiceClient.finalizeReservation(eq(order.getReservationId()), anyString()))
+                    .thenReturn(false);
+
+            orderService.markComplete(orderId, 5649);
+
+            assertThat(order.getCancelReason()).isEqualTo(CancelReason.UNFULFILLABLE_REFUNDED);
+            assertThat(OrderResponse.from(order, List.of()).getTotal()).isEqualTo("56.49");
+        }
     }
 }

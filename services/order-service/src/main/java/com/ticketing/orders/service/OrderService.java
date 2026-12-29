@@ -20,6 +20,7 @@ import com.ticketing.orders.exception.ForbiddenException;
 import com.ticketing.orders.exception.IdempotencyKeyExhaustedException;
 import com.ticketing.orders.exception.IdempotencyKeyReusedException;
 import com.ticketing.orders.exception.NotFoundException;
+import com.ticketing.orders.exception.OrderTotalTooHighException;
 import com.ticketing.orders.grpc.AutoAssignAndReserveResponse;
 import com.ticketing.orders.grpc.GetTicketResponse;
 import com.ticketing.orders.grpc.ReserveHeldSeatsResponse;
@@ -248,8 +249,10 @@ public class OrderService {
                 if (winner.isPresent()) {
                     return winner.get();
                 }
-                keyedFailureUncompensated("ga", resId);
-                throw e; // keyed requests never compensate, see keyedWinner
+                if (!(e instanceof OrderTotalTooHighException)) {
+                    keyedFailureUncompensated("ga", resId);
+                    throw e; // a keyed request keeps its reservation, see keyedWinner
+                }
             }
             // Compensation: release the reservation so inventory is returned immediately.
             log.error("Order TX failed after successful ReserveQuota — compensating reservationId={} ticketId={}",
@@ -379,8 +382,10 @@ public class OrderService {
                     if (winner.isPresent()) {
                         return winner.get();
                     }
-                    keyedFailureUncompensated("seated_manual", resId);
-                    throw e; // keyed requests never compensate, see keyedWinner
+                    if (!(e instanceof OrderTotalTooHighException)) {
+                        keyedFailureUncompensated("seated_manual", resId);
+                        throw e; // a keyed request keeps its reservation, see keyedWinner
+                    }
                 }
                 log.error("Seated order TX failed after ReserveHeldSeats — compensating "
                         + "reservationId={} ticketId={}", resId, ticketId, e);
@@ -433,8 +438,10 @@ public class OrderService {
                 if (winner.isPresent()) {
                     return winner.get();
                 }
-                keyedFailureUncompensated("seated_auto", resId);
-                throw e; // keyed requests never compensate, see keyedWinner
+                if (!(e instanceof OrderTotalTooHighException)) {
+                    keyedFailureUncompensated("seated_auto", resId);
+                    throw e; // a keyed request keeps its reservation, see keyedWinner
+                }
             }
             log.error("Seated order TX failed after AutoAssignAndReserve — compensating "
                     + "reservationId={} ticketId={}", resId, ticketId, e);
@@ -471,8 +478,12 @@ public class OrderService {
     /**
      * A keyed create failed after a successful reserve. The reservation is shared by every
      * request with this key (same derived id), so releasing it could strand a sibling's
-     * committed order (oversell): a keyed request NEVER compensates. Instead return the
+     * committed order (oversell): a keyed request does not compensate. Instead return the
      * winning order if there is one; the caller rethrows the original failure otherwise.
+     *
+     * <p>One failure does compensate: a refused total ({@link OrderTotalTooHighException}).
+     * The other requests with the key have the same reservation, so the same prices, and are
+     * refused as well. A retry with the key is then answered as exhausted.
      *
      * <p>Cost: a failed keyed order holds its quota until the reservation expires. The expiry
      * is order.expiration.minutes + 1 (default 16 min, set in this class); ticket-service
@@ -682,6 +693,7 @@ public class OrderService {
             if (order.getCancelReason() == CancelReason.UNFULFILLABLE_REFUNDED) {
                 return;
             }
+            order.setCapturedAmount(capturedAmount);
             if (!order.isAwaitingPayment()) {
                 markUnfulfillable(order, "ORDER_CANCELLED");
                 return;
@@ -696,7 +708,6 @@ public class OrderService {
             }
 
             order.setStatus(OrderStatus.COMPLETE);
-            order.setCapturedAmount(capturedAmount);
             orderRepository.save(order);
 
             List<OrderSeat> seats = orderSeatRepository.findAllByOrderId(orderId);

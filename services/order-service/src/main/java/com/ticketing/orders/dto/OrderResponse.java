@@ -5,9 +5,9 @@ import com.ticketing.orders.entity.Order;
 import com.ticketing.orders.entity.OrderSeat;
 import com.ticketing.orders.entity.OrderStatus;
 import com.ticketing.orders.entity.OrderType;
+import com.ticketing.orders.pricing.OrderAmounts;
 
 import java.math.BigDecimal;
-import java.math.RoundingMode;
 import java.time.OffsetDateTime;
 import java.util.Collections;
 import java.util.List;
@@ -63,11 +63,12 @@ public class OrderResponse {
         r.updatedAt = order.getUpdatedAt();
         r.orderType = order.getOrderType();
         r.planId = order.getPlanId();
+        OrderAmounts amounts = OrderAmounts.of(order, orderSeats);
         if (order.getTicket() != null) {
             r.ticket = new TicketSummary(
                     order.getTicket().getId(),
                     order.getTicket().getTitle(),
-                    order.getTicket().getPrice(),
+                    amounts.unitPrice(),
                     order.getTicket().getStartsAt()
             );
         }
@@ -77,67 +78,17 @@ public class OrderResponse {
                         .map(s -> new SeatSummary(s.getSeatId(), s.getSectionId(),
                                 s.getSeatLabel(), s.getPrice()))
                         .collect(Collectors.toList());
-        computeFees(r, order, orderSeats);
+        r.subtotal = amounts.subtotal().toPlainString();
+        r.serviceFee = amounts.serviceFee().toPlainString();
+        r.facilityFee = amounts.facilityFee().toPlainString();
+        r.tax = amounts.tax().toPlainString();
+        r.total = amounts.total().toPlainString();
         return r;
-    }
-
-    /**
-     * Compute fee breakdown (subtotal, service fee, facility fee, tax, total).
-     * Fees are computed on read as a pure function of the order's subtotal and ticket count.
-     *
-     * @param response the response to populate
-     * @param order the persisted order
-     * @param orderSeats the seats associated with the order (empty for GA)
-     */
-    private static void computeFees(OrderResponse response, Order order, List<OrderSeat> orderSeats) {
-        // Determine subtotal in cents
-        int subtotalCents;
-        int ticketCount;
-
-        if (orderSeats != null && !orderSeats.isEmpty()) {
-            // Seated order: sum of seat prices in cents
-            subtotalCents = orderSeats.stream()
-                    .mapToInt(seat -> {
-                        BigDecimal price = seat.getPrice();
-                        if (price == null) {
-                            return 0;
-                        }
-                        return price.multiply(BigDecimal.valueOf(100))
-                                .setScale(0, RoundingMode.HALF_UP)
-                                .intValueExact();
-                    })
-                    .sum();
-            ticketCount = orderSeats.size();
-        } else {
-            // GA order: ticket price × quantity
-            if (order.getTicket() != null && order.getTicket().getPrice() != null) {
-                BigDecimal ticketPrice = order.getTicket().getPrice();
-                int ticketPriceCents = ticketPrice.multiply(BigDecimal.valueOf(100))
-                        .setScale(0, RoundingMode.HALF_UP)
-                        .intValueExact();
-                subtotalCents = ticketPriceCents * order.getQuantity();
-            } else {
-                subtotalCents = 0;
-            }
-            ticketCount = order.getQuantity();
-        }
-
-        // Compute fees
-        int serviceFeeCents = Math.round(subtotalCents * 0.10f);
-        int facilityFeeCents = ticketCount * 150;  // $1.50 per ticket
-        int taxCents = 0;
-        int totalCents = subtotalCents + serviceFeeCents + facilityFeeCents + taxCents;
-
-        // Convert cents to dollar strings
-        response.subtotal = BigDecimal.valueOf(subtotalCents, 2).toPlainString();
-        response.serviceFee = BigDecimal.valueOf(serviceFeeCents, 2).toPlainString();
-        response.facilityFee = BigDecimal.valueOf(facilityFeeCents, 2).toPlainString();
-        response.tax = BigDecimal.valueOf(taxCents, 2).toPlainString();
-        response.total = BigDecimal.valueOf(totalCents, 2).toPlainString();
     }
 
     // ── nested DTO ────────────────────────────────────────────────────────────
 
+    /** @param price what one ticket cost in this order, not the ticket's price now */
     public record TicketSummary(UUID id, String title, BigDecimal price, OffsetDateTime startsAt) {}
 
     // ── accessors ─────────────────────────────────────────────────────────────
