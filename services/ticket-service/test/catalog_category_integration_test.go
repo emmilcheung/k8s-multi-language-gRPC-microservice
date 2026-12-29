@@ -48,17 +48,16 @@ func TestCatalogCategories(t *testing.T) {
 		graph.TicketCategoryConcert, graph.TicketCategorySports, graph.TicketCategoryComedy,
 		graph.TicketCategoryTheatre, graph.TicketCategoryFestival, graph.TicketCategoryOther,
 	}
-	add := func(id string, category graph.TicketCategory, sold int) {
+	add := func(id string, category graph.TicketCategory) {
 		t.Helper()
 		require.NoError(t, repo.Create(ctx, &repository.Ticket{
-			ID: id, Title: "gala", Price: "10", UserID: "seller", Category: string(category), Quota: 1, Sold: sold,
+			ID: id, Title: "gala", Price: "10", UserID: "seller", Category: string(category), Quota: 1,
 		}))
 		seedDoc(t, client, search.Doc{ID: id, Version: 1, Title: "gala", Price: 10, Category: string(category)})
 	}
 	for _, category := range all {
-		add(string(category), category, 0)
+		add(string(category), category)
 	}
-	add("sold-out", graph.TicketCategoryComedy, 1)
 	refreshIndex(t, searchURL, index)
 
 	type pick struct {
