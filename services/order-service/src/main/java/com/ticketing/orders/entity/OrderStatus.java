@@ -4,7 +4,7 @@ import com.fasterxml.jackson.annotation.JsonValue;
 
 /**
  * Valid status values for an order.
- * REFUNDED is a response-only projection for non-cancelled orders with refunded_at set.
+ * REFUNDED is a response-only projection for completed orders with refunded_at set.
  *
  * <p>{@link JsonValue} serializes the enum as lowercase JSON strings
  * (e.g. {@code "created"}) so the client-side TypeScript types match.</p>

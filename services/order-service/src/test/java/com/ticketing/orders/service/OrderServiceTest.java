@@ -65,7 +65,6 @@ import static org.mockito.ArgumentMatchers.anyList;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.atLeastOnce;
-import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
@@ -626,124 +625,142 @@ class OrderServiceTest {
         return captor.getAllValues().stream().map(OutboxMessage::getTopic).toList();
     }
 
-    // R refund, C capture, L released, U unavailable, E expiry, B buyer cancel, F payment failure.
+    private String refundEvent(UUID buyer, UUID payment, UUID refund) {
+        return """
+                {"type":"payments.refund.completed","source":"payment-service","time":"2026-01-02T00:00:00Z",
+                 "data":{"orderId":"%s","userId":"%s","paymentId":"%s","refundId":"%s","amount":2199}}
+                """.formatted(orderId, buyer, payment, refund);
+    }
+
+    private void deliverRefund(String event, boolean accepted) {
+        var listener = new PaymentEventConsumer(orderService, new ObjectMapper());
+        var record = new ConsumerRecord<>(RefundCompleted.TOPIC, 0, 1, "private-key", event);
+        Acknowledgment ack = mock(Acknowledgment.class);
+        if (accepted) {
+            listener.onRefundCompleted(record, ack);
+            verify(ack).acknowledge();
+        } else {
+            assertThatThrownBy(() -> listener.onRefundCompleted(record, ack))
+                    .isInstanceOf(IllegalArgumentException.class).hasNoCause();
+            verify(ack, never()).acknowledge();
+        }
+    }
+
     @ParameterizedTest
     @CsvSource({
-        "R,    CREATED,   ,                        , REFUNDED,   ''",
-        "RCRC, COMPLETE,  ,                    2345, REFUNDED,   refunded",
-        "CRRC, COMPLETE,  ,                    2345, REFUNDED,   completed refunded",
-        "RL,   CANCELLED, UNFULFILLABLE_REFUNDED,2345,CANCELLED, cancelled unfulfillable",
-        "LR,   CANCELLED, UNFULFILLABLE_REFUNDED,2345,CANCELLED, cancelled unfulfillable",
-        "RUC,  COMPLETE,  ,                    2345, REFUNDED,   refunded",
-        "URC,  COMPLETE,  ,                    2345, REFUNDED,   refunded",
-        "RUL,  CANCELLED, UNFULFILLABLE_REFUNDED,2345,CANCELLED, cancelled unfulfillable",
-        "RUE,  CANCELLED, EXPIRED,                 , CANCELLED,  cancelled",
-        "RE,   CANCELLED, EXPIRED,                 , CANCELLED,  cancelled",
-        "ER,   CANCELLED, EXPIRED,                 , CANCELLED,  cancelled",
-        "RB,   CANCELLED, CANCELLED_BY_USER,       , CANCELLED,  cancelled",
-        "BR,   CANCELLED, CANCELLED_BY_USER,       , CANCELLED,  cancelled",
-        "RF,   CANCELLED, PAYMENT_FAILED,          , CANCELLED,  cancelled",
-        "FR,   CANCELLED, PAYMENT_FAILED,          , CANCELLED,  cancelled",
-        "RBC,  CANCELLED, UNFULFILLABLE_REFUNDED,2345,CANCELLED, cancelled unfulfillable"
+        "CREATED,          false, CREATED",
+        "AWAITING_PAYMENT, false, AWAITING_PAYMENT",
+        "CANCELLED,        true,  CANCELLED",
+        "COMPLETE,         true,  REFUNDED"
     })
-    void refundAndCaptureSequence(String steps, OrderStatus state, CancelReason reason,
-                                  Integer captured, OrderStatus visible, String topics) {
-        Order order = gaOrder(OrderStatus.CREATED);
+    void refundByState(OrderStatus state, boolean accepted, OrderStatus visible) {
+        Order order = gaOrder(state);
         lockReturns(order);
         when(orderRepository.findByIdWithTicket(orderId)).thenReturn(Optional.of(order));
-        RefundCompleted refund = new RefundCompleted(orderId, userId, UUID.randomUUID(),
-                UUID.randomUUID(), 2199, OffsetDateTime.now());
-        for (char step : steps.toCharArray()) {
-            switch (step) {
-                case 'R' -> orderService.markRefunded(refund);
-                case 'C', 'L' -> {
-                    doReturn(step == 'C').when(ticketServiceClient)
-                            .finalizeReservation(any(), anyString());
-                    orderService.markComplete(orderId, 2345);
-                }
-                case 'U' -> {
-                    doThrow(Status.UNAVAILABLE.asRuntimeException()).when(ticketServiceClient)
-                            .finalizeReservation(any(), anyString());
-                    assertThatThrownBy(() -> orderService.markComplete(orderId, 2345))
-                            .isInstanceOf(StatusRuntimeException.class);
-                }
-                case 'E' -> orderService.expireOrder(orderId);
-                case 'B' -> orderService.cancelOrder(orderId, userId);
-                case 'F' -> orderService.markPaymentFailed(orderId);
-                default -> throw new AssertionError(step);
-            }
+        UUID payment = UUID.randomUUID();
+        UUID refund = UUID.randomUUID();
+        boolean complete = state == OrderStatus.COMPLETE;
+        boolean cancelled = state == OrderStatus.CANCELLED;
+        CancelReason reason = cancelled ? CancelReason.EXPIRED : null;
+        order.setCancelReason(reason);
+        if (complete) {
+            order.setCapturedPaymentId(payment);
+            order.setCapturedAmount(2345);
         }
+        String first = refundEvent(userId, payment, refund);
+        deliverRefund(refundEvent(userId, UUID.randomUUID(), refund), cancelled);
+        deliverRefund(refundEvent(UUID.randomUUID(), payment, refund), cancelled);
+        assertThat(order.getRefundedAt()).isNull();
+        deliverRefund(first, accepted);
+        deliverRefund(first.replace("01-02", "01-03"), accepted);
+        deliverRefund(refundEvent(userId, UUID.randomUUID(), refund), cancelled);
+        deliverRefund(refundEvent(userId, payment, UUID.randomUUID()), cancelled);
+
         assertThat(order.getStatus()).isEqualTo(state);
         assertThat(order.getCancelReason()).isEqualTo(reason);
-        assertThat(order.getCapturedAmount()).isEqualTo(captured);
+        assertThat(order.getCapturedAmount()).isEqualTo(complete ? 2345 : null);
         assertThat(OrderResponse.from(order).getStatus()).isEqualTo(visible);
         assertThat(orderService.refundEligibility(orderId, userId).eligible()).isFalse();
-        if (visible == OrderStatus.REFUNDED) {
-            assertThat(order.getRefundedAt()).isEqualTo(refund.time());
-            assertThat(OrderResponse.from(order).getTotal()).isEqualTo(captured == null ? "21.99" : "23.45");
-        }
-        if (topics.isEmpty()) {
+        if (!complete) {
+            assertThat(order.getRefundedAt()).isNull();
+            verify(orderRepository, never()).save(any());
             verify(outboxRepository, never()).save(any());
-            verify(ticketServiceClient, never()).finalizeReservation(any(), anyString());
+            if (cancelled) {
+                return;
+            }
+            assertThat(order.isAwaitingPayment()).isTrue();
+            when(ticketServiceClient.finalizeReservation(any(), anyString())).thenReturn(true);
+            orderService.markComplete(orderId, 2345, payment);
+            deliverRefund(first, true);
+            deliverRefund(first, true);
+            assertThat(outboxTopics()).containsExactly("orders.order.completed", "orders.order.refunded");
         } else {
-            assertThat(outboxTopics()).containsExactlyElementsOf(java.util.Arrays.stream(topics.split(" "))
-                    .map(name -> "orders.order." + name).toList());
+            assertThat(outboxTopics()).containsExactly("orders.order.refunded");
         }
+        assertThat(order.getStatus()).isEqualTo(OrderStatus.COMPLETE);
+        assertThat(order.getCancelReason()).isNull();
+        assertThat(order.getRefundId()).isEqualTo(refund);
+        assertThat(order.getRefundedAt()).isEqualTo(OffsetDateTime.parse("2026-01-02T00:00:00Z"));
+        assertThat(order.getRefundAmount()).isEqualTo(2199);
+        assertThat(order.getCapturedAmount()).isEqualTo(2345);
+        assertThat(OrderResponse.from(order).getStatus()).isEqualTo(OrderStatus.REFUNDED);
+        assertThat(OrderResponse.from(order).getTotal()).isEqualTo("23.45");
     }
 
-    private void deliverCapture(String payment) {
-        String value = """
-                {"data":{"orderId":"%s","paymentId":"%s","amount":2345}}
-                """.formatted(orderId, payment);
-        if (payment.isEmpty()) {
-            value = value.replace("\"paymentId\":\"\",", "");
-        }
-        var listener = new PaymentEventConsumer(orderService, new ObjectMapper());
-        listener.onPaymentCaptured(new ConsumerRecord<>(
-                "payments.payment.captured", 0, 1, "key", value),
-                mock(Acknowledgment.class));
-    }
-
-    @ParameterizedTest
-    @ValueSource(booleans = {true, false})
-    void wrongPaymentCannotRefundThisPurchase(boolean refundFirst) {
+    @Test
+    void captureReplayMustMatchRefundBeforeFillingEitherMissingField() {
         Order order = gaOrder(OrderStatus.CREATED);
         lockReturns(order);
         when(ticketServiceClient.finalizeReservation(any(), anyString())).thenReturn(true);
-        RefundCompleted wrong = new RefundCompleted(orderId, userId, UUID.randomUUID(),
-                UUID.randomUUID(), 2345, OffsetDateTime.now());
-        if (refundFirst) {
-            orderService.markRefunded(wrong);
-        }
+        orderService.markComplete(orderId, null, null);
         UUID payment = UUID.randomUUID();
-        deliverCapture(payment.toString());
-        assertThatThrownBy(() -> orderService.markRefunded(wrong)).isInstanceOf(IllegalArgumentException.class);
-        assertThat(order.getRefundedAt()).isNull();
-        assertThat(OrderResponse.from(order).getStatus()).isEqualTo(OrderStatus.COMPLETE);
-        assertThat(outboxTopics()).containsExactly("orders.order.completed");
-        orderService.markRefunded(new RefundCompleted(orderId, userId, payment,
-                UUID.randomUUID(), 2345, OffsetDateTime.now()));
+        deliverRefund(refundEvent(userId, payment, UUID.randomUUID()), true);
+        assertThatThrownBy(() -> orderService.markComplete(orderId, 1111, UUID.randomUUID()))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThat(order.getCapturedAmount()).isNull();
+        assertThat(order.getCapturedPaymentId()).isNull();
+        assertThat(OrderResponse.from(order).getTotal()).isEqualTo("21.99");
+        orderService.markComplete(orderId, 2345, payment);
+        assertThat(order.getCapturedPaymentId()).isEqualTo(payment);
+        assertThat(order.getCapturedAmount()).isEqualTo(2345);
+        assertThatThrownBy(() -> orderService.markComplete(orderId, 2222, UUID.randomUUID()))
+                .isInstanceOf(IllegalArgumentException.class);
         assertThat(outboxTopics()).containsExactly("orders.order.completed", "orders.order.refunded");
     }
 
     @ParameterizedTest
     @ValueSource(strings = {"invalid-id", ""})
-    void invalidCapturePaymentIdDoesNotBlockCompletionOrLegacyRefund(String payment) {
+    void unusablePaymentIdDoesNotBlockCapture(String payment) {
         Order order = gaOrder(OrderStatus.CREATED);
         lockReturns(order);
         when(ticketServiceClient.finalizeReservation(any(), anyString())).thenReturn(true);
-        deliverCapture(payment);
-        RefundCompleted refund = new RefundCompleted(orderId, userId, UUID.randomUUID(),
-                UUID.randomUUID(), 2345, OffsetDateTime.now());
-        orderService.markRefunded(refund);
-        orderService.markRefunded(new RefundCompleted(orderId, userId, refund.paymentId(),
-                refund.refundId(), 2345, refund.time().plusHours(1)));
-        assertThat(order.getRefundedAt()).isEqualTo(refund.time());
-        assertThatThrownBy(() -> orderService.markRefunded(new RefundCompleted(orderId, userId,
-                UUID.randomUUID(), refund.refundId(), 2345, refund.time()))).isInstanceOf(IllegalArgumentException.class);
-        assertThatThrownBy(() -> orderService.markRefunded(new RefundCompleted(orderId, userId,
-                refund.paymentId(), UUID.randomUUID(), 2345, refund.time()))).isInstanceOf(IllegalArgumentException.class);
-        assertThat(outboxTopics()).containsExactly("orders.order.completed", "orders.order.refunded");
+        String value = """
+                {"data":{"orderId":"%s","paymentId":"%s","amount":2345}}
+                """.formatted(orderId, payment);
+        new PaymentEventConsumer(orderService, new ObjectMapper()).onPaymentCaptured(
+                new ConsumerRecord<>("payments.payment.captured", 0, 1, "key", value), mock(Acknowledgment.class));
+        assertThat(order.getCapturedPaymentId()).isNull();
+        assertThat(order.getCapturedAmount()).isEqualTo(2345);
+        assertThat(outboxTopics()).containsExactly("orders.order.completed");
+    }
+
+    @Test
+    void rejectsBadNoticesBeforeAccessingTheOrderAndDoesNotAcknowledgeFailures() {
+        String event = refundEvent(userId, UUID.randomUUID(), UUID.randomUUID());
+        for (String bad : new String[]{"{private", null, event.replace("completed", "requested"),
+                event.replace("completed", "failed"), event.replace("2199}", "0}"),
+                event.replace(orderId.toString(), "private-id")}) {
+            deliverRefund(bad, false);
+        }
+        verify(orderRepository, never()).findByIdWithTicketForUpdate(any());
+        deliverRefund(event, false); // unknown order
+        lockReturns(gaOrder(OrderStatus.COMPLETE));
+        doThrow(new IllegalStateException("rollback")).when(outboxRepository).save(any());
+        var listener = new PaymentEventConsumer(orderService, new ObjectMapper());
+        Acknowledgment ack = mock(Acknowledgment.class);
+        assertThatThrownBy(() -> listener.onRefundCompleted(
+                new ConsumerRecord<>(RefundCompleted.TOPIC, 0, 1, "key", event), ack)).hasMessage("rollback");
+        verify(ack, never()).acknowledge();
     }
 
     @Test

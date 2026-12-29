@@ -125,15 +125,8 @@ public class Order {
         refundedAt = time;
     }
 
-    public void discardUnmatchedRefund() {
-        refundPaymentId = null;
-        refundId = null;
-        refundAmount = null;
-        refundedAt = null;
-    }
-
     public boolean hasVisibleRefund() {
-        return refundedAt != null && status != OrderStatus.CANCELLED;
+        return refundedAt != null && status == OrderStatus.COMPLETE;
     }
 
     @Version

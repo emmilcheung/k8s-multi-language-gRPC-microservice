@@ -667,13 +667,16 @@ public class OrderService {
         });
     }
 
-    /** Only capture decides fulfillment. Record the money movement under the same row lock. */
+    /** Unexpected open orders must be retried and dead-lettered without a version change. */
     @Transactional
     public void markRefunded(RefundCompleted refund) {
         Order order = orderRepository.findByIdWithTicketForUpdate(refund.orderId())
                 .orElseThrow(() -> new IllegalArgumentException("Unknown refund order"));
         if (order.getStatus() == OrderStatus.CANCELLED) {
             return;
+        }
+        if (order.getStatus() != OrderStatus.COMPLETE) {
+            throw new IllegalArgumentException("Refund requires a completed order");
         }
         if (!order.getUserId().equals(refund.userId())) {
             throw new IllegalArgumentException("Refund owner mismatch");
@@ -691,13 +694,6 @@ public class OrderService {
         order.recordRefund(refund.paymentId(), refund.refundId(), refund.amount(), refund.time());
         warnIfAmountsDiffer(order);
         orderRepository.save(order);
-        if (order.getStatus() == OrderStatus.COMPLETE) {
-            announceRefund(order);
-        }
-    }
-
-    /** Called only on the first transition to both complete and refunded. */
-    private void announceRefund(Order order) {
         List<OrderSeat> seats = orderSeatRepository.findAllByOrderId(order.getId());
         writeOutbox(OrderRefundedEvent.TOPIC, order.getId().toString(), OrderRefundedEvent.from(order, seats));
     }
@@ -728,8 +724,8 @@ public class OrderService {
      *
      * <p>The order row is locked for the whole decision so an expiry can't cancel
      * it after the reservation is finalized. Idempotent: a COMPLETE order, or one
-     * already marked unfulfillable, is left alone, except that a COMPLETE order
-     * with no captured amount takes it from a redelivered or replayed event.
+     * already marked unfulfillable, is left alone. A compatible replay can fill in
+     * the missing payment ID or captured amount of a COMPLETE order.
      *
      * @param capturedAmount amount charged in minor units, null if the event has none
      */
@@ -737,8 +733,9 @@ public class OrderService {
     public void markComplete(UUID orderId, Integer capturedAmount, UUID paymentId) {
         orderRepository.findByIdWithTicketForUpdate(orderId).ifPresent(order -> {
             if (order.getStatus() == OrderStatus.COMPLETE) {
-                if (paymentId != null && order.getCapturedPaymentId() != null
-                        && !paymentId.equals(order.getCapturedPaymentId())) {
+                UUID knownPayment = order.getCapturedPaymentId() != null
+                        ? order.getCapturedPaymentId() : order.getRefundPaymentId();
+                if (paymentId != null && knownPayment != null && !paymentId.equals(knownPayment)) {
                     throw new IllegalArgumentException("Conflicting capture identity");
                 }
                 if (order.getCapturedPaymentId() == null && paymentId != null) {
@@ -754,20 +751,13 @@ public class OrderService {
             if (order.getCancelReason() == CancelReason.UNFULFILLABLE_REFUNDED) {
                 return;
             }
-            boolean payable = order.isAwaitingPayment();
-            boolean finalized = payable && finalizeReservation(order);
             order.setCapturedPaymentId(paymentId);
             order.setCapturedAmount(capturedAmount);
-            if (order.getRefundedAt() != null && paymentId != null && !paymentId.equals(order.getRefundPaymentId())) {
-                log.warn("Ignoring unrelated refund orderId={} refundId={}", order.getId(), order.getRefundId());
-                order.discardUnmatchedRefund();
-            }
-            warnIfAmountsDiffer(order);
-            if (!payable) {
+            if (!order.isAwaitingPayment()) {
                 markUnfulfillable(order, "ORDER_CANCELLED");
                 return;
             }
-            if (!finalized) {
+            if (!finalizeReservation(order)) {
                 order.setStatus(OrderStatus.CANCELLED);
                 List<OrderSeat> seats = orderSeatRepository.findAllByOrderId(orderId);
                 writeOutbox("orders.order.cancelled", order.getId().toString(),
@@ -778,10 +768,6 @@ public class OrderService {
 
             order.setStatus(OrderStatus.COMPLETE);
             orderRepository.save(order);
-            if (order.getRefundedAt() != null) {
-                announceRefund(order);
-                return;
-            }
 
             List<OrderSeat> seats = orderSeatRepository.findAllByOrderId(orderId);
             List<String> seatIds = seats.stream()
