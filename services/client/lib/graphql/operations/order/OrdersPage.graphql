@@ -11,5 +11,11 @@ query OrdersPage {
       title
       price
     }
+    seats {
+      seatId
+      sectionId
+      seatLabel
+      price
+    }
   }
 }

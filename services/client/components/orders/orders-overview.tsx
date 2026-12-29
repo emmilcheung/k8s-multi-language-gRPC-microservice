@@ -32,7 +32,9 @@ export type OrdersOverviewOrder = Order & {
 export type SavedEventItem = {
   id: string;
   title: string;
-  priceDecimal: string;
+  priceDecimal: string | null;
+  /** The price is the lowest of several. */
+  startingPrice?: boolean;
   startsAt?: string;
   imageUrl?: string;
   venueName?: string;
@@ -273,11 +275,14 @@ function SavedEventRow({ item }: { item: SavedEventItem }) {
             </div>
           </div>
           <div className="flex flex-col items-start gap-3 md:items-end">
-            <div className="font-mono text-xl font-semibold text-ink">
-              {new Intl.NumberFormat("en-US", { style: "currency", currency: "USD" }).format(
-                parseFloat(item.priceDecimal)
-              )}
-            </div>
+            {item.priceDecimal === null ? (
+              <p className="text-sm text-mute">Price unavailable right now</p>
+            ) : (
+              <div className="font-mono text-xl font-semibold text-ink">
+                {item.startingPrice && "From "}
+                {formatCurrency(parseFloat(item.priceDecimal))}
+              </div>
+            )}
             <Link href={`/tickets/${item.id}`} className={cn(buttonVariants({ variant: "primary", size: "sm" }), "gap-2")}>
               <Ticket className="size-3.5" />
               View event

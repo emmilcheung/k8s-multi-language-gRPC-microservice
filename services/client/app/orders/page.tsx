@@ -1,8 +1,10 @@
 import { cookies } from "next/headers";
 import { redirect } from "next/navigation";
-import { OrdersPageDocument, TicketDetailDocument, SavedEventsDocument } from "@/lib/graphql/generated";
+import { OrdersPageDocument, TicketDetailDocument, SavedEventsDocument, ZoneBalancesDocument } from "@/lib/graphql/generated";
 import { executeQuery } from "@/lib/graphql/execute";
+import { eventOffer } from "@/lib/listing-price";
 import { coerceOrderStatus } from "@/lib/order-status";
+import { withTimeLimit } from "@/lib/time-limit";
 import { OrdersOverview, type OrdersOverviewOrder, type SavedEventItem } from "@/components/orders/orders-overview";
 
 export const metadata = { title: "My Orders — Marquee" };
@@ -37,6 +39,8 @@ async function getOrders(cookieHeader: string): Promise<OrdersOverviewOrder[]> {
           title: order.ticket.title,
           price: order.ticket.price,
         },
+        // What the seats cost. The price above is only a placeholder when they have their own.
+        seats: order.seats,
         event: ticketDetail?.event
           ? {
               title: ticketDetail.event.title,
@@ -54,18 +58,33 @@ async function getOrders(cookieHeader: string): Promise<OrdersOverviewOrder[]> {
   }
 }
 
+const PLAN_LOOKUP_MS = 2_500;
+
+/** The price as on the event's page, or null when there is none to show or it could not be read. */
+async function savedPrice(cookie: string, storedPrice: string, planId?: string) {
+  if (!planId) return { priceDecimal: storedPrice };
+  try {
+    const { seatingPlan } = await withTimeLimit(PLAN_LOOKUP_MS, signal =>
+      executeQuery(ZoneBalancesDocument, { id: planId }, { cookie, signal }));
+    const { price, varies } = eventOffer(seatingPlan, storedPrice);
+    return { priceDecimal: price, startingPrice: varies };
+  } catch {
+    return { priceDecimal: null };
+  }
+}
+
 async function getSavedEvents(cookieHeader: string): Promise<SavedEventItem[]> {
   try {
     const data = await executeQuery(SavedEventsDocument, { first: 50 }, { cookie: cookieHeader });
-    return data.savedEvents.edges.map((edge) => ({
+    return await Promise.all(data.savedEvents.edges.map(async (edge) => ({
       id: edge.node.id,
       title: edge.node.event?.title || edge.node.title,
-      priceDecimal: edge.node.priceDecimal,
+      ...(await savedPrice(cookieHeader, edge.node.priceDecimal, edge.node.seatingPlan?.id)),
       startsAt: edge.node.event?.startsAt,
       imageUrl: edge.node.event?.imageUrl ?? undefined,
       venueName: edge.node.event?.venueName ?? undefined,
       venueAddress: edge.node.event?.venueAddress ?? undefined,
-    }));
+    })));
   } catch {
     return [];
   }
