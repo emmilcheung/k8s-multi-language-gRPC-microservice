@@ -1,5 +1,5 @@
 import { Injectable, Inject } from '@nestjs/common';
-import { and, desc, eq, isNull } from 'drizzle-orm';
+import { and, desc, eq, isNull, or } from 'drizzle-orm';
 import { DRIZZLE_DB, type DrizzleDB } from '../../database/database.module';
 import {
   paymentCustomers,
@@ -10,9 +10,17 @@ import {
   type NewSavedPaymentMethod,
   type Payment,
   type PaymentCustomer,
-  type PaymentStatus,
+  PAYMENT_STATUS,
   type SavedPaymentMethod,
 } from '../../database/schema';
+
+// Check the binding in the UPDATE itself. A webhook may have bound an intent
+// since the caller read the row.
+export function matchesIntent(id?: string) {
+  return id
+    ? or(isNull(payments.stripePaymentIntentId), eq(payments.stripePaymentIntentId, id))
+    : undefined;
+}
 
 @Injectable()
 export class PaymentsRepository {
@@ -130,7 +138,7 @@ export class PaymentsRepository {
 
   async updateStatus(
     id: string,
-    status: PaymentStatus,
+    status: typeof PAYMENT_STATUS.PENDING | typeof PAYMENT_STATUS.FAILED,
     stripePaymentIntentId?: string,
   ): Promise<Payment> {
     const [row] = await this.db
@@ -140,8 +148,18 @@ export class PaymentsRepository {
         ...(stripePaymentIntentId ? { stripePaymentIntentId } : {}),
         updatedAt: new Date(),
       })
-      .where(eq(payments.id, id))
+      .where(
+        and(
+          eq(payments.id, id),
+          eq(payments.status, PAYMENT_STATUS.PENDING),
+          matchesIntent(stripePaymentIntentId),
+        ),
+      )
       .returning();
-    return row;
+    if (row) return row;
+
+    const current = await this.findById(id);
+    if (!current) throw new Error('Payment disappeared during charge');
+    return current;
   }
 }
