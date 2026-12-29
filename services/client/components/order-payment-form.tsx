@@ -42,7 +42,8 @@ interface StripeConstructor {
 
 interface OrderPaymentFormProps {
   orderId: string;
-  amount: number;
+  /** The order total as shown to the buyer, such as "$24.76". */
+  amount: string;
   expiresAt: string;
   savedPaymentMethods?: SavedPaymentMethod[];
 }
@@ -386,7 +387,7 @@ export function OrderPaymentForm({
             Complete Payment
           </div>
           <p className="text-3xl font-semibold tracking-tight text-ink font-mono tabular-nums">
-            ${amount.toFixed(2)}
+            {amount}
           </p>
         </div>
 

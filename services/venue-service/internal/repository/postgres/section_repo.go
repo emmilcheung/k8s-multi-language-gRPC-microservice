@@ -80,7 +80,7 @@ func extendSeats(ctx context.Context, db querier, sectionID, planID, sectionType
 			}
 		}
 	case string(repository.SectionTypeGA):
-		for i := 1; i <= columnCount; i++ {
+		for i := existingColumns + 1; i <= columnCount; i++ {
 			label := fmt.Sprintf("GA%d", i)
 			batch.Queue(q, sectionID, planID, label, "GA", i, priceTierID, "{}")
 		}
@@ -208,6 +208,23 @@ func provisionSections(ctx context.Context, tx pgx.Tx, planID, venueID string) (
 func (r *SectionRepo) FindSectionByID(ctx context.Context, id string) (*repository.Section, error) {
 	return scanSection(conn(ctx, r.pool).QueryRow(ctx,
 		`SELECT `+sectionColumns+` `+sectionFrom+` WHERE s.id = $1`, id))
+}
+
+// ListSectionAvailability reads names and counts in one snapshot. Count
+// only available places, keeping sold-out zones in the usual display order.
+func (r *SectionRepo) ListSectionAvailability(ctx context.Context, planID string) ([]repository.SectionAvailability, error) {
+	rows, err := conn(ctx, r.pool).Query(ctx, `
+		SELECT z.type, t.price::text, z.id, z.name, count(s.section_id)
+		FROM sections z
+		LEFT JOIN price_tiers t ON t.id = z.price_tier_id
+		LEFT JOIN seats s ON s.section_id = z.id AND s.status = 'AVAILABLE'
+		WHERE z.plan_id = $1
+		GROUP BY z.id, t.price
+		ORDER BY z.display_order, z.created_at, z.id`, planID)
+	if err != nil {
+		return nil, err
+	}
+	return pgx.CollectRows(rows, pgx.RowToStructByPos[repository.SectionAvailability])
 }
 
 // ListSectionsByPlan returns all sections for a seating plan in display order.
@@ -396,7 +413,8 @@ func lockBuyerOnPlan(ctx context.Context, tx pgx.Tx, planID, userID string, maxP
 // checkSeatLimit fails with ErrSeatLimitExceeded when the buyer's seats on the
 // plan — live holds, reserved and sold, plus the requested ones — would exceed
 // maxPerUser. Seats are counted once, so re-holding or reserving a seat the
-// buyer already holds does not count it twice.
+// buyer already holds does not count it twice. On automatic plans standing
+// places have their own ticket-wide cap and do not use the seated allowance.
 func checkSeatLimit(ctx context.Context, tx pgx.Tx, planID, userID string, seatIDs []string, maxPerUser int) error {
 	if maxPerUser <= 0 {
 		return nil
@@ -412,7 +430,11 @@ func checkSeatLimit(ctx context.Context, tx pgx.Tx, planID, userID string, seatI
 			FROM   seat_reservations r
 			JOIN   seat_reservation_items i ON i.reservation_id = r.id
 			WHERE  r.plan_id = $1 AND r.user_id = $2 AND r.status IN ('RESERVED', 'SOLD')
-		) AS buyer_seats`
+		) AS buyer_seats
+		JOIN seats s ON s.id = buyer_seats.id
+		JOIN sections z ON z.id = s.section_id
+		JOIN seating_plans p ON p.id = s.plan_id
+		WHERE z.type = 'seated' OR p.assignment_mode = 'manual'`
 	var n int
 	if err := tx.QueryRow(ctx, q, planID, userID, seatIDs).Scan(&n); err != nil {
 		return err
@@ -592,4 +614,20 @@ func (r *SectionRepo) scanSeats(ctx context.Context, q string, arg any) ([]*repo
 		seats = append(seats, s)
 	}
 	return seats, rows.Err()
+}
+
+// ListPlanOffers uses the same availability and section prices as
+// ListSectionAvailability. A missing tier means the ticket price also competes.
+func (r *SectionRepo) ListPlanOffers(ctx context.Context, ids []string) ([]repository.PlanOffer, error) {
+	rows, err := conn(ctx, r.pool).Query(ctx, `
+		SELECT p.id, COALESCE(min(t.price)::text, ''), bool_or(t.price IS NULL)
+		FROM seating_plans p JOIN sections z ON z.plan_id = p.id
+		LEFT JOIN price_tiers t ON t.id = z.price_tier_id
+		WHERE p.id = ANY($1::uuid[]) AND p.status = 'active'
+		  AND EXISTS (SELECT 1 FROM seats s WHERE s.section_id = z.id AND s.status = 'AVAILABLE')
+		GROUP BY p.id`, ids)
+	if err != nil {
+		return nil, err
+	}
+	return pgx.CollectRows(rows, pgx.RowToStructByPos[repository.PlanOffer])
 }

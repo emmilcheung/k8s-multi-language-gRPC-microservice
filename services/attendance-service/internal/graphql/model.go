@@ -90,6 +90,7 @@ type RecordCheckinInput struct {
 type ScanCheckInResult struct {
 	Outcome      ScanCheckInOutcome `json:"outcome"`
 	CredentialID *string            `json:"credentialId,omitempty"`
+	SeatID       *string            `json:"seatId,omitempty"`
 }
 
 type ScanValidationResult struct {

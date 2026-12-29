@@ -6,9 +6,16 @@ query OrdersPage {
     quantity
     expiresAt
     createdAt
+    total
     ticket {
       id
       title
+      price
+    }
+    seats {
+      seatId
+      sectionId
+      seatLabel
       price
     }
   }

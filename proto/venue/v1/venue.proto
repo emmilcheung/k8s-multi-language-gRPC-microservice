@@ -15,6 +15,7 @@ service VenueService {
   rpc ReleaseSeatReservation(ReleaseSeatReservationRequest) returns (ReleaseSeatReservationResponse);
   rpc FinalizeSeatReservation(FinalizeSeatReservationRequest) returns (FinalizeSeatReservationResponse);
   rpc GetSeatingPlan(GetSeatingPlanRequest) returns (GetSeatingPlanResponse);
+  rpc ListPlanOffers(ListPlanOffersRequest) returns (ListPlanOffersResponse);
 }
 
 message SeatDetail {
@@ -86,4 +87,20 @@ message GetSeatingPlanResponse {
   string pricing_mode = 5; // "single", "section" or "seat"
   // Set only for a replacement created from a paused plan without buyers.
   string replaces_plan_id = 6;
+}
+
+message ListPlanOffersRequest {
+  repeated string plan_ids = 1;
+}
+
+message PlanOffer {
+  string plan_id = 1;
+  // Empty when no available section has its own price.
+  string lowest_zone_price = 2;
+  bool sells_at_event_price = 3;
+}
+
+message ListPlanOffersResponse {
+  // Only active plans with at least one available place are returned.
+  repeated PlanOffer offers = 1;
 }

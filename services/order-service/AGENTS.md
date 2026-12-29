@@ -119,6 +119,13 @@ src/
 - Watch `order.ticket_replica.unverified` (rows still unverified) and `order.ticket_replica.lookup_failed`. A ticket that ticket-service cannot return stays unverified, with a `WARN` on each pass.
 - ticket-service serves `GetTicket` from a cache (60 s hard TTL). A load that began before an update can write the old state back after the invalidation, and an invalidation can be lost. An unverified row filled from such an entry holds the previous state if the update's event was already acknowledged (for example while the lookup failed, or by a pod from before `ticket_version`). It stays so until the next event for the ticket, or the next placement that reads a newer state.
 
+### Price of an order
+
+- An order keeps the price it was made at. `OrderAmounts` (`pricing/`) works out every amount shown or charged, from `orders.unit_price` for general admission and `order_seats.price` for seats and zones. Both come from the answer to the reservation. Never price an order from `order_tickets`, which follows later edits.
+- Once a payment is captured, `captured_amount` is the total and the parts are made to add up to it.
+- `OrderAmounts.MAX_ORDER_TOTAL` ($999,999.99) is the highest total an order may have, because Stripe cannot charge more. Above it the order is refused (422 `ORDER_TOTAL_TOO_HIGH`) and the reservation released, also for a request with an `Idempotency-Key`. Seated requests with one key all get the prices stored on the reservation, so all are refused. A repeated GA reservation is answered with the ticket's price now, so after a reprice one request can be refused while another with the same key commits its order: that order can no longer be finalized and, if paid, is refunded (`orders.order.unfulfillable`), so nothing is oversold. No other failure releases the reservation of a keyed request.
+- Paid general-admission orders from before `unit_price` have it null. With a `captured_amount` the price is worked back from that. With neither, the amounts still follow the ticket's current price; filling `captured_amount` (below) fixes them.
+
 ### Refund amount
 
 - `orders.captured_amount` is `data.amount` of `payments.payment.captured`, in minor units. `refundEligibility` returns it as `refundableAmount`; it is never worked out from ticket or seat prices.
@@ -130,6 +137,12 @@ src/
 2. When no old pod is left, run `UPDATE order_tickets SET ticket_version = 0;` once. This makes every row be read again from ticket-service, including any an old pod overwrote.
 3. Wait until `SELECT count(*) FROM order_tickets WHERE ticket_version = 0;` is 0, and check the `WARN` log for tickets that cannot be read. Replaying ticket events is safe from step 2 on.
 4. Optional: fill `captured_amount` for older orders by replaying `payments.payment.captured` (as far as retention allows) or from payment-service's records.
+
+### Rollout of V12 to V14
+
+- V12 adds `orders.unit_price` and the trigger `trg_orders_unit_price`. An old pod still inserts orders without the column; the trigger fills it with the price that pod uses. V13 and V14 fill existing rows from the created event in the outbox (kept for a day), or else from the ticket copy. Paid orders that have no such event stay null.
+- While old pods run, they still show and state amounts from the ticket copy. If a ticket is repriced in that window, an old pod can still quote the new price for an open order. The amount captured is then the order's total.
+- When no old pod is left, a later migration can drop the trigger and `set_order_unit_price()`. A rollback to an older version needs no change to the database.
 
 ### Producer (via transactional outbox)
 

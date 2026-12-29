@@ -10,13 +10,38 @@ import (
 	"github.com/sony/gobreaker/v2"
 	"go.uber.org/zap"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/backoff"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/keepalive"
 	"google.golang.org/grpc/status"
 )
 
 const venueServiceReadTimeout = 5 * time.Second
 
+// DialVenueService opens the venue-service connection.
+func DialVenueService(addr string, opts ...grpc.DialOption) (*grpc.ClientConn, error) {
+	// The default reconnect delay grows to two minutes, and every call made while
+	// it runs fails even though venue-service may be back. One attempt every two
+	// seconds or so is no burden on a service that is down.
+	reconnect := backoff.DefaultConfig
+	reconnect.MaxDelay = 2 * time.Second
+	return grpc.NewClient(addr, append([]grpc.DialOption{
+		grpc.WithConnectParams(grpc.ConnectParams{Backoff: reconnect, MinConnectTimeout: venueServiceReadTimeout}),
+		grpc.WithDefaultCallOptions(grpc.MaxCallRecvMsgSize(10 * 1024 * 1024)),
+		grpc.WithKeepaliveParams(keepalive.ClientParameters{
+			Time:                30 * time.Second,
+			Timeout:             10 * time.Second,
+			PermitWithoutStream: true,
+		}),
+	}, opts...)...)
+}
+
+type offerClient interface {
+	ListPlanOffers(context.Context, *venuev1.ListPlanOffersRequest, ...grpc.CallOption) (*venuev1.ListPlanOffersResponse, error)
+}
+
 type resilientVenueClient struct {
+	offers  *gobreaker.CircuitBreaker[*venuev1.ListPlanOffersResponse]
 	client  SeatingPlanLookupClient
 	breaker *gobreaker.CircuitBreaker[*venuev1.GetSeatingPlanResponse]
 }
@@ -49,7 +74,14 @@ func NewResilientVenueClient(client SeatingPlanLookupClient, log *zap.Logger) Se
 		},
 	}
 
+	// Keep a missing offers RPC during rollout from tripping plan lookups.
+	offerSettings := settings
+	offerSettings.Name = "venue-offers"
+	// Price order is refused for as long as this breaker is open, and a trial that
+	// comes just before the connection is back costs another full pause.
+	offerSettings.Timeout = 2 * time.Second
 	return &resilientVenueClient{
+		offers:  gobreaker.NewCircuitBreaker[*venuev1.ListPlanOffersResponse](offerSettings),
 		client:  client,
 		breaker: gobreaker.NewCircuitBreaker[*venuev1.GetSeatingPlanResponse](settings),
 	}
@@ -110,4 +142,18 @@ func classifyVenueServiceError(err error) error {
 	default:
 		return err
 	}
+}
+
+func (c *resilientVenueClient) ListPlanOffers(ctx context.Context, req *venuev1.ListPlanOffersRequest, opts ...grpc.CallOption) (*venuev1.ListPlanOffersResponse, error) {
+	client, ok := c.client.(offerClient)
+	if !ok {
+		return nil, ErrVenueServiceUnavailable
+	}
+	ctx, cancel := context.WithTimeout(ctx, venueServiceReadTimeout)
+	defer cancel()
+	resp, err := c.offers.Execute(func() (*venuev1.ListPlanOffersResponse, error) { return client.ListPlanOffers(ctx, req, opts...) })
+	if err != nil {
+		return nil, classifyVenueServiceError(err)
+	}
+	return resp, nil
 }

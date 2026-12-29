@@ -5102,13 +5102,27 @@ func (ec *executionContext) unmarshalInputTicketFilter(ctx context.Context, obj 
 		asMap[k] = v
 	}
 
-	fieldsInOrder := [...]string{"availableOnly", "ticketType", "search", "category", "minPrice", "maxPrice"}
+	fieldsInOrder := [...]string{"sort", "upcomingOnly", "availableOnly", "ticketType", "search", "category", "minPrice", "maxPrice"}
 	for _, k := range fieldsInOrder {
 		v, ok := asMap[k]
 		if !ok {
 			continue
 		}
 		switch k {
+		case "sort":
+			ctx := graphql.WithPathContext(ctx, graphql.NewPathWithField("sort"))
+			data, err := ec.unmarshalOTicketSort2ᚖgithubᚗcomᚋacmeᚋticketᚑserviceᚋinternalᚋgraphqlᚐTicketSort(ctx, v)
+			if err != nil {
+				return it, err
+			}
+			it.Sort = data
+		case "upcomingOnly":
+			ctx := graphql.WithPathContext(ctx, graphql.NewPathWithField("upcomingOnly"))
+			data, err := ec.unmarshalOBoolean2ᚖbool(ctx, v)
+			if err != nil {
+				return it, err
+			}
+			it.UpcomingOnly = data
 		case "availableOnly":
 			ctx := graphql.WithPathContext(ctx, graphql.NewPathWithField("availableOnly"))
 			data, err := ec.unmarshalOBoolean2ᚖbool(ctx, v)
@@ -7383,6 +7397,22 @@ func (ec *executionContext) unmarshalOTicketFilter2ᚖgithubᚗcomᚋacmeᚋtick
 	}
 	res, err := ec.unmarshalInputTicketFilter(ctx, v)
 	return &res, graphql.ErrorOnPath(ctx, err)
+}
+
+func (ec *executionContext) unmarshalOTicketSort2ᚖgithubᚗcomᚋacmeᚋticketᚑserviceᚋinternalᚋgraphqlᚐTicketSort(ctx context.Context, v any) (*TicketSort, error) {
+	if v == nil {
+		return nil, nil
+	}
+	var res = new(TicketSort)
+	err := res.UnmarshalGQL(v)
+	return res, graphql.ErrorOnPath(ctx, err)
+}
+
+func (ec *executionContext) marshalOTicketSort2ᚖgithubᚗcomᚋacmeᚋticketᚑserviceᚋinternalᚋgraphqlᚐTicketSort(ctx context.Context, sel ast.SelectionSet, v *TicketSort) graphql.Marshaler {
+	if v == nil {
+		return graphql.Null
+	}
+	return v
 }
 
 func (ec *executionContext) unmarshalOTicketType2ᚖgithubᚗcomᚋacmeᚋticketᚑserviceᚋinternalᚋgraphqlᚐTicketType(ctx context.Context, v any) (*TicketType, error) {

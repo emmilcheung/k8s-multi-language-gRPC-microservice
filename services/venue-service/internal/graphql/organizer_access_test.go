@@ -144,3 +144,39 @@ func TestHoldAndReleaseSeats_NeverCallThePermissionCheckOrTicketService(t *testi
 		assert.Zero(t, tk.calls, "mode %s: no ticket lookups", mode)
 	}
 }
+
+type planRepoStub struct {
+	repository.PlanRepository
+	plan *repository.SeatingPlan
+}
+
+func (p *planRepoStub) FindByID(context.Context, string) (*repository.SeatingPlan, error) {
+	return p.plan, nil
+}
+
+type tierRepoStub struct{ prices []string }
+
+func (s *tierRepoStub) Create(_ context.Context, t *repository.PriceTier) error {
+	s.prices = append(s.prices, t.Price)
+	return nil
+}
+func (s *tierRepoStub) ListByPlan(context.Context, string) ([]*repository.PriceTier, error) {
+	return nil, nil
+}
+
+func TestCreatePriceTier_ShouldStopAtWhatAnOrderHolds(t *testing.T) {
+	tiers := &tierRepoStub{}
+	r := resolver(authz.ModeLog, &countingAuthz{allowed: true}, &countingTickets{}, &venueRepoStub{}, &holdStub{})
+	r.PlanRepo = &planRepoStub{plan: &repository.SeatingPlan{ID: "p1", OrganizerID: "u1", Status: repository.PlanStatusDraft}}
+	r.PriceTierRepo = tiers
+	for _, price := range []string{"9999999999.98", "9999999999.99", "0"} {
+		_, err := r.Mutation().CreatePriceTier(ctxWith(map[string]string{"X-User-Id": "u1"}), "p1", graph.CreatePriceTierInput{Name: "VIP", Price: price})
+		require.NoError(t, err, price)
+	}
+	for _, price := range []string{"9999999999.995", "10000000000.00", "-1", "", "abc"} {
+		_, err := r.Mutation().CreatePriceTier(ctxWith(map[string]string{"X-User-Id": "u1"}), "p1", graph.CreatePriceTierInput{Name: "VIP", Price: price})
+		require.Error(t, err, price)
+		assert.Contains(t, err.Error(), "at most 9999999999.99", price)
+	}
+	assert.Equal(t, []string{"9999999999.98", "9999999999.99", "0"}, tiers.prices)
+}

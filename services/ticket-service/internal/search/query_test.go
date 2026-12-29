@@ -113,9 +113,16 @@ func TestQuery_CategoryAndPriceFilters(t *testing.T) {
 	assert.Equal(t, "CONCERT", termFilter["category"])
 
 	// price range filter
-	priceFilter := filters[1].(map[string]any)["range"].(map[string]any)["price"].(map[string]any)
-	assert.Equal(t, float64(10), priceFilter["gte"])
-	assert.Equal(t, float64(100), priceFilter["lte"])
+	alternatives := filters[1].(map[string]any)["bool"].(map[string]any)["should"].([]any)
+	require.Len(t, alternatives, 2)
+	assert.Equal(t, map[string]any{"bool": map[string]any{
+		"filter":   map[string]any{"exists": map[string]any{"field": "seatingPlanId"}},
+		"must_not": map[string]any{"term": map[string]any{"seatingPlanId": ""}},
+	}}, alternatives[1])
+	priceFilter := alternatives[0].(map[string]any)["range"].(map[string]any)["price"].(map[string]any)
+	// Wider than asked by more than the index can be off, and by less than two cents.
+	assert.Equal(t, 9.985, priceFilter["gte"])
+	assert.Equal(t, 100.015, priceFilter["lte"])
 }
 
 // TestQuery_CursorParsing exercises the search_after cursor logic.
@@ -175,5 +182,19 @@ func TestQuery_CursorParsing(t *testing.T) {
 			assert.Equal(t, tc.wantSearchAfter, hasSearchAfter,
 				"search_after presence mismatch for cursor %q", tc.after)
 		})
+	}
+}
+
+func TestOrderedSearchRejectsPartialHits(t *testing.T) {
+	for _, body := range []string{`{"timed_out":true,"hits":{"hits":[{"_id":"one"}]}}`, `{"_shards":{"failed":1},"hits":{"hits":[{"_id":"one"}]}}`} {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(body))
+		}))
+		c := newTestClient(t, srv.URL)
+		hits, err := c.Query(t.Context(), QueryParams{Search: "show", MembershipOnly: true})
+		srv.Close()
+		require.ErrorContains(t, err, "incomplete catalog search")
+		require.Empty(t, hits)
 	}
 }

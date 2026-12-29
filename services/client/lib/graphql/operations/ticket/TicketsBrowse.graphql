@@ -4,7 +4,7 @@ query TicketsBrowse($first: Int, $after: String, $filter: TicketFilter) {
       node {
         id
         title
-        price
+        priceDecimal
         available
         ticketType
         category

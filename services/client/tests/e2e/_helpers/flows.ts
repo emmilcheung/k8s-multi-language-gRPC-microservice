@@ -7,6 +7,10 @@
 import { randomUUID } from "node:crypto";
 import { expect, type Page } from "@playwright/test";
 
+export function eventDate(daysFromNow: number) {
+  return new Date(Date.now() + daysFromNow * 86_400_000).toISOString();
+}
+
 export const PASSWORD = "Password123!";
 
 export function uniqueEmail(prefix: string) {
@@ -57,7 +61,7 @@ export async function fillInputAndTriggerChange(page: Page, selector: string, va
 }
 
 /** Creates a GA ticket as the signed-in user via the UI; returns the ticket URL. */
-export async function createTicket(page: Page, title: string, price: string) {
+export async function createTicket(page: Page, title: string, price: string, startsAt = "2025-05-11T14:00") {
   await page.goto("/tickets/new");
 
   const gaButton = page.getByRole("button", { name: /general admission/i });
@@ -67,7 +71,7 @@ export async function createTicket(page: Page, title: string, price: string) {
   await page.locator("#title").waitFor({ state: "visible", timeout: 5000 });
   await fillInputAndTriggerChange(page, "#title", title);
   await fillInputAndTriggerChange(page, "#price", price);
-  await fillInputAndTriggerChange(page, "#startsAt", "2025-05-11T14:00");
+  await fillInputAndTriggerChange(page, "#startsAt", startsAt);
 
   const form = page.locator("form", { has: page.locator("#title") });
   const submitButton = form.getByRole("button", { name: /create ticket/i });
@@ -90,7 +94,7 @@ export async function createTicket(page: Page, title: string, price: string) {
  */
 export async function createTicketViaApi(
   page: Page,
-  input: { title: string; price: string; category?: string; startsAt?: string; venueName?: string }
+  input: { title: string; price: string; category?: string; startsAt?: string; endsAt?: string; venueName?: string }
 ): Promise<string> {
   const body: Record<string, unknown> = {
     title: input.title,
@@ -102,7 +106,8 @@ export async function createTicketViaApi(
   if (input.startsAt || input.venueName) {
     body.event = {
       title: input.title,
-      startsAt: input.startsAt ?? "2099-08-09T20:00:00Z",
+      startsAt: input.startsAt ?? eventDate(10),
+      endsAt: input.endsAt,
       venueName: input.venueName ?? "Test Venue",
     };
   }

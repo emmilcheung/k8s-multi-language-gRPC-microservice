@@ -49,6 +49,11 @@ public class GlobalExceptionHandler {
         return error(HttpStatus.BAD_REQUEST, "VALIDATION_FAILED", ex.getMessage(), List.of());
     }
 
+    @ExceptionHandler(OrderTotalTooHighException.class)
+    public ResponseEntity<Map<String, Object>> handleOrderTotalTooHigh(OrderTotalTooHighException ex) {
+        return error(HttpStatus.UNPROCESSABLE_ENTITY, "ORDER_TOTAL_TOO_HIGH", ex.getMessage(), List.of());
+    }
+
     @ExceptionHandler(IdempotencyKeyReusedException.class)
     public ResponseEntity<Map<String, Object>> handleKeyReused(IdempotencyKeyReusedException ex) {
         return error(HttpStatus.UNPROCESSABLE_ENTITY, "IDEMPOTENCY_KEY_REUSED", ex.getMessage(), List.of());

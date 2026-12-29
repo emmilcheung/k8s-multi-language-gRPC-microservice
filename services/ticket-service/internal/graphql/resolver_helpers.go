@@ -19,6 +19,16 @@ func intPriceToDecimalString(price int) string {
 	return strconv.FormatFloat(math.Round(value*100)/100, 'f', 2, 64)
 }
 
+// mutationPrice converts cents to the stored format and refuses what the REST API
+// refuses: a stored price nobody can read drops the event from price order.
+func mutationPrice(cents int) (string, error) {
+	price := intPriceToDecimalString(cents)
+	if !service.ValidPrice(price) {
+		return "", errors.New("price must be from 0 to 999999999999 cents ($9,999,999,999.99)")
+	}
+	return price, nil
+}
+
 func mapEventInput(in *TicketEventInput) (*repository.TicketEvent, error) {
 	startsAt, err := time.Parse(time.RFC3339, in.StartsAt)
 	if err != nil {

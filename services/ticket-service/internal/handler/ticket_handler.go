@@ -118,6 +118,7 @@ type updateTicketRequest struct {
 // WS8: Event is nullable to support legacy tickets without event metadata.
 // WS3: TicketType denormalizes assignment mode from linked seating plan.
 type ticketResponse struct {
+	Cursor        string `json:"cursor,omitempty"`
 	ID            string `json:"id"`
 	Title         string `json:"title"`
 	Price         string `json:"price"`
@@ -188,15 +189,14 @@ func toResponse(t *repository.Ticket) ticketResponse {
 	return resp
 }
 
-// validatePrice checks that price is a non-negative decimal string with up to 15 integer
-// digits and 4 decimal places. Returns the trimmed raw string on success.
+// validatePrice checks a price against repository.PriceRule and returns it trimmed.
 func validatePrice(raw string) (string, error) {
 	raw = strings.TrimSpace(raw)
 	if raw == "" {
 		return "", errors.New("price is required")
 	}
 	if !service.ValidPrice(raw) {
-		return "", errors.New("price must be a positive decimal number with up to 15 integer digits and 4 decimal places (e.g. \"9.99\")")
+		return "", errors.New(repository.PriceRule)
 	}
 	return raw, nil
 }
@@ -280,11 +280,26 @@ func (h *TicketHandler) Create(c echo.Context) error {
 // List handles GET /api/tickets.
 // Query params:
 //   - limit: max results per page (1–100, default 20)
-//   - after: cursor — the id of the last ticket from the previous page
+//   - after: cursor — <createdAtUnixMilli>:<id> of the previous page’s last ticket
+//   - sort: date or price (returns a continuation cursor on each row)
+//   - search: title substring
 //   - available: boolean (true/false) — filter to show only available tickets (GA: sold < quota; SEATED: not fully booked)
 func (h *TicketHandler) List(c echo.Context) error {
 	var p repository.PaginationParams
 	p.After = c.QueryParam("after")
+	if c.QueryParam("upcoming") == "true" {
+		p.CatalogAt = time.Now().UTC()
+	}
+	p.Sort = strings.ToUpper(c.QueryParam("sort"))
+	if p.Sort != "" && p.Sort != "DATE" && p.Sort != "PRICE" {
+		return errorResponse(c, http.StatusBadRequest, "VALIDATION_FAILED", "invalid sort", nil)
+	}
+	if p.After != "" && p.Sort == "" {
+		if _, _, ok := repository.ParseCursor(p.After); !ok {
+			return errorResponse(c, http.StatusBadRequest, "VALIDATION_FAILED", "invalid list cursor", nil)
+		}
+	}
+	p.Search = c.QueryParam("search")
 	if rawLimit := c.QueryParam("limit"); rawLimit != "" {
 		n, err := strconv.Atoi(rawLimit)
 		if err != nil || n < 1 || n > 100 {
@@ -298,6 +313,22 @@ func (h *TicketHandler) List(c echo.Context) error {
 		p.AvailableOnly = rawAvailable == "true"
 	}
 
+	if p.Sort != "" {
+		rows, _, err := h.svc.OrderedTickets(c.Request().Context(), p)
+		if errors.Is(err, service.ErrCatalogCursor) {
+			return errorResponse(c, http.StatusBadRequest, "VALIDATION_FAILED", "invalid list cursor", nil)
+		}
+		if err != nil {
+			h.log.Error("order catalog", zap.Error(err))
+			return errorResponse(c, http.StatusServiceUnavailable, "UNAVAILABLE", "Could not order events", nil)
+		}
+		resp := make([]ticketResponse, len(rows))
+		for i, row := range rows {
+			resp[i] = toResponse(row.Ticket)
+			resp[i].Cursor = row.Cursor
+		}
+		return c.JSON(http.StatusOK, resp)
+	}
 	tickets, err := h.svc.ListTickets(c.Request().Context(), p)
 	if err != nil {
 		h.log.Error("list tickets failed", zap.Error(err))
@@ -307,6 +338,8 @@ func (h *TicketHandler) List(c echo.Context) error {
 	resp := make([]ticketResponse, len(tickets))
 	for i, t := range tickets {
 		resp[i] = toResponse(t)
+		// The catalog cursor needs the same millisecond precision as MongoDB.
+		resp[i].CreatedAt = t.CreatedAt.Format(time.RFC3339Nano)
 	}
 	return c.JSON(http.StatusOK, resp)
 }

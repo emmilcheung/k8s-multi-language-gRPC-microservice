@@ -138,7 +138,7 @@ func (r *mutationResolver) CheckInScan(ctx context.Context, input CheckInScanInp
 	if err != nil {
 		return nil, err
 	}
-	return mapScanCheckIn(outcome)
+	return r.scanWithPlace(ctx, eventID, outcome)
 }
 
 // RecordCheckin is the resolver for the recordCheckin field.
@@ -253,7 +253,7 @@ func (r *mutationResolver) CheckInByUserID(ctx context.Context, input RecordChec
 	if err != nil && !errors.Is(err, service.ErrPolicyBlock) {
 		return nil, err
 	}
-	return mapScanCheckIn(outcome)
+	return r.scanWithPlace(ctx, eventID, outcome)
 }
 
 // TransferAdmissionCredential is the resolver for the transferAdmissionCredential field.

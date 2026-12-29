@@ -488,8 +488,8 @@ describe("HomePage", () => {
     const { default: HomePage } = await import("@/app/page");
     render(await HomePage());
 
-    // Hero card takes first ticket; grid has 1 remaining event
-    expect(screen.getByText(/1\s*events/)).toBeInTheDocument();
+    // The page count includes the featured event.
+    expect(screen.getByText(/Events on this page \(2\)/)).toBeInTheDocument();
   });
 
   it("passes the search param into the server-side TicketFilter", async () => {
@@ -509,10 +509,34 @@ describe("HomePage", () => {
 
     expect(fetchTicketPageViaGraphQLMock).toHaveBeenCalledWith(
       null,
-      expect.objectContaining({ search: "laugh" })
+      expect.objectContaining({ search: "laugh" }), { date: null, bands: [] }
     );
     // With a filter active the hero is suppressed and results render in the grid.
     expect(screen.getByRole("heading", { name: /laugh out loud/i })).toBeInTheDocument();
+  });
+
+  it("keeps the price band and search while continuing past hidden matches", async () => {
+    fetchTicketPageViaGraphQLMock.mockResolvedValue({ tickets: [], cursor: "os:2:b", hasMore: false, unfinished: true });
+    const { default: HomePage } = await import("@/app/page");
+    const { catalogLinkCursor } = await import("@/lib/catalog-link");
+    const params = { q: "show", price: "50-100" };
+    render(await HomePage({ searchParams: Promise.resolve({ ...params, after: catalogLinkCursor("os:3:a", params) }) }));
+    expect(fetchTicketPageViaGraphQLMock).toHaveBeenCalledWith("os:3:a",
+      expect.objectContaining({ search: "show", minPrice: 50, maxPrice: 100 }), { date: null, bands: [[50, 100]] });
+    const next = new URLSearchParams({ ...params, after: catalogLinkCursor("os:2:b", params) });
+    expect(screen.getByRole("link", { name: /keep looking/i })).toHaveAttribute("href", "/?" + next);
+    expect(screen.getByRole("link", { name: /under .50/i })).toHaveAttribute("href", "/?q=show&maxPrice=50");
+  });
+
+  it("matches the selected bands without filling gaps or capping the open band", async () => {
+    const tickets = ["20.00", "125.00"].map(price => makeTicket({ id: price, title: price, price, event: undefined }));
+    fetchTicketPageViaGraphQLMock.mockResolvedValue({ tickets, cursor: null, hasMore: false });
+    const { default: HomePage } = await import("@/app/page");
+    render(await HomePage({ searchParams: Promise.resolve({ price: "0-25,100+" }) }));
+    expect(fetchTicketPageViaGraphQLMock).toHaveBeenCalledWith(null, { availableOnly: true, upcomingOnly: true, minPrice: 0, sort: "DATE" }, { date: null, bands: [[0, 25], [100, null]] });
+    expect(screen.getByText("$20.00")).toBeInTheDocument();
+    expect(screen.getByText("$125.00")).toBeInTheDocument();
+    expect(screen.queryByText("$60.00")).not.toBeInTheDocument();
   });
 
   it("displays filter section with date, price, category, availability options", async () => {
@@ -530,11 +554,12 @@ describe("HomePage", () => {
     fetchTicketPageViaGraphQLMock.mockRejectedValue(new Error("network error"));
 
     const { default: HomePage } = await import("@/app/page");
-    // Should not throw — page catches and defaults to empty state
+    // A failed load is distinct from a successful empty catalog.
     const jsx = await HomePage();
     render(jsx);
 
-    expect(screen.getByText(/no events available/i)).toBeInTheDocument();
+    expect(screen.queryByText(/no events available/i)).not.toBeInTheDocument();
+    expect(screen.getByRole("link", { name: /retry/i })).toHaveAttribute("href", "/");
   });
 
   // ── spec §11: relevance order reaches the rendered grid ────────────────────
@@ -543,7 +568,7 @@ describe("HomePage", () => {
     // Tickets are returned by the server in relevance order: C → A → B.
     // Their date order would be A → B → C and price order would be B → A → C,
     // so any client re-sort would produce a different sequence — making this
-    // assertion discriminating: it fails if shouldClientSort accidentally
+    // assertion discriminating: it fails if the page accidentally
     // re-sorts when it should not.
     const ticketC = makeTicket({
       id: "t-c",
@@ -571,21 +596,19 @@ describe("HomePage", () => {
     });
 
     const { default: HomePage } = await import("@/app/page");
-    // q present, no sort param → shouldClientSort returns false → server order preserved
+    // q present, no sort param → server order preserved
     render(await HomePage({ searchParams: Promise.resolve({ q: "relevance" }) }));
 
-    // Filter out the grid-count h3 ("3 events") — only EventPoster titles remain
+    expect(screen.getByRole("button", { name: "Sort: Relevance" })).toBeInTheDocument();
     const headings = screen
       .getAllByRole("heading", { level: 3 })
       .map((h) => h.textContent ?? "")
-      .filter((t) => !/^\d+ events$/.test(t));
+      .filter((t) => !/^Events on this page \(\d+\)$/.test(t));
     // With active filter (q set) there is no hero — all three appear in the grid
     expect(headings).toEqual(["Relevance-First C", "Relevance-First A", "Relevance-First B"]);
   });
 
   it("reorders grid by date when q is set and sort=date (spec §11)", async () => {
-    // Server returns in relevance order: C (Dec) → A (Oct) → B (Nov).
-    // With sort=date the client must re-sort to Oct → Nov → Dec (A → B → C).
     const ticketC = makeTicket({
       id: "t-c",
       title: "Sort-Date C",
@@ -606,25 +629,23 @@ describe("HomePage", () => {
     });
 
     fetchTicketPageViaGraphQLMock.mockResolvedValue({
-      tickets: [ticketC, ticketA, ticketB],
+      tickets: [ticketA, ticketB, ticketC],
       cursor: null,
       hasMore: false,
     });
 
     const { default: HomePage } = await import("@/app/page");
-    // q present + explicit sort=date → shouldClientSort returns true → sorted by startsAt
     render(await HomePage({ searchParams: Promise.resolve({ q: "sort", sort: "date" }) }));
+    expect(fetchTicketPageViaGraphQLMock).toHaveBeenCalledWith(null, expect.objectContaining({ sort: "DATE", search: "sort" }), expect.anything());
 
     const headings = screen
       .getAllByRole("heading", { level: 3 })
       .map((h) => h.textContent ?? "")
-      .filter((t) => !/^\d+ events$/.test(t));
+      .filter((t) => !/^Events on this page \(\d+\)$/.test(t));
     expect(headings).toEqual(["Sort-Date A", "Sort-Date B", "Sort-Date C"]);
   });
 
   it("reorders grid by price when q is set and sort=price (spec §11)", async () => {
-    // Server returns in relevance order: expensive → mid → cheap.
-    // With sort=price the client must re-sort cheapest first.
     const ticketExp = makeTicket({
       id: "t-exp",
       title: "Sort-Price Expensive",
@@ -645,19 +666,19 @@ describe("HomePage", () => {
     });
 
     fetchTicketPageViaGraphQLMock.mockResolvedValue({
-      tickets: [ticketExp, ticketMid, ticketCheap],
+      tickets: [ticketCheap, ticketMid, ticketExp],
       cursor: null,
       hasMore: false,
     });
 
     const { default: HomePage } = await import("@/app/page");
-    // q present + explicit sort=price → shouldClientSort returns true → sorted by price asc
     render(await HomePage({ searchParams: Promise.resolve({ q: "sort", sort: "price" }) }));
+    expect(fetchTicketPageViaGraphQLMock).toHaveBeenCalledWith(null, expect.objectContaining({ sort: "PRICE", search: "sort" }), expect.anything());
 
     const headings = screen
       .getAllByRole("heading", { level: 3 })
       .map((h) => h.textContent ?? "")
-      .filter((t) => !/^\d+ events$/.test(t));
+      .filter((t) => !/^Events on this page \(\d+\)$/.test(t));
     expect(headings).toEqual(["Sort-Price Cheap", "Sort-Price Mid", "Sort-Price Expensive"]);
   });
 });
@@ -932,6 +953,20 @@ describe("TicketDetailPage", () => {
 
   const params = Promise.resolve({ ticketId: "ticket-uuid-1" });
 
+  it("uses the lowest available zone price instead of the zero ticket placeholder", async () => {
+    const ticket = makeTicket({ price: "0", quota: 0, seatingPlanId: "plan" });
+    executePublicQueryMock.mockResolvedValueOnce({ ticket: makeTicketDetailGraphql(ticket) })
+      .mockResolvedValueOnce({ seatingPlan: { assignmentMode: "AUTO", status: "ACTIVE", sections: [
+        { id: "a", type: "GA", name: "Floor", price: "15", availableSeats: 0 },
+        { id: "b", type: "SEATED", name: "Balcony", price: "25", availableSeats: 2 },
+      ] } });
+    const { default: TicketDetailPage } = await import("@/app/tickets/[ticketId]/page");
+    render(await TicketDetailPage({ params }));
+    expect(screen.getByTestId("purchase-panel")).toHaveTextContent("$25.00");
+    expect(screen.getByText("Floor · GA")).toBeVisible();
+    expect(screen.getByRole("link", { name: "Choose a zone" })).toHaveAttribute("href", "/tickets/ticket-uuid-1/seats");
+  });
+
   it("shows ticket title and price", async () => {
     const ticket = makeTicket();
     executePublicQueryMock.mockResolvedValue({ ticket: makeTicketDetailGraphql(ticket) });
@@ -959,7 +994,8 @@ describe("TicketDetailPage", () => {
               node: {
                 id: "ticket-uuid-2",
                 title: "Late Night Set",
-                price: "35.00",
+                price: 35,
+                priceDecimal: "35.75",
                 available: 20,
                 ticketType: "GA",
                 seatingPlan: null,
@@ -971,10 +1007,17 @@ describe("TicketDetailPage", () => {
               },
               cursor: "c1",
             },
+            { node: { id: "zones", title: "Floor Show", priceDecimal: "0.00", seatingPlan: { id: "floor" } } },
+            { node: { id: "broken", title: "Unreadable", priceDecimal: "0.00", seatingPlan: { id: "bad" } } },
           ],
           pageInfo: { hasNextPage: false, endCursor: null },
         },
-      });
+      })
+      .mockResolvedValueOnce({ seatingPlan: { status: "ACTIVE", sections: [
+        { availableSeats: 0, price: "5.00" }, { availableSeats: 2, price: "16.25" },
+      ] } })
+      .mockRejectedValueOnce(new Error("balances unavailable"));
+
 
     const { default: TicketDetailPage } = await import(
       "@/app/tickets/[ticketId]/page"
@@ -983,6 +1026,10 @@ describe("TicketDetailPage", () => {
 
     expect(screen.getByRole("heading", { name: /related events/i })).toBeInTheDocument();
     expect(screen.getByRole("link", { name: /browse all/i })).toHaveAttribute("href", "/");
+    expect(screen.getByRole("link", { name: /floor show/i })).toHaveTextContent("$16.25");
+    expect(screen.getByRole("link", { name: /unreadable/i })).toHaveTextContent("Price unavailable right now");
+    expect(screen.getByRole("link", { name: /unreadable/i })).not.toHaveTextContent("$");
+    expect(screen.getByRole("link", { name: /late night set/i })).toHaveTextContent("$35.75");
     expect(screen.getByRole("link", { name: /late night set/i })).toHaveAttribute(
       "href",
       "/tickets/ticket-uuid-2"

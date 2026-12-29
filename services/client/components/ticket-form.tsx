@@ -38,7 +38,7 @@ import {
   ArrowLeft,
 } from "lucide-react";
 import type { TicketState } from "@/app/actions/tickets";
-import { fetchMyVenues } from "@/app/actions/venues";
+import { fetchMyVenues, fetchVenueSections } from "@/app/actions/venues";
 import type { Venue } from "@/app/actions/venues";
 
 interface TicketFormProps {
@@ -47,6 +47,8 @@ interface TicketFormProps {
   defaultPrice?: number | string;
   defaultQuota?: number;
   defaultMaxPerUser?: number;
+  hasStandingZones?: boolean;
+  fixedStandingLimit?: number;
   defaultTicketType?: TicketType;
    defaultVenueId?: string;
    defaultSeatingPlanId?: string;
@@ -133,6 +135,8 @@ export function TicketForm({
   defaultPrice,
   defaultQuota,
   defaultMaxPerUser,
+  hasStandingZones,
+  fixedStandingLimit,
   defaultTicketType,
   defaultVenueId,
   defaultSeatingPlanId,
@@ -185,15 +189,32 @@ export function TicketForm({
   }, []);
 
   const selectedVenueId = formData.venueId;
-  // Phase 3: Load plan sections when venueId or pricing mode changes
-  // (Currently not used for section pricing - simplified for Phase 3)
+  const [zoned, setZoned] = useState(false);
+  const [standingLimit, setStandingLimit] = useState("");
+  const [template, setTemplate] = useState<{ id: string; ga: boolean }>();
+  const gaZones = ticketType === "GA" && zoned;
+  const automatic = gaZones || ticketType === "SEATED_AUTO";
+  const usePlan = gaZones || ticketType?.startsWith("SEATED");
+  const checking = automatic && !gaZones && !defaultTicketType && !!selectedVenueId && template?.id !== selectedVenueId;
+  const standing = gaZones || (automatic && (hasStandingZones ?? (template?.id === selectedVenueId && template?.ga)));
   useEffect(() => {
-    // Cleanup code here if needed
-  }, [selectedVenueId]);
+    if (!automatic || gaZones || defaultTicketType || !selectedVenueId) return;
+    let cancelled = false;
+    fetchVenueSections(selectedVenueId).then((sections) => {
+      if (cancelled) return;
+      const ga = sections.some(s => s.type === "ga");
+      setTemplate({ id: selectedVenueId, ga });
+      if (ga) setFormData(prev => prev.pricingMode === "seat" ? { ...prev, pricingMode: "single" } : prev);
+    }).catch(() => {
+      if (!cancelled) setError("Could not check this venue. Select it again to retry.");
+    });
+    return () => { cancelled = true; };
+  }, [automatic, gaZones, defaultTicketType, selectedVenueId]);
 
   const handleTypeSelect = (type: TicketType) => {
     setTicketType(type);
-    setFormData((prev) => ({ ...prev, ticketType: type }));
+    setZoned(false);
+    setFormData((prev) => ({ ...prev, ticketType: type, pricingMode: "single" }));
     setError("");
     setStep("details");
   };
@@ -258,19 +279,21 @@ export function TicketForm({
       const formDataObj = new FormData();
       formDataObj.append("title", title);
       formDataObj.append("price", price);
-      formDataObj.append("ticketType", ticketType || "");
+      formDataObj.append("ticketType", gaZones ? "SEATED_AUTO" : ticketType || "");
       formDataObj.append("requireQrForEntry", String(formData.requireQrForEntry));
 
-      if (ticketType === "GA") {
+      if (ticketType === "GA" && !gaZones) {
         if (formData.quota) formDataObj.append("quota", String(formData.quota));
         if (formData.maxPerUser) formDataObj.append("maxPerUser", String(formData.maxPerUser));
-      } else if (ticketType?.startsWith("SEATED")) {
+      } else if (usePlan) {
         // Phase 3: use venueId instead of seatingPlanId
         if (formData.venueId) formDataObj.append("venueId", formData.venueId);
         // Existing attached plan (edit mode) — lets updateTicket route pricingMode to the plan.
         if (formData.seatingPlanId) formDataObj.append("seatingPlanId", formData.seatingPlanId);
         if (formData.pricingMode) formDataObj.append("pricingMode", formData.pricingMode);
-        if (formData.maxPerUser) formDataObj.append("maxSeatsPerOrder", String(formData.maxPerUser));
+        if (standing) {
+          if (!defaultTicketType && standingLimit) formDataObj.append("maxPerUser", standingLimit);
+        } else if (formData.maxPerUser) formDataObj.append("maxSeatsPerOrder", String(formData.maxPerUser));
         if (formData.pricingMode === "section" && formData.sectionPrices) {
           formDataObj.append("sectionPrices", JSON.stringify(formData.sectionPrices));
         }
@@ -307,7 +330,7 @@ export function TicketForm({
   // ── Step 1: Select ticket type ────────────────────────────────────────────
   if (step === "type") {
     return (
-      <div className="w-full max-w-4xl rounded-3xl border border-line/70 bg-card/95 p-8 md:p-10 shadow-[0_20px_60px_-40px_rgba(0,0,0,0.65)] flex flex-col gap-8">
+      <div className="w-full max-w-4xl rounded-3xl border border-line/70 bg-card/95 p-4 sm:p-8 md:p-10 shadow-[0_20px_60px_-40px_rgba(0,0,0,0.65)] flex flex-col gap-8">
         <div className="flex flex-col gap-2">
           <h2 className="text-2xl font-semibold tracking-tight text-ink">Create your event listing</h2>
           <p className="text-sm text-mute">
@@ -378,7 +401,7 @@ export function TicketForm({
         </div>
       </aside>
 
-      <div className="min-w-0 rounded-3xl border border-line/70 bg-card/95 p-8 md:p-10 shadow-[0_20px_60px_-40px_rgba(0,0,0,0.65)] flex flex-col gap-6">
+      <div className="min-w-0 rounded-3xl border border-line/70 bg-card/95 p-4 sm:p-8 md:p-10 shadow-[0_20px_60px_-40px_rgba(0,0,0,0.65)] flex flex-col gap-6">
       <div className="flex items-start justify-between gap-4">
         <div className="flex flex-col gap-1">
           <p className="text-[11px] uppercase tracking-[0.12em] font-semibold text-mute">
@@ -391,7 +414,7 @@ export function TicketForm({
             Configure pricing, limits, and event metadata.
           </p>
         </div>
-        <span className="inline-flex h-8 items-center rounded-full border border-accent/25 bg-accent-soft px-3 text-xs font-medium text-accent-foreground">
+        <span className="inline-flex h-8 items-center rounded-full border border-accent/25 bg-accent-soft px-3 text-xs font-medium text-accent">
           {typeLabel}
         </span>
       </div>
@@ -426,7 +449,25 @@ export function TicketForm({
       </div>
 
       {/* ── GA Fields ── */}
-      {ticketType === "GA" && (
+      {ticketType === "GA" && !defaultTicketType && (
+        <fieldset className="space-y-2">
+          <legend className="text-sm font-medium">General admission capacity</legend>
+          <div className="grid gap-2 sm:grid-cols-2">
+            {["One total headcount", "GA zones"].map((label, index) => (
+              <label key={label} className="flex cursor-pointer items-center gap-2 rounded-xl border border-line p-3 text-sm has-checked:border-ink has-checked:bg-lime-100 has-checked:text-slate-950">
+                <input type="radio" name="capacityMode" checked={zoned === Boolean(index)}
+                  onChange={() => {
+                    setZoned(Boolean(index));
+                    setFormData(prev => ({ ...prev, pricingMode: "single" }));
+                  }} />
+                {label}
+              </label>
+            ))}
+          </div>
+          {zoned && <p className="text-sm text-mute">Choose a venue with GA zones. Set headcounts and prices in the seating plan before opening sales.</p>}
+        </fieldset>
+      )}
+      {ticketType === "GA" && !gaZones && (
         <>
           <div className="flex flex-col gap-1.5">
             <Label htmlFor="price" className="text-xs font-medium text-mute uppercase tracking-wider">
@@ -450,7 +491,7 @@ export function TicketForm({
           </div>
 
           <div className="flex gap-4">
-            <div className="flex flex-col gap-1.5 flex-1">
+            <div className="flex min-w-0 flex-col gap-1.5 flex-1">
               <Label htmlFor="quota" className="text-xs font-medium text-mute uppercase tracking-wider">
                 Capacity
               </Label>
@@ -475,7 +516,7 @@ export function TicketForm({
               </div>
             </div>
 
-            <div className="flex flex-col gap-1.5 flex-1">
+            <div className="flex min-w-0 flex-col gap-1.5 flex-1">
               <Label htmlFor="maxPerUser" className="text-xs font-medium text-mute uppercase tracking-wider">
                 Max / Buyer
               </Label>
@@ -504,7 +545,7 @@ export function TicketForm({
       )}
 
       {/* ── Seated Fields ── */}
-      {ticketType?.startsWith("SEATED") && (
+      {usePlan && (
         <>
           <div className="flex flex-col gap-1.5">
             <Label className="text-xs font-medium text-mute uppercase tracking-wider">
@@ -517,10 +558,11 @@ export function TicketForm({
               </div>
             ) : venues.length > 0 ? (
               <Select
+                items={venues.map(venue => ({ value: venue.id, label: venue.name }))}
                 value={formData.venueId ?? ""}
                 onValueChange={(val) => setFormData((prev) => ({ ...prev, venueId: val !== null ? val : undefined }))}
               >
-                <SelectTrigger className="w-full h-10">
+                <SelectTrigger aria-label="Venue Template" className="w-full h-10">
                   <SelectValue placeholder="Select a venue…" />
                 </SelectTrigger>
                 <SelectContent>
@@ -573,18 +615,18 @@ export function TicketForm({
               }}
               className="w-full"
             >
-              <ToggleGroupItem value="single" variant="outline" className="w-full justify-start gap-2 text-sm font-normal">
+              <ToggleGroupItem value="single" variant="outline" className="h-auto min-h-10 w-full flex-wrap justify-start gap-1 whitespace-normal py-2 text-sm font-normal">
                 Single Price
-                <span className="text-xs text-mute ml-1">all seats cost the same</span>
+                <span className="text-xs text-mute ml-1">{standing ? "all zones cost the same" : "all seats cost the same"}</span>
               </ToggleGroupItem>
-              <ToggleGroupItem value="section" variant="outline" className="w-full justify-start gap-2 text-sm font-normal">
+              <ToggleGroupItem value="section" variant="outline" className="h-auto min-h-10 w-full flex-wrap justify-start gap-1 whitespace-normal py-2 text-sm font-normal">
                 Section Pricing
                 <span className="text-xs text-mute ml-1">different prices per section</span>
               </ToggleGroupItem>
-              <ToggleGroupItem value="seat" variant="outline" className="w-full justify-start gap-2 text-sm font-normal">
+              {!standing && <ToggleGroupItem value="seat" variant="outline" className="h-auto min-h-10 w-full flex-wrap justify-start gap-1 whitespace-normal py-2 text-sm font-normal">
                 Seat Pricing
                 <span className="text-xs text-mute ml-1">configured in plan editor</span>
-              </ToggleGroupItem>
+              </ToggleGroupItem>}
             </ToggleGroup>
           </div>
 
@@ -609,7 +651,7 @@ export function TicketForm({
                   className="pl-9"
                 />
               </div>
-              <p className="text-xs text-mute">Price for all seats in this event.</p>
+              <p className="text-xs text-mute">{standing ? "Price for all zones in this event." : "Price for all seats in this event."}</p>
             </div>
           )}
 
@@ -633,6 +675,20 @@ export function TicketForm({
             </Alert>
           )}
 
+          {standing ? (
+            <div className="space-y-2">
+              {defaultTicketType ? (
+                <p className="text-sm">GA places per buyer · {fixedStandingLimit ?? "Unlimited"}. Fixed at creation.</p>
+              ) : (
+                <>
+                  <Label htmlFor="standingLimit">GA places per buyer</Label>
+                  <Input id="standingLimit" type="number" min="1" step="1" placeholder="Unlimited"
+                    aria-describedby="limitScope" value={standingLimit} onChange={e => setStandingLimit(e.target.value)} />
+                </>
+              )}
+              <p id="limitScope" className="text-sm text-mute">This limit covers GA places across all zones and all orders for this event.</p>
+            </div>
+          ) : (
           <div className="flex flex-col gap-1.5">
             <Label htmlFor="maxSeatsPerOrder" className="text-xs font-medium text-mute uppercase tracking-wider">
               Max Seats Per Buyer
@@ -657,13 +713,14 @@ export function TicketForm({
               />
             </div>
           </div>
+          )}
         </>
       )}
 
       {/* ── Event Details ── */}
       <Separator />
 
-      <div className="grid gap-4 md:grid-cols-2">
+      <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
         <p className="text-sm font-semibold md:col-span-2">Event Details</p>
 
         <div className="flex flex-col gap-1.5 md:col-span-2">
@@ -685,8 +742,8 @@ export function TicketForm({
           <p className="text-xs text-mute">Defaults to ticket title if left blank.</p>
         </div>
 
-        <div className="flex gap-4 md:col-span-2">
-          <div className="flex flex-col gap-1.5 flex-1">
+        <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 md:col-span-2">
+          <div className="flex min-w-0 flex-col gap-1.5 flex-1">
             <Label htmlFor="startsAt" className="text-xs font-medium text-mute uppercase tracking-wider">
               Starts <span className="text-destructive">*</span>
             </Label>
@@ -703,7 +760,7 @@ export function TicketForm({
             </div>
           </div>
 
-          <div className="flex flex-col gap-1.5 flex-1">
+          <div className="flex min-w-0 flex-col gap-1.5 flex-1">
             <Label htmlFor="endsAt" className="text-xs font-medium text-mute uppercase tracking-wider">
               Ends <span className="text-mute font-normal">(opt.)</span>
             </Label>
@@ -754,8 +811,8 @@ export function TicketForm({
           <p className="text-xs text-mute">Shown as a banner on the ticket page.</p>
         </div>
 
-        <div className="flex gap-4 md:col-span-2">
-          <div className="flex flex-col gap-1.5 flex-1">
+        <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 md:col-span-2">
+          <div className="flex min-w-0 flex-col gap-1.5 flex-1">
             <Label htmlFor="venueName" className="text-xs font-medium text-mute uppercase tracking-wider">
               Venue <span className="text-mute font-normal">(opt.)</span>
             </Label>
@@ -773,7 +830,7 @@ export function TicketForm({
             </div>
           </div>
 
-          <div className="flex flex-col gap-1.5 flex-1">
+          <div className="flex min-w-0 flex-col gap-1.5 flex-1">
             <Label htmlFor="venueAddress" className="text-xs font-medium text-mute uppercase tracking-wider">
               Address <span className="text-mute font-normal">(opt.)</span>
             </Label>
@@ -832,7 +889,7 @@ export function TicketForm({
         <Button
           type="submit"
           className={defaultTicketType ? "w-full" : "flex-1"}
-          disabled={pending}
+          disabled={pending || checking}
         >
           {pending ? (
             <>
@@ -865,7 +922,7 @@ export function TicketForm({
           </p>
           <div className="flex gap-2 flex-wrap">
             <span className="inline-flex h-6 items-center rounded-full border border-line bg-bg px-2 text-[11px] text-mute">
-              {formData.maxPerUser ? `Max ${formData.maxPerUser}/buyer` : "Set buyer limit"}
+              {standing ? (standingLimit ? `Max ${standingLimit} GA/buyer` : "GA places") : formData.maxPerUser ? `Max ${formData.maxPerUser}/buyer` : "Set buyer limit"}
             </span>
             <span className="inline-flex h-6 items-center rounded-full border border-line bg-bg px-2 text-[11px] text-mute">
               {formData.startsAt ? "Date set" : "Choose event date"}
@@ -880,7 +937,7 @@ export function TicketForm({
             <p className={cn(formData.title ? "text-ink" : "text-mute")}>Ticket details</p>
             <p className={cn(formData.startsAt ? "text-ink" : "text-mute")}>Date & venue</p>
             <p className={cn(formData.eventDescription ? "text-ink" : "text-mute")}>Description</p>
-            <p className={cn(ticketType?.startsWith("SEATED") ? "text-ink" : "text-mute")}>Seating plan</p>
+            <p className={cn(usePlan ? "text-ink" : "text-mute")}>Seating plan</p>
           </div>
         </div>
       </aside>

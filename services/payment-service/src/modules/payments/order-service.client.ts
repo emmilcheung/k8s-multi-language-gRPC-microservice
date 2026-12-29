@@ -10,34 +10,31 @@ const DEFAULT_ORDER_LOOKUP_RETRY_ATTEMPTS = 2;
 const DEFAULT_ORDER_LOOKUP_RETRY_BASE_DELAY_MS = 100;
 const DEFAULT_CIRCUIT_BREAKER_FAILURE_THRESHOLD = 3;
 const DEFAULT_CIRCUIT_BREAKER_RESET_TIMEOUT_MS = 30_000;
-const DECIMAL_PRICE_RE = /^\d+(?:\.\d{1,2})?$/;
+const DECIMAL_AMOUNT_RE = /^\d+(?:\.\d{1,2})?$/;
 const LOOKUP_FAILURE_METRIC = 'payment_order_lookup_failures_total';
 const LOOKUP_RETRY_METRIC = 'payment_order_lookup_retries_total';
 const LOOKUP_BREAKER_METRIC = 'payment_order_lookup_circuit_breaker_open';
+
+function toMinorUnits(decimal: string): number {
+  const [wholePart, fractionalPart = ''] = decimal.split('.');
+  return Number(wholePart) * 100 + Number(fractionalPart.padEnd(2, '0'));
+}
 
 const orderResponseSchema = z.object({
   id: z.string().uuid(),
   userId: z.string().uuid(),
   status: z.string(),
-  quantity: z.number().int().positive(),
   ticket: z
     .object({
-      price: z.union([z.string(), z.number()]),
       // order-service REST serialises a missing replica start date as null
       // (not undefined), so accept null here too.
       startsAt: z.string().nullish(),
     })
     .nullable()
     .optional(),
-  seats: z
-    .array(
-      z.object({
-        price: z.union([z.string(), z.number()]),
-      }),
-    )
-    .optional()
-    .default([]),
-  total: z.union([z.string(), z.number()]).optional(),
+  // What gets charged, fees included. Without a usable total there is nothing to
+  // charge: never work one out from ticket or seat prices, which leave out the fees.
+  total: z.string().regex(DECIMAL_AMOUNT_RE).transform(toMinorUnits).pipe(z.number().positive()),
 });
 
 type FailureReason =
@@ -291,7 +288,7 @@ export class OrderServiceClient {
       orderId: payload.data.id,
       userId: payload.data.userId,
       status: payload.data.status,
-      amount: this.computeAmount(payload.data),
+      amount: payload.data.total,
       currency: DEFAULT_CURRENCY,
       startsAt: payload.data.ticket?.startsAt ?? undefined,
     };
@@ -382,33 +379,6 @@ export class OrderServiceClient {
       { orderId, userId, reason, resetTimeoutMs, failureThreshold },
       'Order lookup circuit breaker opened',
     );
-  }
-
-  private computeAmount(order: z.infer<typeof orderResponseSchema>): number {
-    if (order.total != null) {
-      return this.decimalToMinorUnits(order.total);
-    }
-
-    if (order.seats.length > 0) {
-      return order.seats.reduce((sum, seat) => sum + this.decimalToMinorUnits(seat.price), 0);
-    }
-
-    if (!order.ticket) {
-      throw this.orderLookupFailed();
-    }
-
-    return this.decimalToMinorUnits(order.ticket.price) * order.quantity;
-  }
-
-  private decimalToMinorUnits(value: string | number): number {
-    const normalized = typeof value === 'number' ? value.toFixed(2) : value.trim();
-
-    if (!DECIMAL_PRICE_RE.test(normalized)) {
-      throw this.orderLookupFailed();
-    }
-
-    const [wholePart, fractionalPart = ''] = normalized.split('.');
-    return Number(wholePart) * 100 + Number(fractionalPart.padEnd(2, '0'));
   }
 
   private orderLookupFailed(): ServiceUnavailableException {

@@ -15,6 +15,7 @@ import { Badge } from "@/components/ui/badge";
 import { Card, CardContent } from "@/components/ui/card";
 import { Stat } from "@/components/system";
 import { buttonVariants } from "@/components/ui/button-variants";
+import { formatCents, formatPrice } from "@/lib/money";
 import { calculateOrderTotal } from "@/lib/order-utils";
 import { cn } from "@/lib/utils";
 import type { Order } from "@/lib/types";
@@ -32,7 +33,11 @@ export type OrdersOverviewOrder = Order & {
 export type SavedEventItem = {
   id: string;
   title: string;
-  priceDecimal: string;
+  priceDecimal: string | null;
+  /** Null when it could not be read. */
+  status?: string | null;
+  /** The price is the lowest of several. */
+  startingPrice?: boolean;
   startsAt?: string;
   imageUrl?: string;
   venueName?: string;
@@ -65,11 +70,8 @@ function formatEventDate(value?: string): string {
   }).format(new Date(value));
 }
 
-function formatCurrency(value: number): string {
-  return new Intl.NumberFormat("en-US", {
-    style: "currency",
-    currency: "USD",
-  }).format(value);
+function formatTotal(cents: number | null): string {
+  return formatCents(cents) ?? "—";
 }
 
 function formatDuration(ms: number): string {
@@ -193,7 +195,7 @@ function OrderRow({ order, tab }: { order: OrdersOverviewOrder; tab: OrdersTab }
       ? `/tickets/${order.ticket.id}/admission?orderId=${order.id}`
       : `/orders/${order.id}`;
   const actionLabel =
-    order.status === "complete" ? "Open pass" : order.status === "cancelled" ? "View order" : `Pay ${formatCurrency(total)}`;
+    order.status === "complete" ? "Open pass" : order.status === "cancelled" ? "View order" : `Pay ${formatTotal(total)}`;
 
   return (
     <Card className="overflow-hidden py-0">
@@ -233,7 +235,7 @@ function OrderRow({ order, tab }: { order: OrdersOverviewOrder; tab: OrdersTab }
 
           <div className="flex flex-col items-start gap-3 md:items-end">
             <div className="text-right">
-              <div className="font-mono text-xl font-semibold text-ink">{formatCurrency(total)}</div>
+              <div className="font-mono text-xl font-semibold text-ink">{formatTotal(total)}</div>
               <div className="text-xs text-mute">{order.quantity} {order.quantity === 1 ? "ticket" : "tickets"}</div>
             </div>
             <Link href={actionHref} className={cn(buttonVariants({ variant: "primary", size: "sm" }), "gap-2")}>
@@ -248,6 +250,8 @@ function OrderRow({ order, tab }: { order: OrdersOverviewOrder; tab: OrdersTab }
 }
 
 function SavedEventRow({ item }: { item: SavedEventItem }) {
+  const price = formatPrice(item.priceDecimal);
+  const onSale = item.status === "On sale";
   return (
     <Card className="overflow-hidden py-0">
       <div className="flex flex-col border-l border-l-transparent md:flex-row">
@@ -273,11 +277,15 @@ function SavedEventRow({ item }: { item: SavedEventItem }) {
             </div>
           </div>
           <div className="flex flex-col items-start gap-3 md:items-end">
-            <div className="font-mono text-xl font-semibold text-ink">
-              {new Intl.NumberFormat("en-US", { style: "currency", currency: "USD" }).format(
-                parseFloat(item.priceDecimal)
-              )}
-            </div>
+            {price ? (
+              <div className="font-mono text-xl font-semibold text-ink">
+                {item.startingPrice && "From "}
+                {price}
+              </div>
+            ) : (!item.status || onSale) && (
+              <p className="text-sm text-mute">Price unavailable right now</p>
+            )}
+            {item.status && <Badge tone={onSale ? "ok" : "bad"}>{item.status}</Badge>}
             <Link href={`/tickets/${item.id}`} className={cn(buttonVariants({ variant: "primary", size: "sm" }), "gap-2")}>
               <Ticket className="size-3.5" />
               View event
@@ -320,8 +328,11 @@ export function OrdersOverview({ orders, savedEvents = [] }: OrdersOverviewProps
   }, [orders]);
 
   const allCompletedOrders = orders.filter((order) => order.status === "complete");
-  const totalSpent = allCompletedOrders.reduce((sum, order) => sum + calculateOrderTotal(order), 0);
-  const averagePerShow = allCompletedOrders.length > 0 ? totalSpent / allCompletedOrders.length : 0;
+  const totalSpent = allCompletedOrders.reduce<number | null>((sum, order) => {
+    const cents = calculateOrderTotal(order);
+    return sum === null || cents === null ? null : sum + cents;
+  }, 0);
+  const averagePerShow = totalSpent === null ? null : Math.round(totalSpent / (allCompletedOrders.length || 1));
 
   return (
     <div className="mx-auto flex max-w-6xl flex-col gap-6">
@@ -347,12 +358,12 @@ export function OrdersOverview({ orders, savedEvents = [] }: OrdersOverviewProps
         </Card>
         <Card size="sm">
           <CardContent>
-            <Stat label="Spent this year" value={formatCurrency(totalSpent)} sub="completed orders" />
+            <Stat label="Spent this year" value={formatTotal(totalSpent)} sub="completed orders" />
           </CardContent>
         </Card>
         <Card size="sm">
           <CardContent>
-            <Stat label="Avg. per show" value={formatCurrency(averagePerShow)} />
+            <Stat label="Avg. per show" value={formatTotal(averagePerShow)} />
           </CardContent>
         </Card>
         <Card size="sm">

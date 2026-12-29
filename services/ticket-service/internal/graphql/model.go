@@ -121,6 +121,8 @@ type TicketEventInput struct {
 }
 
 type TicketFilter struct {
+	Sort          *TicketSort     `json:"sort,omitempty"`
+	UpcomingOnly  *bool           `json:"upcomingOnly,omitempty"`
 	AvailableOnly *bool           `json:"availableOnly,omitempty"`
 	TicketType    *TicketType     `json:"ticketType,omitempty"`
 	Search        *string         `json:"search,omitempty"`
@@ -196,6 +198,61 @@ func (e *TicketCategory) UnmarshalJSON(b []byte) error {
 }
 
 func (e TicketCategory) MarshalJSON() ([]byte, error) {
+	var buf bytes.Buffer
+	e.MarshalGQL(&buf)
+	return buf.Bytes(), nil
+}
+
+type TicketSort string
+
+const (
+	TicketSortDate  TicketSort = "DATE"
+	TicketSortPrice TicketSort = "PRICE"
+)
+
+var AllTicketSort = []TicketSort{
+	TicketSortDate,
+	TicketSortPrice,
+}
+
+func (e TicketSort) IsValid() bool {
+	switch e {
+	case TicketSortDate, TicketSortPrice:
+		return true
+	}
+	return false
+}
+
+func (e TicketSort) String() string {
+	return string(e)
+}
+
+func (e *TicketSort) UnmarshalGQL(v any) error {
+	str, ok := v.(string)
+	if !ok {
+		return fmt.Errorf("enums must be strings")
+	}
+
+	*e = TicketSort(str)
+	if !e.IsValid() {
+		return fmt.Errorf("%s is not a valid TicketSort", str)
+	}
+	return nil
+}
+
+func (e TicketSort) MarshalGQL(w io.Writer) {
+	fmt.Fprint(w, strconv.Quote(e.String()))
+}
+
+func (e *TicketSort) UnmarshalJSON(b []byte) error {
+	s, err := strconv.Unquote(string(b))
+	if err != nil {
+		return err
+	}
+	return e.UnmarshalGQL(s)
+}
+
+func (e TicketSort) MarshalJSON() ([]byte, error) {
 	var buf bytes.Buffer
 	e.MarshalGQL(&buf)
 	return buf.Bytes(), nil

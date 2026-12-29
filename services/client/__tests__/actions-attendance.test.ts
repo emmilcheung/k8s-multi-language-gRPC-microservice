@@ -136,3 +136,13 @@ describe("scanCheckInByEmail", () => {
     await expect(scanCheckInByEmail(request)).rejects.toThrow("Subgraph errors redacted");
   });
 });
+
+it("adds the standing zone without changing admission if the name lookup fails", async () => {
+  const request = { token: "qr", eventId: "event", deviceId: "device" };
+  const checked = { checkInScan: { outcome: "VALID", credentialId: "pass", seatId: "place" } };
+  executeMutationMock.mockResolvedValueOnce(checked).mockResolvedValueOnce(checked);
+  executeQueryMock.mockResolvedValueOnce({ standingZone: "Floor" }).mockRejectedValueOnce(new Error());
+  await expect(scanCheckIn(request)).resolves.toMatchObject({ result: "valid", zone: "Floor" });
+  expect(executeQueryMock).toHaveBeenLastCalledWith(expect.anything(), { ticketId: "event", seatId: "place" }, expect.anything());
+  await expect(scanCheckIn(request)).resolves.toEqual({ result: "valid", eventId: "event", credentialId: "pass", status: "USED" });
+});

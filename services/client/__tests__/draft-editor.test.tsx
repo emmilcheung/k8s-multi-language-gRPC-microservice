@@ -423,3 +423,16 @@ it("scrolls a zone moved with the keyboard into view", async () => {
   fireEvent.keyDown(front, { key: "ArrowDown" });
   await waitFor(() => expect(scroll).toHaveBeenCalled());
 });
+
+it("allows priced standing zones and capacity edits on live automatic plans", () => {
+  render(<DraftEditor plan={{ ...plan, status: "active", assignmentMode: "auto" }}
+    sections={[{ ...a, type: "ga", rowCount: 1 }]} />);
+  expect(screen.getByLabelText("Capacity")).toBeEnabled();
+  expect(screen.getByLabelText(/Zone price/)).toBeDisabled();
+  fireEvent.click(button("Add zone"));
+  change("Zone type", "ga");
+  change("Capacity", "90");
+  change("Zone price ($)", "15");
+  expect(screen.getByLabelText("Capacity")).toHaveValue(90);
+  expect(button("Save changes")).toBeEnabled();
+});

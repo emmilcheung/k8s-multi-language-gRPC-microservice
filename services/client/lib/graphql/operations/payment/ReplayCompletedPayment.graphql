@@ -1,0 +1,8 @@
+# A completed order returns its stored payment. No payment source is supplied.
+mutation ReplayCompletedPayment($orderId: ID!) {
+  createPayment(input: { orderId: $orderId }) {
+    orderId
+    amount
+    status
+  }
+}

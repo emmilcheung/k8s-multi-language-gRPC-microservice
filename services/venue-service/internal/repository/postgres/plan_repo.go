@@ -7,6 +7,7 @@ import (
 	"slices"
 
 	"github.com/acme/venue-service/internal/repository"
+	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
@@ -51,6 +52,13 @@ func (r *PlanRepo) Create(ctx context.Context, p *repository.SeatingPlan) error 
 
 // FindByID returns a seating plan by primary key.
 func (r *PlanRepo) FindByID(ctx context.Context, id string) (*repository.SeatingPlan, error) {
+	// PostgreSQL reports an id that is not a UUID as an error. No plan can have
+	// such an id, so answer that instead of looking like an outage.
+	parsed, err := uuid.Parse(id)
+	if err != nil {
+		return nil, repository.ErrPlanNotFound
+	}
+
 	const q = `
 		SELECT id, venue_id, COALESCE(ticket_id::text, ''), organizer_id, name,
 		       status, max_seats_per_order, layout_json, version, assignment_mode, pricing_mode, created_at, updated_at,
@@ -59,7 +67,7 @@ func (r *PlanRepo) FindByID(ctx context.Context, id string) (*repository.Seating
 		WHERE id = $1`
 
 	p := &repository.SeatingPlan{}
-	err := conn(ctx, r.pool).QueryRow(ctx, q, id).Scan(
+	err = conn(ctx, r.pool).QueryRow(ctx, q, parsed.String()).Scan(
 		&p.ID, &p.VenueID, &p.TicketID, &p.OrganizerID, &p.Name,
 		&p.Status, &p.MaxSeatsPerOrder, &p.LayoutJSON, &p.Version, &p.AssignmentMode, &p.PricingMode,
 		&p.CreatedAt, &p.UpdatedAt, &p.ReplacesPlanID,
@@ -210,7 +218,7 @@ func (r *PlanRepo) ListByTicket(ctx context.Context, ticketID, organizerID strin
 
 // Activate puts a draft or inactive plan on sale. The plan row stays locked
 // from the check to the status change, so no zone edit can slip between them.
-// The refusals are the errors of repository.CheckActivation.
+// The refusals are the errors of repository.CheckPlanActivation.
 func (r *PlanRepo) Activate(ctx context.Context, planID string, expectedVersion int) error {
 	return inTx(ctx, r.pool, func(ctx context.Context, tx pgx.Tx) error {
 		p, err := lockPlan(ctx, tx, planID)
@@ -233,7 +241,7 @@ func (r *PlanRepo) Activate(ctx context.Context, planID string, expectedVersion 
 		if err != nil {
 			return err
 		}
-		if err := repository.CheckActivation(p.status, p.pricingMode, zones); err != nil {
+		if err := repository.CheckPlanActivation(p.status, p.pricingMode, p.assignmentMode, zones); err != nil {
 			return err
 		}
 

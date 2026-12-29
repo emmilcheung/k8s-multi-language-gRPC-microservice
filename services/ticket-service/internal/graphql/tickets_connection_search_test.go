@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"slices"
+	"strconv"
 	"testing"
 
 	"github.com/acme/ticket-service/internal/config"
@@ -120,4 +121,85 @@ func TestTicketsConnection_SearchPagesReturnEveryMatchOnce(t *testing.T) {
 			}
 		}
 	}
+}
+
+type pagingRepo struct {
+	hydrationRepo
+	after []string
+}
+
+func (r *pagingRepo) FindAll(_ context.Context, p repository.PaginationParams) ([]*repository.Ticket, error) {
+	r.after = append(r.after, p.After)
+	return []*repository.Ticket{{ID: "mongo"}}, nil
+}
+
+func TestTicketsConnection_KeepCursorOrdering(t *testing.T) {
+	for _, online := range []bool{false, true} {
+		repo := &pagingRepo{hydrationRepo: hydrationRepo{tickets: map[string]*repository.Ticket{"a": {ID: "a"}, "b": {ID: "b"}}}}
+		svc := service.NewTicketService(repo, nil, zap.NewNop(), nil, nil)
+		if online {
+			client, err := search.NewClient(rankedIndex(t, []string{"a", "b"}).URL, "tickets", zap.NewNop())
+			require.NoError(t, err)
+			svc.WithSearchClient(client)
+		}
+		query := (&graph.Resolver{TicketService: svc, Config: &config.Config{SearchBackend: "opensearch"}}).Query()
+		term, mongo, ranked := "show", "123:prev", "os:2:a"
+		filter := &graph.TicketFilter{Search: &term}
+		page, err := query.TicketsConnection(t.Context(), filter, nil, &mongo)
+		require.NoError(t, err)
+		require.Equal(t, "mongo", page.Edges[0].Node.ID)
+		require.Equal(t, []string{mongo}, repo.after)
+		page, err = query.TicketsConnection(t.Context(), filter, nil, &ranked)
+		if online {
+			require.NoError(t, err)
+			require.Equal(t, "b", page.Edges[0].Node.ID)
+		} else {
+			require.Error(t, err)
+			require.Nil(t, page)
+			first, err := query.TicketsConnection(t.Context(), filter, nil, nil)
+			require.NoError(t, err)
+			require.Equal(t, "mongo", first.Edges[0].Node.ID)
+			require.Equal(t, []string{mongo, ""}, repo.after)
+		}
+		for _, bad := range []string{"os:NaN:a", "os:2:", "junk", "123:"} {
+			_, err := query.TicketsConnection(t.Context(), filter, nil, &bad)
+			require.Error(t, err)
+		}
+		_, err = query.TicketsConnection(t.Context(), nil, nil, &ranked)
+		require.Error(t, err)
+	}
+}
+
+func TestOrderedSearchPinsMembershipAndFailsAboveLimit(t *testing.T) {
+	term := "show"
+	order := graph.TicketSortDate
+	filter := &graph.TicketFilter{Sort: &order, Search: &term}
+	repo := &pagingRepo{}
+	svc := service.NewTicketService(repo, nil, zap.NewNop(), nil, nil)
+	query := (&graph.Resolver{TicketService: svc}).Query()
+	client, err := search.NewClient(rankedIndex(t, []string{"mongo"}).URL, "tickets", zap.NewNop())
+	require.NoError(t, err)
+	svc.WithSearchClient(client)
+	page, err := query.TicketsConnection(t.Context(), filter, nil, nil)
+	require.NoError(t, err)
+	require.Equal(t, "d1:o:-:mongo", *page.PageInfo.EndCursor)
+	svc.WithSearchClient(nil)
+	_, err = query.TicketsConnection(t.Context(), filter, nil, page.PageInfo.EndCursor)
+	require.Error(t, err)
+	wrong := "p1:m:10:other"
+	_, err = query.TicketsConnection(t.Context(), filter, nil, &wrong)
+	require.ErrorIs(t, err, service.ErrCatalogCursor)
+	ids := make([]string, 1001)
+	for i := range ids {
+		ids[i] = strconv.Itoa(i)
+	}
+	client, err = search.NewClient(rankedIndex(t, ids).URL, "tickets", zap.NewNop())
+	require.NoError(t, err)
+	svc.WithSearchClient(client)
+	_, err = query.TicketsConnection(t.Context(), filter, nil, nil)
+	require.ErrorIs(t, err, service.ErrCatalogLimit)
+	mongo := "d1:m:-:first"
+	page, err = query.TicketsConnection(t.Context(), filter, nil, &mongo)
+	require.NoError(t, err)
+	require.Equal(t, "d1:m:-:mongo", *page.PageInfo.EndCursor)
 }

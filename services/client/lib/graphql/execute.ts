@@ -1,5 +1,5 @@
 import type { TypedDocumentNode } from "@graphql-typed-document-node/core";
-import type { AnyVariables, OperationContext } from "urql";
+import type { AnyVariables, OperationContext, OperationResult, OperationResultSource } from "urql";
 import { createGraphQLClient, toApiError } from "@/lib/graphql-client";
 import { getValidAccessToken } from "@/lib/server-utils";
 import { ORGANIZER_ACCOUNT_HEADER, organizerAccountHeaders } from "@/lib/organizer-account";
@@ -12,6 +12,8 @@ interface ExecuteOptions {
   revalidate?: number;
   /** Optional wall-clock timeout override for this operation. */
   timeoutMs?: number;
+  /** Stops the operation, including retries still to come. */
+  signal?: AbortSignal;
   /** Acting organizer account for this call; used when no account is remembered yet. */
   accountId?: string;
 }
@@ -24,6 +26,26 @@ async function resolveCookie(provided?: string): Promise<string | undefined> {
   if (provided) return provided;
   const token = await getValidAccessToken();
   return token ? `${ACCESS_TOKEN_COOKIE}=${token}` : undefined;
+}
+
+/** urql cancels the request in flight and any scheduled retry when nobody listens anymore. */
+function untilAborted<TData, TVariables extends AnyVariables>(
+  operation: OperationResultSource<OperationResult<TData, TVariables>>,
+  signal: AbortSignal,
+): Promise<OperationResult<TData, TVariables>> {
+  return new Promise((resolve, reject) => {
+    if (signal.aborted) {
+      reject(signal.reason);
+      return;
+    }
+    const { unsubscribe } = operation.subscribe(result => {
+      if (!result.stale && !result.hasNext) resolve(result);
+    });
+    signal.addEventListener("abort", () => {
+      unsubscribe();
+      reject(signal.reason);
+    }, { once: true });
+  });
 }
 
 /**
@@ -42,7 +64,8 @@ export async function executeQuery<TData, TVariables extends AnyVariables>(
   const context: Partial<OperationContext> = {
     requestPolicy: "network-only",
   };
-  const result = await client.query(document, variables, context).toPromise();
+  const operation = client.query(document, variables, context);
+  const result = await (options.signal ? untilAborted(operation, options.signal) : operation.toPromise());
   if (result.error) throw toApiError(result.error);
   if (result.data === undefined) {
     throw new Error("GraphQL query returned no data");

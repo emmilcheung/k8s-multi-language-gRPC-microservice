@@ -52,7 +52,7 @@ export function SeatingPlanPreview({ plan, priceTiers = [] }: SeatingPlanPreview
       {capacity > 0 && (
         <div className="flex items-center gap-1.5 text-xs text-mute">
           <Users className="w-3.5 h-3.5" />
-          <span>{capacity.toLocaleString()} total seats · {sections.length} section{sections.length !== 1 ? "s" : ""}</span>
+          <span>{capacity.toLocaleString()} total {sections.some(s => s.type === "ga") ? "places" : "seats"} · {sections.length} section{sections.length !== 1 ? "s" : ""}</span>
         </div>
       )}
 

@@ -5,9 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"regexp"
 	"strconv"
-	"strings"
 	"time"
 
 	"github.com/acme/ticket-service/internal/audit"
@@ -170,15 +168,16 @@ func (s *TicketService) CreateTicket(ctx context.Context, input CreateTicketInpu
 
 	// The id is chosen here so the history entry can name the event it created.
 	ticket := &repository.Ticket{
-		ID:         uuid.NewString(),
-		Title:      input.Title,
-		Price:      input.Price,
-		UserID:     input.UserID,
-		AccountID:  accountID,
-		Quota:      input.Quota,
-		MaxPerUser: input.MaxPerUser,
-		Category:   category,
-		Event:      input.Event,
+		ID:                  uuid.NewString(),
+		Title:               input.Title,
+		Price:               input.Price,
+		UserID:              input.UserID,
+		AccountID:           accountID,
+		Quota:               input.Quota,
+		MaxPerUser:          input.MaxPerUser,
+		DefaultedMaxPerUser: input.MaxPerUser == 0,
+		Category:            category,
+		Event:               input.Event,
 	}
 	created := repository.NewTicketOutboxEvent(repository.OutboxEventTypeTicketCreated, buildOutboxPayload(ticket))
 	created.RecordAudit(audit.Entry{
@@ -229,22 +228,16 @@ func (s *TicketService) ListTickets(ctx context.Context, p repository.Pagination
 
 var ErrSeatedPriceLocked = errors.New("the ticket price cannot change after sales open; add a zone with its own price")
 
-var decimalPriceRE = regexp.MustCompile(`^\d{1,15}(\.\d{1,4})?$`)
-
-// ValidPrice checks the decimal format accepted by the ticket API.
+// ValidPrice reports whether the ticket API accepts a price; see repository.PriceRule.
 func ValidPrice(raw string) bool {
-	return decimalPriceRE.MatchString(raw)
+	return repository.ValidPrice(raw)
 }
 
 // Compare exact amounts without rounding away any of the four fractional digits.
 func samePrice(a, b string) bool {
-	if !ValidPrice(a) || !ValidPrice(b) {
-		return false
-	}
-	wholeA, fractionA, _ := strings.Cut(a, ".")
-	wholeB, fractionB, _ := strings.Cut(b, ".")
-	return strings.TrimLeft(wholeA, "0") == strings.TrimLeft(wholeB, "0") &&
-		strings.TrimRight(fractionA, "0") == strings.TrimRight(fractionB, "0")
+	x, okA := repository.ParsePrice(a)
+	y, okB := repository.ParsePrice(b)
+	return okA && okB && x.Cmp(y) == 0
 }
 
 // UpdateTicket updates a ticket's title and price, and optionally attaches a seating plan.
@@ -348,6 +341,10 @@ func (s *TicketService) UpdateTicket(ctx context.Context, input UpdateTicketInpu
 				}
 			}
 
+			if ticket.SeatingPlanID == "" && ticketType == "SEATED_AUTO" && ticket.DefaultedMaxPerUser {
+				// The catalogue's one-ticket default only applied before attachment.
+				ticket.MaxPerUser = 0
+			}
 			ticket.SeatingPlanID = input.SeatingPlanID
 			ticket.TicketType = ticketType
 		}
@@ -507,7 +504,7 @@ func (s *TicketService) SearchTickets(ctx context.Context, p repository.Paginati
 
 	results = make([]search.Result, 0, len(tickets))
 	for _, ticket := range tickets {
-		if ticket == nil {
+		if ticket == nil || !ticket.InCatalogAt(p.CatalogAt) {
 			continue
 		}
 
@@ -518,6 +515,12 @@ func (s *TicketService) SearchTickets(ctx context.Context, p repository.Paginati
 			if ticket.SeatingPlanID == "" && ticket.Sold >= ticket.Quota {
 				continue // GA ticket with no remaining inventory
 			}
+		}
+
+		// The index holds a float rounded to cents, so the query returns a little more
+		// than was asked for. Events with a plan are priced from the plan, by the catalog.
+		if ticket.SeatingPlanID == "" && !repository.InPriceRange(ticket.Price, p.MinPrice, p.MaxPrice) {
+			continue
 		}
 
 		// Build the cursor from the sort tuple: "os:<score>:<id>".

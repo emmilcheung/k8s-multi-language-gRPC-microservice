@@ -73,3 +73,13 @@ func TestResilientVenueClient_ShouldNotTripBreakerOnNotFound(t *testing.T) {
 
 	assert.Equal(t, 20, stub.calls)
 }
+
+type downOffers struct {
+	stubSeatingPlanLookupClient
+	offers int
+}
+
+func (s *downOffers) ListPlanOffers(context.Context, *venuev1.ListPlanOffersRequest, ...grpc.CallOption) (*venuev1.ListPlanOffersResponse, error) {
+	s.offers++
+	return nil, status.Error(codes.Unavailable, "connection refused")
+}

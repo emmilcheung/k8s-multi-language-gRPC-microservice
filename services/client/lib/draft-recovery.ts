@@ -115,7 +115,7 @@ function* replay(
       displayOrder: Math.max(...(sections.length ? sections.map(order) : [0])),
       ...old,
       ...changes,
-      ...(stored.published && old
+      ...(stored.published && old && z.type === "seated"
         ? {
             rowCount: Math.max(old.rowCount, z.rowCount),
             columnCount: Math.max(old.columnCount, z.columnCount),

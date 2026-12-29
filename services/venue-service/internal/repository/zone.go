@@ -17,7 +17,7 @@ var (
 	ErrZonePositionLocked = errors.New("a zone with sold or reserved seats cannot be renamed or moved")
 	ErrZoneNeedsPrice     = errors.New("new zones need a price on this plan")
 	ErrSeatSelection      = errors.New("select seats from this zone only")
-	ErrLiveGA             = errors.New("only seated zones can be added or resized after sales open")
+	ErrLiveGA             = errors.New("standing zones require automatic assignment and event or zone pricing after sales open")
 	// ErrZoneInUse is returned when a zone has held, reserved or sold seats, so
 	// it must stay as it is.
 	ErrZoneInUse = errors.New("zone has held, reserved or sold seats and cannot be changed")
@@ -29,7 +29,7 @@ var (
 	ErrPriceTierNotInPlan = errors.New("priceTierId is not a price tier of this plan")
 	// ErrZoneSize is returned when a change would leave a zone with no seats.
 	ErrZoneSize = errors.New("a seated zone needs at least 1 row and 1 column; a ga zone needs a columnCount (headcount) of at least 1")
-	// ErrGAInZonePricing refuses activation of GA zones outside single pricing.
+	// ErrGAInZonePricing refuses unsupported combinations of GA and pricing mode.
 	// The text API clients already receive, so its punctuation stays.
 	ErrGAInZonePricing = errors.New("GA sections are not allowed in section/seat pricing plans. Create a separate GA ticket instead.") //nolint:staticcheck
 	// ErrPlanHasNoSeats refuses activation of a plan whose zones hold nobody.
@@ -63,15 +63,18 @@ func (s *Section) Capacity() int {
 	return s.RowCount * s.ColumnCount
 }
 
-// CheckActivation is the one rule for whether a plan with these zones may go on
-// sale. It is applied by PlanRepository.Activate, so every caller gets it.
-//
-// The GA and zone price rules apply only when a draft first goes on sale. Legacy
-// paused plans may already have unpriced zones selling at the ticket price.
+// CheckActivation uses the default manual assignment rules.
 func CheckActivation(status PlanStatus, pricingMode string, zones []*Section) error {
+	return CheckPlanActivation(status, pricingMode, "manual", zones)
+}
+
+// CheckPlanActivation applies pricing rules on first opening only. Legacy
+// paused plans may already have unpriced zones selling at the ticket price.
+func CheckPlanActivation(status PlanStatus, pricingMode, assignmentMode string, zones []*Section) error {
+	allowGA := pricingMode == "single" || (pricingMode == "section" && assignmentMode == "auto")
 	total := 0
 	for _, z := range zones {
-		if status == PlanStatusDraft && pricingMode != "single" && z.Type == SectionTypeGA {
+		if status == PlanStatusDraft && !allowGA && z.Type == SectionTypeGA {
 			return ErrGAInZonePricing
 		}
 		total += z.Capacity()

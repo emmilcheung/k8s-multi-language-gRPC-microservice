@@ -1,0 +1,13 @@
+query ZoneBalances($id: ID!) {
+  seatingPlan(id: $id) {
+    assignmentMode
+    status
+    sections {
+      id
+      type
+      price
+      name
+      availableSeats
+    }
+  }
+}

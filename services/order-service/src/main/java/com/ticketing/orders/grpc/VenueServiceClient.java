@@ -6,6 +6,7 @@ import io.github.resilience4j.circuitbreaker.annotation.CircuitBreaker;
 import io.grpc.Status;
 import io.grpc.StatusRuntimeException;
 import com.ticketing.orders.exception.ConflictException;
+import com.ticketing.orders.exception.PurchaseLimitException;
 import com.ticketing.orders.exception.SeatContentionException;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -238,8 +239,7 @@ public class VenueServiceClient {
                 // answer it the way ticket-service's GA per-user limit is answered, so the
                 // buyer sees one message whichever kind of ticket hit the limit.
                 if (description != null && description.contains("per-buyer seat limit reached")) {
-                    yield new ResponseStatusException(HttpStatus.UNPROCESSABLE_ENTITY,
-                            "Purchase limit exceeded for this ticket");
+                    yield new PurchaseLimitException();
                 }
                 yield new ResponseStatusException(HttpStatus.UNPROCESSABLE_ENTITY,
                         "Seats cannot be reserved in current state");
@@ -316,6 +316,13 @@ public class VenueServiceClient {
     private AutoAssignAndReserveResponse autoAssignAndReserveFallback(
             String planId, String ticketId, String sectionId, UUID reservationId,
             UUID userId, int quantity, Instant expiresAt, ConflictException ex) {
+        throw ex;
+    }
+
+    @SuppressWarnings("unused")
+    private AutoAssignAndReserveResponse autoAssignAndReserveFallback(
+            String planId, String ticketId, String sectionId, UUID reservationId,
+            UUID userId, int quantity, Instant expiresAt, PurchaseLimitException ex) {
         throw ex;
     }
 

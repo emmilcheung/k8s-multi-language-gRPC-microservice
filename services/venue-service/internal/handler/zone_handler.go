@@ -6,7 +6,6 @@ import (
 	"errors"
 	"math"
 	"net/http"
-	"regexp"
 
 	"github.com/acme/venue-service/internal/audit"
 	"github.com/acme/venue-service/internal/repository"
@@ -14,11 +13,6 @@ import (
 	"github.com/labstack/echo/v4"
 	"go.uber.org/zap"
 )
-
-// priceFormat is what price_tiers.price NUMERIC(12,2) holds without rounding.
-var priceFormat = regexp.MustCompile(`^[0-9]{1,10}(\.[0-9]{1,2})?$`)
-
-const priceMessage = `price must be a decimal string such as "0" or "12.50"`
 
 // updateZoneRequest is the body of PATCH .../sections/:sectionId. An omitted
 // field keeps its value. price is raw so that null (unpriced) differs from omitted.
@@ -64,8 +58,8 @@ func (r updateZoneRequest) changes() (c repository.ZoneChanges, msg string) {
 	if len(r.Price) > 0 {
 		c.Price.Set = true
 		if err := json.Unmarshal(r.Price, &c.Price.Price); err != nil ||
-			(c.Price.Price != nil && !priceFormat.MatchString(*c.Price.Price)) {
-			return c, priceMessage
+			(c.Price.Price != nil && !repository.ValidPrice(*c.Price.Price)) {
+			return c, repository.PriceRule
 		}
 	}
 	return c, ""

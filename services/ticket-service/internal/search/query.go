@@ -28,12 +28,24 @@ type Hit struct {
 
 // QueryParams controls what the query matches and how it is paginated.
 type QueryParams struct {
-	Search   string
-	Category string
-	MinPrice *float64
-	MaxPrice *float64
-	Limit    int
-	After    string // "os:<score>:<id>" cursor; empty = first page
+	MembershipOnly bool // server ordering needs the complete set of IDs, never a partial shard result
+	Search         string
+	Category       string
+	MinPrice       *float64
+	MaxPrice       *float64
+	Limit          int
+	After          string // "os:<score>:<id>" cursor; empty = first page
+}
+
+// ParseCursor decodes the same sort pair used for search_after.
+func ParseCursor(cursor string) (float64, string, bool) {
+	raw, ranked := strings.CutPrefix(cursor, "os:")
+	value, id, found := strings.Cut(raw, ":")
+	if !ranked || !found || id == "" || strings.Contains(id, ":") {
+		return 0, "", false
+	}
+	score, err := strconv.ParseFloat(value, 64)
+	return score, id, err == nil && !math.IsNaN(score) && !math.IsInf(score, 0)
 }
 
 // Query executes a best_fields multi_match search against the index and returns
@@ -62,17 +74,28 @@ func (c *Client) Query(ctx context.Context, p QueryParams) ([]Hit, error) {
 			"term": map[string]any{"category": p.Category},
 		})
 	}
+	// The index holds a float in whole cents, which can be a cent off the amount shown.
+	// Ask for a little more; SearchTickets applies the exact limits to the stored price.
+	const margin = 0.015
 	rangeFilter := map[string]any{}
 	if p.MinPrice != nil {
-		rangeFilter["gte"] = *p.MinPrice
+		rangeFilter["gte"] = *p.MinPrice - margin
 	}
 	if p.MaxPrice != nil {
-		rangeFilter["lte"] = *p.MaxPrice
+		rangeFilter["lte"] = *p.MaxPrice + margin
 	}
 	if len(rangeFilter) > 0 {
-		filters = append(filters, map[string]any{
-			"range": map[string]any{"price": rangeFilter},
-		})
+		// The indexed price may predate section pricing. Keep linked plans
+		// for the catalog to check against the live minimum, as in MongoDB.
+		filters = append(filters, map[string]any{"bool": map[string]any{
+			"should": []map[string]any{
+				{"range": map[string]any{"price": rangeFilter}},
+				{"bool": map[string]any{
+					"filter":   map[string]any{"exists": map[string]any{"field": "seatingPlanId"}},
+					"must_not": map[string]any{"term": map[string]any{"seatingPlanId": ""}},
+				}},
+			},
+		}})
 	}
 
 	boolQ := map[string]any{"must": multiMatch}
@@ -89,17 +112,13 @@ func (c *Client) Query(ctx context.Context, p QueryParams) ([]Hit, error) {
 		},
 	}
 
+	if p.MembershipOnly {
+		body["_source"] = false
+	}
+
 	// Apply search_after from an "os:<score>:<id>" cursor.
-	if p.After != "" && strings.HasPrefix(p.After, "os:") {
-		rest := strings.TrimPrefix(p.After, "os:")
-		colonIdx := strings.IndexByte(rest, ':')
-		if colonIdx > 0 {
-			scoreStr := rest[:colonIdx]
-			afterID := rest[colonIdx+1:]
-			if score, err := strconv.ParseFloat(scoreStr, 64); err == nil && !math.IsNaN(score) && !math.IsInf(score, 0) && afterID != "" {
-				body["search_after"] = []any{score, afterID}
-			}
-		}
+	if score, id, ok := ParseCursor(p.After); ok {
+		body["search_after"] = []any{score, id}
 	}
 
 	bodyBytes, err := json.Marshal(body)
@@ -117,6 +136,9 @@ func (c *Client) Query(ctx context.Context, p QueryParams) ([]Hit, error) {
 		})
 		if searchErr != nil {
 			return nil, searchErr
+		}
+		if p.MembershipOnly && (resp.Timeout || resp.Errors || resp.Shards.Failed > 0) {
+			return nil, fmt.Errorf("incomplete catalog search")
 		}
 		result := make([]Hit, len(resp.Hits.Hits))
 		for i, h := range resp.Hits.Hits {

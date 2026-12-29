@@ -54,6 +54,7 @@ func (s *TicketGrpcServer) GetTicket(ctx context.Context, req *v1.GetTicketReque
 
 	resp := &v1.GetTicketResponse{
 		TicketId:      ticket.ID,
+		MaxPerUser:    int32(ticket.MaxPerUser),
 		Title:         ticket.Title,
 		Price:         ticket.Price,
 		UserId:        ticket.UserID,

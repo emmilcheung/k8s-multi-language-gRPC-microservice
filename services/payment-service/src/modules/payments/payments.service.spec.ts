@@ -433,6 +433,57 @@ describe('PaymentsService.charge', () => {
     );
   });
 
+  it('should charge nothing and store no payment when the order total could not be read', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn().mockResolvedValue(
+        new Response(
+          JSON.stringify({
+            id: '11111111-1111-4111-8111-111111111111',
+            userId: '22222222-2222-4222-8222-222222222222',
+            status: 'created',
+            quantity: 2,
+            ticket: { price: '24.76' },
+            seats: [],
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        ),
+      ),
+    );
+    const orderClientConfig = {
+      get: (_key: string, fallback: unknown) => fallback,
+      getOrThrow: () => 'http://localhost:3003',
+    } as unknown as ConfigService;
+    const svc = createService({
+      logger: makeLogger(),
+      repo,
+      orderServiceClient: new OrderServiceClient(
+        makeLogger() as unknown as PinoLogger,
+        orderClientConfig,
+      ),
+      stripe,
+      paymentVaultProvider,
+      config: makeConfig('sk_test_real'),
+      db,
+    });
+    repo.findByOrderId.mockResolvedValue(null);
+
+    try {
+      await expect(
+        svc.charge({
+          orderId: '11111111-1111-4111-8111-111111111111',
+          userId: '22222222-2222-4222-8222-222222222222',
+          token: 'pm_test',
+        }),
+      ).rejects.toMatchObject({ response: { error: { code: 'ORDER_LOOKUP_FAILED' } } });
+    } finally {
+      vi.unstubAllGlobals();
+    }
+
+    expect(stripe.paymentIntents.create).not.toHaveBeenCalled();
+    expect(db.transaction).not.toHaveBeenCalled();
+  });
+
   it('should create payment and initiate Stripe PaymentIntent using authoritative order data', async () => {
     const pending = makePayment({
       orderId: '11111111-1111-4111-8111-111111111111',

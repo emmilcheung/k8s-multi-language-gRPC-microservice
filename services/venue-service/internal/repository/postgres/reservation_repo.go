@@ -357,13 +357,45 @@ func salesPaused(ctx context.Context, tx pgx.Tx, planID string) (bool, error) {
 	return paused, err
 }
 
+// The section turn alone cannot serialize purchases from different zones.
+// Lock the buyer on the ticket before locking seats, then take a fresh snapshot
+// so the count includes any reservation committed by the previous lock holder.
+func checkStandingLimit(ctx context.Context, tx pgx.Tx, res *repository.SeatReservation, limit int) error {
+	if limit <= 0 {
+		return nil
+	}
+	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended(
+		'ga:' || $1::uuid::text || ':' || $2::uuid::text, 0))`, res.TicketID, res.UserID); err != nil {
+		return err
+	}
+	var taken int
+	err := tx.QueryRow(ctx, `SELECT count(*)
+		FROM seat_reservations r
+		JOIN seat_reservation_items i ON i.reservation_id = r.id
+		JOIN sections z ON z.id = i.section_id
+		WHERE r.ticket_id = $1 AND r.user_id = $2
+		  AND r.status IN ('RESERVED', 'SOLD') AND z.type = 'ga'`,
+		res.TicketID, res.UserID).Scan(&taken)
+	if err != nil {
+		return err
+	}
+	if taken+int(res.GAQuantity) > limit {
+		return repository.ErrSeatLimitExceeded
+	}
+	return nil
+}
+
 // reserveSeats is the body of AtomicReserveAndCreate inside the caller's transaction.
 func reserveSeats(ctx context.Context, tx pgx.Tx, seatIDs []string, res *repository.SeatReservation, ticketBasePrice string, maxPerUser int) error {
 	paused, err := salesPaused(ctx, tx, res.PlanID)
 	if err != nil {
 		return err
 	}
-	if err := lockBuyerOnPlan(ctx, tx, res.PlanID, res.UserID, maxPerUser); err != nil {
+	if res.GAQuantity > 0 {
+		if err := checkStandingLimit(ctx, tx, res, maxPerUser); err != nil {
+			return err
+		}
+	} else if err := lockBuyerOnPlan(ctx, tx, res.PlanID, res.UserID, maxPerUser); err != nil {
 		return err
 	}
 
@@ -437,8 +469,10 @@ func reserveSeats(ctx context.Context, tx pgx.Tx, seatIDs []string, res *reposit
 		}
 	}
 
-	if err := checkSeatLimit(ctx, tx, res.PlanID, res.UserID, seatIDs, maxPerUser); err != nil {
-		return err
+	if res.GAQuantity == 0 {
+		if err := checkSeatLimit(ctx, tx, res.PlanID, res.UserID, seatIDs, maxPerUser); err != nil {
+			return err
+		}
 	}
 
 	// 3. Transition seats → RESERVED.  Store reservationId as held_by so the
@@ -546,10 +580,17 @@ func (r *ReservationRepo) AutoAssignAndCreate(ctx context.Context, res *reposito
 
 	// Read after the lock: this sees everything the previous holder committed.
 	// The chooser groups and ranks rows itself, independent of query order.
-	rows, err := tx.Query(ctx, `
+	q := `
 		SELECT id, row_label, column_number, status
 		FROM   seats
-		WHERE  section_id = $1 AND plan_id = $2 AND status = 'AVAILABLE'`, res.SectionID, res.PlanID)
+		WHERE  section_id = $1 AND plan_id = $2 AND status = 'AVAILABLE'`
+	args := []any{res.SectionID, res.PlanID}
+	if res.GAQuantity > 0 {
+		// Do not skip locks: a temporarily locked place is not a sale.
+		q += ` ORDER BY column_number LIMIT $3`
+		args = append(args, res.GAQuantity)
+	}
+	rows, err := tx.Query(ctx, q, args...)
 	if err != nil {
 		return err
 	}

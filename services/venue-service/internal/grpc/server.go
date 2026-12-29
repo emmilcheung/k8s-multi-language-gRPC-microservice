@@ -6,10 +6,12 @@ import (
 	"fmt"
 	"net"
 	"runtime/debug"
+	"slices"
 	"time"
 
 	"github.com/acme/venue-service/internal/autoassign"
 	"github.com/acme/venue-service/internal/repository"
+	"github.com/google/uuid"
 	"github.com/grpc-ecosystem/go-grpc-middleware/v2/interceptors/recovery"
 	ticketsv1 "github.com/org/ticketing/libs/grpc-stubs/go/tickets/v1"
 	venuev1 "github.com/org/ticketing/libs/grpc-stubs/go/venue/v1"
@@ -192,15 +194,9 @@ func (s *VenueGrpcServer) ReserveHeldSeats(ctx context.Context, req *venuev1.Res
 // AutoAssignAndReserve selects the best available block of seats in the given
 // section and atomically reserves them.
 //
-// Algorithm (§10 of venue-seating-plan-design.md):
-//  1. Validate required fields.
-//  2. Idempotency: if reservationId already exists and is RESERVED, return success.
-//  3. Load all AVAILABLE seats in the section via GetAvailableSeatsInSection.
-//  4. Refuse at once if the section is already too small.
-//  5. Choose and reserve in one step via AutoAssignAndCreate, one request per
-//     section at a time, so simultaneous buyers do not pick the same block.
-//  6. Return success, reservationId, and snapshotted seat details, or
-//     success=false when the section cannot supply the quantity.
+// Seated requests preflight the section before queuing for best-block selection.
+// Standing places are interchangeable, so only read the requested quantity
+// once the section's turn arrives. Both paths share the same reservation ledger.
 func (s *VenueGrpcServer) AutoAssignAndReserve(ctx context.Context, req *venuev1.AutoAssignAndReserveRequest) (*venuev1.AutoAssignAndReserveResponse, error) {
 	if req.PlanId == "" || req.TicketId == "" || req.SectionId == "" || req.ReservationId == "" || req.UserId == "" {
 		return nil, status.Error(codes.InvalidArgument,
@@ -215,26 +211,41 @@ func (s *VenueGrpcServer) AutoAssignAndReserve(ctx context.Context, req *venuev1
 		return resp, err
 	}
 
-	// Refuse a section that is already too small straight away, without the
-	// ticket lookup or a place in the section's queue.
-	availableSeats, err := s.sectionRepo.GetAvailableSeatsInSection(ctx, req.SectionId)
-	if err != nil {
-		if err == repository.ErrSectionNotFound {
-			return nil, status.Errorf(codes.NotFound, "section not found: %s", req.SectionId)
-		}
-		s.log.Error("AutoAssignAndReserve: GetAvailableSeatsInSection failed", zap.Error(err),
-			zap.String("sectionId", req.SectionId))
-		return nil, status.Error(codes.Internal, "internal error")
+	section, err := s.sectionRepo.FindSectionByID(ctx, req.SectionId)
+	if err != nil && !errors.Is(err, repository.ErrSectionNotFound) {
+		return nil, status.Error(codes.Internal, "section lookup failed")
 	}
+	var gaQuantity int32
 	choose := func(seats []*repository.Seat) ([]string, error) {
 		return autoassign.FindBestBlock(seats, int(req.Quantity))
 	}
-	if _, err := choose(availableSeats); err != nil {
-		if err == autoassign.ErrNotEnoughSeats {
-			return s.refuseAutoAssign(ctx, req.ReservationId)
+	if section != nil && section.Type == repository.SectionTypeGA {
+		gaQuantity = req.Quantity
+		choose = func(seats []*repository.Seat) ([]string, error) {
+			if len(seats) < int(req.Quantity) {
+				return nil, autoassign.ErrNotEnoughSeats
+			}
+			ids := make([]string, req.Quantity)
+			for i := range ids {
+				ids[i] = seats[i].ID
+			}
+			return ids, nil
 		}
-		s.log.Error("AutoAssignAndReserve: FindBestBlock failed", zap.Error(err))
-		return nil, status.Error(codes.Internal, "internal error")
+	} else {
+		// Keep the existing availability response for missing or empty sections.
+		available, err := s.sectionRepo.GetAvailableSeatsInSection(ctx, req.SectionId)
+		if errors.Is(err, repository.ErrSectionNotFound) {
+			return nil, status.Errorf(codes.NotFound, "section not found: %s", req.SectionId)
+		}
+		if err != nil {
+			s.log.Error("AutoAssignAndReserve: GetAvailableSeatsInSection failed", zap.Error(err))
+			return nil, status.Error(codes.Internal, "internal error")
+		}
+		if _, err := choose(available); errors.Is(err, autoassign.ErrNotEnoughSeats) {
+			return s.refuseAutoAssign(ctx, req.ReservationId)
+		} else if err != nil {
+			return nil, status.Error(codes.Internal, "seat selection failed")
+		}
 	}
 
 	// Build reservation domain object.
@@ -245,13 +256,14 @@ func (s *VenueGrpcServer) AutoAssignAndReserve(ctx context.Context, req *venuev1
 	}
 
 	res := &repository.SeatReservation{
-		ID:        req.ReservationId,
-		PlanID:    req.PlanId,
-		TicketID:  req.TicketId,
-		UserID:    req.UserId,
-		SectionID: req.SectionId,
-		Status:    repository.ReservationStatusReserved,
-		ExpiresAt: expiresAt,
+		ID:         req.ReservationId,
+		PlanID:     req.PlanId,
+		TicketID:   req.TicketId,
+		UserID:     req.UserId,
+		SectionID:  req.SectionId,
+		GAQuantity: gaQuantity,
+		Status:     repository.ReservationStatusReserved,
+		ExpiresAt:  expiresAt,
 	}
 
 	// Fetch ticket price from ticket-service for price fallback resolution.
@@ -272,10 +284,16 @@ func (s *VenueGrpcServer) AutoAssignAndReserve(ctx context.Context, req *venuev1
 		return nil, status.Error(codes.Internal, "internal error")
 	}
 
+	limit := s.seatLimit(ticketResp)
+	if gaQuantity > 0 {
+		// Standing zones share the event cap independently of the seated switch.
+		limit = int(ticketResp.MaxPerUser)
+	}
+
 	// Choose and reserve in one step. ticketResp.Price is passed for price
 	// fallback resolution.
 	for attempt := 1; ; attempt++ {
-		err = s.reservationRepo.AutoAssignAndCreate(ctx, res, ticketResp.Price, s.seatLimit(ticketResp), choose)
+		err = s.reservationRepo.AutoAssignAndCreate(ctx, res, ticketResp.Price, limit, choose)
 		if !errors.Is(err, repository.ErrSeatNotAvailable) || attempt == autoAssignAttempts {
 			break
 		}
@@ -565,4 +583,49 @@ func Start(ctx context.Context, addr string, srv *VenueGrpcServer, log *zap.Logg
 	case err := <-errCh:
 		return err
 	}
+}
+
+type offerReader interface {
+	ListPlanOffers(context.Context, []string) ([]repository.PlanOffer, error)
+}
+
+// ListPlanOffers answers each id as the caller spelled it. PostgreSQL returns ids in
+// lower case and refuses the whole list if one is not a UUID, so an unreadable id
+// is left out like an unknown plan.
+func (s *VenueGrpcServer) ListPlanOffers(ctx context.Context, req *venuev1.ListPlanOffersRequest) (*venuev1.ListPlanOffersResponse, error) {
+	if len(req.PlanIds) > 500 {
+		return nil, status.Error(codes.InvalidArgument, "at most 500 plans")
+	}
+	reader, ok := s.sectionRepo.(offerReader)
+	if !ok {
+		return nil, status.Error(codes.Unavailable, "plan offers unavailable")
+	}
+	asked := map[string][]string{}
+	ids := make([]string, 0, len(req.PlanIds))
+	for _, raw := range req.PlanIds {
+		id, err := uuid.Parse(raw)
+		if err != nil {
+			s.log.Warn("ignoring an unreadable plan id", zap.String("planId", raw))
+			continue
+		}
+		key := id.String()
+		if asked[key] == nil {
+			ids = append(ids, key)
+		}
+		if !slices.Contains(asked[key], raw) {
+			asked[key] = append(asked[key], raw)
+		}
+	}
+	offers, err := reader.ListPlanOffers(ctx, ids)
+	if err != nil {
+		s.log.Error("list plan offers", zap.Error(err))
+		return nil, status.Error(codes.Internal, "unable to read plan offers")
+	}
+	out := &venuev1.ListPlanOffersResponse{}
+	for _, o := range offers {
+		for _, id := range asked[o.PlanID] {
+			out.Offers = append(out.Offers, &venuev1.PlanOffer{PlanId: id, LowestZonePrice: o.LowestZonePrice, SellsAtEventPrice: o.SellsAtEventPrice})
+		}
+	}
+	return out, nil
 }

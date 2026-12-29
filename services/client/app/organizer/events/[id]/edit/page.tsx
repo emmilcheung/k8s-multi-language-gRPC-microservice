@@ -215,6 +215,8 @@ export default async function OrganizerEventEditPage({ params }: Props) {
               defaultTitle={ticketData.title}
               defaultPrice={ticketData.price}
               defaultQuota={ticketData.quota}
+              fixedStandingLimit={ticketData.maxPerUser}
+              hasStandingZones={attachedPlan?.sections?.some(zone => zone.type === "ga")}
               defaultMaxPerUser={attachedPlan?.maxSeatsPerOrder ?? ticketData.maxPerUser}
               defaultTicketType={toTicketFormType(ticketData, attachedPlan)}
               defaultVenueId={attachedPlan?.venueId ?? undefined}

@@ -469,3 +469,18 @@ it("keeps received passes in issuance order and opens the first QR if the plan i
   expect(screen.getAllByRole("link", { name: /^Show Pass/ })[0]).toHaveAccessibleName("Show Pass 02");
   expect(qrToken()).toBe("token-2");
 });
+
+it.each(["admission", "transfer"] as const)("names two GA passes without inventory numbers on %s", async page => {
+  const seats = ["GA18", "GA4"].map(seatLabel => ({ seatLabel, seatId: seatLabel, sectionId: "floor" }));
+  serverApiMock.mockResolvedValue(order({ seats }));
+  lookup(passes(seats.map(({ seatId }, i) => ({ ...held(i + 1), seatId }))));
+  executeQueryMock.mockResolvedValue({ ticket: { seatingPlan: { sections: [{ id: "floor", name: "Floor" }] } } });
+  if (page === "admission") {
+    await admission();
+    expect(screen.getByText("Pass 1 of 2")).toBeVisible();
+    expect(qrToken()).toBe("token-1");
+  } else await transfer();
+  expect(screen.getByText("Pass 01 · Floor")).toBeVisible();
+  expect(screen.getByText("Pass 02 · Floor")).toBeVisible();
+  expect(screen.queryByText(/GA18|GA4|^Seat$|^Row$/)).toBeNull();
+});

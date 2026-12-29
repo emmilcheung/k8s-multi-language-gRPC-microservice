@@ -14,6 +14,7 @@ import (
 	"github.com/acme/venue-service/internal/hold"
 	"github.com/acme/venue-service/internal/repository"
 	"github.com/acme/venue-service/internal/service"
+	"github.com/google/uuid"
 )
 
 // CreateVenue is the resolver for the createVenue field.
@@ -409,6 +410,10 @@ func (r *mutationResolver) CreatePriceTier(ctx context.Context, planID string, i
 		return nil, err
 	}
 
+	if !repository.ValidPrice(input.Price) {
+		return nil, fmt.Errorf("invalid input: %s", repository.PriceRule)
+	}
+
 	t := &repository.PriceTier{
 		PlanID: planID,
 		Name:   input.Name,
@@ -453,6 +458,26 @@ func (r *mutationResolver) ReleaseSeats(ctx context.Context, planID string, seat
 		return false, err
 	}
 	return true, nil
+}
+
+// StandingZone is the resolver for the standingZone field.
+func (r *queryResolver) StandingZone(ctx context.Context, ticketID string, seatID string) (*string, error) {
+	if userIDFromContext(ctx) == "" || uuid.Validate(seatID) != nil || uuid.Validate(ticketID) != nil {
+		return nil, nil
+	}
+	seats, err := r.SectionRepo.FindSeatsByIDs(ctx, []string{seatID})
+	if err != nil || len(seats) != 1 {
+		return nil, err
+	}
+	plan, err := r.PlanRepo.FindByID(ctx, seats[0].PlanID)
+	if err != nil || plan == nil || plan.TicketID != ticketID {
+		return nil, err
+	}
+	zone, err := r.SectionRepo.FindSectionByID(ctx, seats[0].SectionID)
+	if err != nil || zone == nil || zone.PlanID != plan.ID || zone.Type != repository.SectionTypeGA {
+		return nil, err
+	}
+	return &zone.Name, nil
 }
 
 // Venues is the resolver for the venues field.

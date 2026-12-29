@@ -32,6 +32,8 @@ type SeatingPlan @key(fields: "id") {
 }
 
 type Section {
+  type: SectionType!
+  price: String
   id: ID!
   name: String!
   seats: [Seat!]!
@@ -133,6 +135,7 @@ enum PlanStatus {
 }
 
 type Query {
+  standingZone(ticketId: ID!, seatId: ID!): String
   venues: [Venue!]!
   venue(id: ID!): Venue
   seatingPlans(venueId: ID!): [SeatingPlan!]!

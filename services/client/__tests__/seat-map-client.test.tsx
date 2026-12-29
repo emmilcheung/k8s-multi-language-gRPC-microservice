@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { spoil, spoiled } from "./spoil";
 import SeatsPage from "@/app/tickets/[ticketId]/seats/page";
 import { HoldSeatsDocument } from "@/lib/graphql/generated";
 
@@ -8,8 +9,8 @@ const manual = vi.fn();
 const auto = vi.fn();
 const release = vi.fn();
 const sections = [
-  { id: "floor", name: "Floor", type: "seated", rowCount: 12, columnCount: 2 },
-  { id: "box", name: "Box", type: "seated", rowCount: 3, columnCount: 1 },
+  { id: "floor", name: "Floor", type: "seated", rowCount: 12, columnCount: 2, price: null },
+  { id: "box", name: "Box", type: "seated", rowCount: 3, columnCount: 1, price: null },
 ];
 const plan = { id: "plan", name: "Hall", status: "active", sections, maxSeatsPerOrder: 4, assignmentMode: "manual" };
 const seat = (label: string, id = label) => ({ id, label, status: "AVAILABLE" });
@@ -23,13 +24,17 @@ const data = { seatingPlan: { sections: [
 
 vi.mock("next/headers", () => ({ cookies: async () => ({ get: () => ({ value: "buyer" }) }) }));
 vi.mock("@/lib/graphql/execute", () => ({
-  executeQuery: async () => ({ ticket: { id: "ticket", title: "Show", priceDecimal: "20", seatingPlan: { id: "plan" } } }),
+  executeQuery: async () => ({ ticket: { id: "ticket", title: "Show", priceDecimal: basePrice.value, seatingPlan: { id: "plan" } } }),
 }));
-vi.mock("@/lib/api", () => ({ serverApi: async () => plan }));
-vi.mock("@/app/actions/venues", () => ({ fetchPriceTiers: async () => [] }));
+const basePrice = vi.hoisted(() => ({ value: "20" }));
+const tiers = vi.hoisted(() => ({ value: [] as { id: string; price: string }[] }));
+const readPlan = vi.hoisted(() => vi.fn());
+const reply = vi.hoisted(() => ({ value: null as unknown }));
+vi.mock("@/lib/api", async () => ({ ...(await vi.importActual<object>("@/lib/api")), serverApi: readPlan }));
+vi.mock("@/app/actions/venues", () => ({ fetchPriceTiers: async () => tiers.value }));
 vi.mock("@/app/_lib/urql-client", () => ({ UrqlProvider: ({ children }: React.PropsWithChildren) => children }));
 vi.mock("urql", () => ({
-  useQuery: () => [{ data }, vi.fn()],
+  useQuery: () => [{ data: reply.value ?? data }, vi.fn()],
   useMutation: (doc: unknown) => [{}, doc === HoldSeatsDocument ? hold : release],
 }));
 vi.mock("@/app/actions/orders", () => ({
@@ -44,6 +49,10 @@ const buttons = () => within(screen.getByRole("grid")).getAllByRole("button");
 beforeEach(() => {
   vi.clearAllMocks();
   plan.assignmentMode = "manual";
+  readPlan.mockImplementation(async () => plan);
+  basePrice.value = "20";
+  tiers.value = [];
+  reply.value = null;
   hold.mockImplementation(async ({ seatIds }) => ({ data: { holdSeats: { held: seatIds } } }));
   manual.mockResolvedValue({});
   auto.mockResolvedValue({});
@@ -158,4 +167,95 @@ it("groups custom and blank labels by stored row before letter rows", async () =
   } finally {
     section.seats = original;
   }
+});
+
+type Priced = { price?: string; priceTierId?: string };
+it.each<[string, Priced, Priced, string, string]>([
+  // Event price, prices of Floor and Box, then the total of two Floor seats and of those with a Box seat.
+  ["1.005", {}, { price: "24.755" }, "$2.02", "$26.78"],
+  ["0", { price: "10.075" }, { priceTierId: "vip" }, "$20.16", "$45.15"],
+  ["-5.00", { price: "10.00" }, {}, "$20.00", "—"],
+  ["20", { price: "-5.00" }, {}, "—", "—"],
+  ["20", { priceTierId: "gone" }, {}, "—", "—"],
+])("adds up seats at the amount an order records (event price %s)", async (price, floorPrice, boxPrice, floorTotal, total) => {
+  basePrice.value = price;
+  tiers.value = [{ id: "vip", price: "24.985" }];
+  readPlan.mockResolvedValue({ ...plan, sections: [{ ...sections[0], ...floorPrice }, { ...sections[1], ...boxPrice }] });
+  await openMap();
+  fireEvent.click(buttons()[0]);
+  fireEvent.click(buttons()[1]);
+  const sum = () => [...document.querySelectorAll(".font-mono")].map(node => node.textContent);
+  await waitFor(() => expect(sum()).toContain(floorTotal));
+  fireEvent.click(screen.getByRole("button", { name: /Box/ }));
+  fireEvent.click(buttons()[0]);
+  await waitFor(() => expect(sum()).toContain(total));
+  expect(document.body).not.toHaveTextContent(/\$-|NaN/);
+});
+
+it.each([[null], [{}], [[]], ["<html>"]])("does not call sales paused on an answer that is no plan: %j", async (answer) => {
+  readPlan.mockResolvedValue(answer);
+  await openMap();
+  expect(screen.getByText("Seating plan unavailable")).toBeInTheDocument();
+  expect(document.body).not.toHaveTextContent(/not active|paused/);
+});
+
+const priced = { ...plan, sections: sections.map(section => ({ ...section, price: "30.00", priceTierId: "vip" })) };
+it.each(["manual", "auto", "zones"].flatMap(mode => spoiled({
+  "status": 1, "name": 1, "assignmentMode": 1, "maxSeatsPerOrder": "4", "sections": "floor",
+  "sections.0.id": 1, "sections.0.name": 1, "sections.0.type": 1, "sections.0.price": 30, "sections.0.priceTierId": 1,
+}).filter(([path, sent]) => !(path === "sections.0.price" && sent === "null") && !(path === "sections.0.priceTierId" && sent === "missing"))
+  .map(row => [mode, ...row] as const)))("opens no sale (%s) on a plan that has %s %s", async (mode, path, _, value) => {
+  const sold = mode === "zones" ? { ...priced, assignmentMode: "auto", sections: priced.sections.map(s => ({ ...s, type: "ga" })) }
+    : { ...priced, assignmentMode: mode };
+  readPlan.mockResolvedValue(spoil(sold, path, value));
+  await openMap();
+  expect(screen.getByText("Seating plan unavailable")).toBeInTheDocument();
+  expect(screen.queryByRole("button")).toBeNull();
+  expect(document.body).not.toHaveTextContent("$");
+});
+
+it.each(["manual", "auto"].flatMap(mode => spoiled({
+  "seatingPlan": "plan", "seatingPlan.sections": "floor", "seatingPlan.sections.0.id": 1, "seatingPlan.sections.0.seats": "all",
+  "seatingPlan.sections.0.seats.0.id": 1, "seatingPlan.sections.0.seats.0.label": 1, "seatingPlan.sections.0.seats.0.status": "FREE",
+}).map(row => [mode, ...row] as const)))("shows no seats (%s) when their state has %s %s", async (mode, path, _, value) => {
+  plan.assignmentMode = mode;
+  reply.value = spoil(data, path, value);
+  await openMap();
+  expect(screen.getByText(/could not load seat availability/i)).toBeInTheDocument();
+  expect(screen.queryByRole("grid")).toBeNull();
+  if (mode === "manual") {
+    for (const button of screen.getAllByRole("button", { name: /reserve/i })) expect(button).toBeDisabled();
+  }
+});
+
+it.each([["-5.00", {}], ["20", { price: "free" }], ["20", { price: "10000000000.00" }], ["20", { priceTierId: "gone" }]])(
+  "reserves no seats at a price that cannot be shown (event price %s, section %j)", async (price, own) => {
+    basePrice.value = price;
+    for (const mode of ["manual", "auto"]) {
+      readPlan.mockResolvedValue({ ...plan, assignmentMode: mode, sections: [{ ...sections[0], ...own }] });
+      await openMap();
+      if (mode === "manual") {
+        fireEvent.click(buttons()[0]);
+        await waitFor(() => expect(hold).toHaveBeenCalled());
+      }
+      await waitFor(() => expect(screen.getAllByText(/price can’t be shown right now/i)).not.toHaveLength(0));
+      const submits = screen.getAllByRole("button", { name: mode === "manual" ? /^reserve/i : /find (best )?seats/i });
+      expect(submits).toHaveLength(2);
+      for (const button of submits) expect(button).toBeDisabled();
+      cleanup();
+    }
+  });
+
+it.each(["manual", "auto"])("shows why an order was refused when its total is too high (%s)", async (mode) => {
+  const error = "The total is too high for one order. An order can be at most $999,999.99, fees included. Choose fewer tickets.";
+  plan.assignmentMode = mode;
+  manual.mockResolvedValue({ error });
+  auto.mockResolvedValue({ error });
+  await openMap();
+  if (mode === "manual") {
+    fireEvent.click(buttons()[2]);
+    await waitFor(() => expect(hold).toHaveBeenCalled());
+  }
+  fireEvent.click(screen.getByRole("button", { name: mode === "manual" ? "Reserve 1 Seat" : "Find Best Seats" }));
+  await waitFor(() => expect(screen.getAllByText(error)).not.toHaveLength(0));
 });

@@ -299,7 +299,8 @@ export default async function AdmissionPage({ params, searchParams }: Props) {
           eventDateLabel={eventDateLabel}
           title={eventTitle}
           subtitle={`${eventDescription} · ${venueName}`}
-          sectionLabel={isSeated ? selectedSeat?.section ?? "Seated ticket" : "General admission"}
+          standingPass={selectedSeat?.standing ? (orderTotal ? `Pass ${selected.number} of ${orderTotal}` : passName(selected)) : undefined}
+          sectionLabel={selectedSeat?.standing ? selectedSeat.name : isSeated ? selectedSeat?.section ?? "Seated ticket" : "General admission"}
           rowLabel={isSeated ? rowLabel : "GA"}
           seatLabel={isSeated ? seatNumber : String(selected.number)}
           credentialLabel={`cred · ${pass.id.slice(0, 4)} · ${pass.id.slice(-4)}`}

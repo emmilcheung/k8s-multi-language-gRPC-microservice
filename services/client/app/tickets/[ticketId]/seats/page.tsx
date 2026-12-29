@@ -7,6 +7,7 @@ import { notFound, redirect } from "next/navigation";
 import Link from "next/link";
 import { ApiError, serverApi } from "@/lib/api";
 import { executeQuery } from "@/lib/graphql/execute";
+import { linkedPlanId, purchasePlan } from "@/lib/listing-price";
 import { TicketDetailDocument } from "@/lib/graphql/generated";
 import type { Ticket, SeatingPlan, PriceTier } from "@/lib/types";
 import { fetchPriceTiers } from "@/app/actions/venues";
@@ -14,6 +15,7 @@ import { UrqlProvider } from "@/app/_lib/urql-client";
 import { buttonVariants } from "@/components/ui/button-variants";
 import { cn } from "@/lib/utils";
 import { ArrowLeft } from "lucide-react";
+import { ZonePicker } from "@/components/zone-picker";
 import { SeatMapClient } from "@/components/seat-map-client";
 
 interface Props {
@@ -42,7 +44,7 @@ async function getTicket(ticketId: string, cookieHeader: string): Promise<Ticket
         available: gql.available,
         maxPerUser: gql.maxPerUser ?? undefined,
         ticketType: gql.ticketType,
-        seatingPlanId: gql.seatingPlan?.id ?? undefined,
+        seatingPlanId: linkedPlanId(gql) ?? undefined,
         event: gql.event
           ? {
               title: gql.event.title,
@@ -108,6 +110,10 @@ export default async function SeatsPage({ params }: Props) {
   let plan: SeatingPlan;
   try {
     plan = await serverApi<SeatingPlan>(`/api/seating-plans/${planId}`);
+    // Without a state nobody knows whether it sells, so that is no answer either.
+    if (!["active", "draft", "inactive"].includes(plan?.status)) throw new Error("Unreadable seating plan");
+    // Nothing is sold on a plan that is not active, whatever else is wrong with it.
+    if (plan.status === "active") purchasePlan.parse(plan);
   } catch {
     // Plan not found or venue-service unavailable — surface a graceful error.
     return (
@@ -132,6 +138,7 @@ export default async function SeatsPage({ params }: Props) {
     );
   }
 
+  const zoned = plan.assignmentMode === "auto" && Array.isArray(plan.sections) && plan.sections.some(s => s?.type === "ga");
   if (plan.status !== "active") {
     return (
       <div className="flex flex-col gap-8 max-w-4xl mx-auto">
@@ -148,7 +155,7 @@ export default async function SeatsPage({ params }: Props) {
         <div className="glass rounded-2xl p-8 text-center">
           <p className="text-destructive font-semibold">Ticket unavailable</p>
           <p className="text-sm text-mute mt-1">
-            This seating plan is not active, so seats cannot be selected right now.
+            {zoned ? "Sales are paused. Check back later." : "This seating plan is not active, so seats cannot be selected right now."}
           </p>
         </div>
       </div>
@@ -157,7 +164,7 @@ export default async function SeatsPage({ params }: Props) {
 
   let priceTiers: PriceTier[] = [];
   try {
-    priceTiers = await fetchPriceTiers(planId);
+    if (!zoned) priceTiers = await fetchPriceTiers(planId);
   } catch {
     // Non-fatal — client will load price tiers separately.
   }
@@ -178,19 +185,21 @@ export default async function SeatsPage({ params }: Props) {
       <div className="flex flex-col gap-1">
         <h1 className="text-2xl font-bold tracking-tight">{ticket.title}</h1>
         <p className="text-sm text-mute">
-          {plan.name} — select your seats below
+          {zoned ? "Choose a zone and quantity" : plan.name + " — select your seats below"}
         </p>
       </div>
 
       <UrqlProvider>
-        <SeatMapClient
+        {zoned ? (
+          <ZonePicker ticketId={ticketId} plan={plan} basePrice={ticket.price} limit={ticket.maxPerUser} />
+        ) : <SeatMapClient
           ticketId={ticketId}
           planId={planId}
           plan={plan}
           basePrice={ticket.price}
           priceTiers={priceTiers}
           assignmentMode={plan.assignmentMode ?? "manual"}
-        />
+        />}
       </UrqlProvider>
     </div>
   );

@@ -23,34 +23,7 @@ func (r *queryResolver) ticketsConnectionMongo(ctx context.Context, filter *Tick
 		t0 := time.Now()
 		defer func() { r.SearchMetrics.QueryDuration.WithLabelValues("mongo").Observe(time.Since(t0).Seconds()) }()
 	}
-	params := repository.PaginationParams{Limit: limit + 1}
-	if cursorIn != "" {
-		params.After = cursorIn
-	}
-	if filter != nil {
-		if filter.AvailableOnly != nil {
-			params.AvailableOnly = *filter.AvailableOnly
-		}
-		if filter.Search != nil {
-			params.Search = *filter.Search
-		}
-		if filter.Category != nil {
-			params.Category = string(*filter.Category)
-		}
-		if filter.MinPrice != nil {
-			minPriceFloat := float64(*filter.MinPrice)
-			params.MinPrice = &minPriceFloat
-		}
-		if filter.MaxPrice != nil {
-			maxPriceFloat := float64(*filter.MaxPrice)
-			params.MaxPrice = &maxPriceFloat
-		}
-		if filter.TicketType != nil {
-			seated := *filter.TicketType == TicketTypeSeated
-			params.Seated = &seated
-		}
-	}
-
+	params := catalogParams(filter, limit+1, cursorIn)
 	tickets, err := r.TicketService.ListTickets(ctx, params)
 	if err != nil {
 		return nil, fmt.Errorf("ticketsConnection: %w", err)
@@ -79,4 +52,54 @@ func (r *queryResolver) ticketsConnectionMongo(ctx context.Context, filter *Tick
 		Edges:    edges,
 		PageInfo: &PageInfo{HasNextPage: hasNext, EndCursor: endCursor},
 	}, nil
+}
+
+func catalogParams(filter *TicketFilter, limit int, cursorIn string) repository.PaginationParams {
+	params := repository.PaginationParams{Limit: limit}
+	if cursorIn != "" {
+		params.After = cursorIn
+	}
+	if filter != nil {
+		if filter.UpcomingOnly != nil && *filter.UpcomingOnly {
+			params.CatalogAt = time.Now().UTC()
+		}
+		if filter.AvailableOnly != nil {
+			params.AvailableOnly = *filter.AvailableOnly
+		}
+		if filter.Search != nil {
+			params.Search = *filter.Search
+		}
+		if filter.Category != nil {
+			params.Category = string(*filter.Category)
+		}
+		if filter.MinPrice != nil {
+			minPriceFloat := float64(*filter.MinPrice)
+			params.MinPrice = &minPriceFloat
+		}
+		if filter.MaxPrice != nil {
+			maxPriceFloat := float64(*filter.MaxPrice)
+			params.MaxPrice = &maxPriceFloat
+		}
+		if filter.TicketType != nil {
+			seated := *filter.TicketType == TicketTypeSeated
+			params.Seated = &seated
+		}
+	}
+
+	return params
+}
+
+func (r *queryResolver) orderedConnection(ctx context.Context, filter *TicketFilter, limit int, after string) (*TicketConnection, error) {
+	p := catalogParams(filter, limit, after)
+	p.Sort = string(*filter.Sort)
+	rows, more, err := r.TicketService.OrderedTickets(ctx, p)
+	if err != nil {
+		return nil, err
+	}
+	page := &TicketConnection{Edges: make([]*TicketEdge, 0, len(rows)), PageInfo: &PageInfo{HasNextPage: more}}
+	for _, row := range rows {
+		page.Edges = append(page.Edges, &TicketEdge{Node: mapTicketToGQL(row.Ticket), Cursor: row.Cursor})
+		page.PageInfo.EndCursor = &row.Cursor
+	}
+	return page, nil
 }

@@ -29,6 +29,7 @@ import {
   createSeatingPlan,
   deactivatePlan,
   saveLayout,
+  createPriceTier,
 } from "@/app/actions/venues";
 
 function venueForm(name: string, capacity: string, timezone: string): FormData {
@@ -104,6 +105,20 @@ describe("venue server actions", () => {
       await createSeatingPlan({}, planForm("venue-1", "Main Floor"));
       expect(revalidatePathMock).toHaveBeenCalledWith("/venues/venue-1");
       expect(redirectMock).toHaveBeenCalledWith("/venues/venue-1/plans/plan-1");
+    });
+  });
+
+  describe("createPriceTier", () => {
+    it.each([
+      ["9999999999.99", true], ["12.50", true], ["9999999999.995", false], ["10000000000.00", false], ["12.505", false],
+    ])("should send a tier price of %s only when an order can hold it", async (price, allowed) => {
+      executeMutationMock.mockResolvedValue({ createPriceTier: { id: "tier-1" } });
+      const form = new FormData();
+      form.set("tierName", "VIP");
+      form.set("tierPrice", price);
+      const result = await createPriceTier("plan-1", "venue-1", "", {}, form);
+      expect(executeMutationMock).toHaveBeenCalledTimes(allowed ? 1 : 0);
+      if (!allowed) expect(result).toEqual({ error: "Price can have two decimal places and be at most $9,999,999,999.99." });
     });
   });
 

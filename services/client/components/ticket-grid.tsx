@@ -5,12 +5,13 @@ import Link from "next/link";
 import { ArrowRight, Tag, Ticket as TicketIcon, Loader2, ShoppingBag, Armchair, Zap, MapPin, CalendarDays } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { buttonVariants } from "@/components/ui/button-variants";
+import { formatPrice } from "@/lib/money";
 import { cn } from "@/lib/utils";
-import type { Ticket } from "@/lib/types";
+import type { ListedTicket } from "@/lib/types";
 import { fetchTicketPageViaGraphQL } from "@/app/actions/tickets";
 
 interface TicketGridProps {
-  initialTickets: Ticket[];
+  initialTickets: ListedTicket[];
   initialCursor: string | null;
   initialHasMore: boolean;
 }
@@ -20,9 +21,10 @@ export function TicketGrid({
   initialCursor,
   initialHasMore,
 }: TicketGridProps) {
-  const [tickets, setTickets] = useState<Ticket[]>(initialTickets);
+  const [tickets, setTickets] = useState<ListedTicket[]>(initialTickets);
   const [cursor, setCursor] = useState<string | null>(initialCursor);
   const [hasMore, setHasMore] = useState(initialHasMore);
+  const [failed, setFailed] = useState(false);
   const [isPending, startTransition] = useTransition();
 
   const available = tickets;
@@ -31,6 +33,8 @@ export function TicketGrid({
     if (!cursor || isPending) return;
     startTransition(async () => {
       const page = await fetchTicketPageViaGraphQL(cursor);
+      setFailed(Boolean(page.failed));
+      if (page.failed) return;
       setTickets((prev) => [...prev, ...page.tickets]);
       setCursor(page.cursor);
       setHasMore(page.hasMore);
@@ -85,7 +89,7 @@ export function TicketGrid({
               </>
             ) : (
               <>
-                Load more
+                {failed ? "Loading failed. Retry" : "Load more"}
                 <ArrowRight className="size-3.5" />
               </>
             )}
@@ -96,7 +100,7 @@ export function TicketGrid({
   );
 }
 
-function TicketCard({ ticket }: { ticket: Ticket }) {
+function TicketCard({ ticket }: { ticket: ListedTicket }) {
   const eventDate = ticket.event?.startsAt
     ? new Date(ticket.event.startsAt).toLocaleDateString("en-US", {
         weekday: "short",
@@ -148,7 +152,7 @@ function TicketCard({ ticket }: { ticket: Ticket }) {
             )}
           </div>
           <span className="font-sans font-bold text-base text-ink shrink-0 group-hover:text-accent transition-colors">
-            ${parseFloat(ticket.price).toFixed(2)}
+            {formatPrice(ticket.price) ?? "Price unavailable right now"}
           </span>
         </div>
 

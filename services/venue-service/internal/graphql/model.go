@@ -75,10 +75,12 @@ type SeatingPlan struct {
 func (SeatingPlan) IsEntity() {}
 
 type Section struct {
-	ID             string  `json:"id"`
-	Name           string  `json:"name"`
-	Seats          []*Seat `json:"seats"`
-	AvailableSeats int     `json:"availableSeats"`
+	Type           SectionType `json:"type"`
+	Price          *string     `json:"price,omitempty"`
+	ID             string      `json:"id"`
+	Name           string      `json:"name"`
+	Seats          []*Seat     `json:"seats"`
+	AvailableSeats int         `json:"availableSeats"`
 }
 
 type UpdateSeatingPlanInput struct {

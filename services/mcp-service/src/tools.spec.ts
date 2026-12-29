@@ -267,10 +267,11 @@ describe.each(ERAS)('MCP tools (%s)', (era) => {
     await client.close();
   });
 
-  it('409 EXHAUSTED and 422 REUSED become distinct, sanitised errors the agent can act on', async () => {
+  it('409 EXHAUSTED, 422 REUSED and 422 TOTAL_TOO_HIGH become distinct, sanitised errors the agent can act on', async () => {
     for (const [status, code] of [
       [409, 'IDEMPOTENCY_KEY_EXHAUSTED'],
       [422, 'IDEMPOTENCY_KEY_REUSED'],
+      [422, 'ORDER_TOTAL_TOO_HIGH'],
     ] as const) {
       const h = harness(() =>
         Response.json(

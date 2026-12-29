@@ -642,6 +642,7 @@ type Query
   account(id: ID!): Account @join__field(graph: USERS)
   accountMembers(accountId: ID!): [AccountMember!]! @join__field(graph: USERS)
   myInvitations: [Invitation!]! @join__field(graph: USERS)
+  standingZone(ticketId: ID!, seatId: ID!): String @join__field(graph: VENUES)
   venues: [Venue!]! @join__field(graph: VENUES)
   venue(id: ID!): Venue @join__field(graph: VENUES)
   seatingPlans(venueId: ID!): [SeatingPlan!]! @join__field(graph: VENUES)
@@ -770,6 +771,7 @@ type ScanCheckInResult
 {
   outcome: ScanCheckInOutcome!
   credentialId: ID
+  seatId: ID
 }
 
 type ScanValidationResult
@@ -822,6 +824,8 @@ enum SeatStatus
 type Section
   @join__type(graph: VENUES)
 {
+  type: SectionType!
+  price: String
   id: ID!
   name: String!
   seats: [Seat!]!
@@ -979,12 +983,21 @@ input TicketEventInput
 input TicketFilter
   @join__type(graph: TICKETS)
 {
+  sort: TicketSort
+  upcomingOnly: Boolean
   availableOnly: Boolean
   ticketType: TicketType
   search: String
   category: TicketCategory
   minPrice: Int
   maxPrice: Int
+}
+
+enum TicketSort
+  @join__type(graph: TICKETS)
+{
+  DATE @join__enumValue(graph: TICKETS)
+  PRICE @join__enumValue(graph: TICKETS)
 }
 
 enum TicketType

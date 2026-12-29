@@ -8,8 +8,9 @@ import { executeQuery } from "@/lib/graphql/execute";
 import { OrderPageDocument } from "@/lib/graphql/generated";
 import type { Order, SavedPaymentMethod } from "@/lib/types";
 import { STATUS_LABEL, STATUS_BADGE, coerceOrderStatus } from "@/lib/order-status";
-import { compareSeatLabels, seatParts } from "@/lib/seat-label";
+import { compareSeatLabels, seatParts, standingPlace } from "@/lib/seat-label";
 import { loadSeatNames } from "@/lib/seat-names";
+import { formatCents, formatPrice } from "@/lib/money";
 import { calculateOrderTotal } from "@/lib/order-utils";
 import { Badge } from "@/components/ui/badge";
 import { buttonVariants } from "@/components/ui/button-variants";
@@ -115,7 +116,7 @@ export default async function OrderDetailPage({ params }: Props) {
 
   const currentStep = STEP_ORDER[order.status];
   const isCancelled = order.status === "cancelled";
-  const amount = calculateOrderTotal(order);
+  const amount = formatCents(calculateOrderTotal(order)) ?? "—";
   const isExpiredCreatedOrder =
     order.status === "created" && Boolean(order.expiresAt) && new Date(order.expiresAt) < new Date();
   const showHoldTimer = (order.status === "created" || order.status === "awaiting_payment") && order.expiresAt && new Date(order.expiresAt) > new Date();
@@ -246,7 +247,7 @@ export default async function OrderDetailPage({ params }: Props) {
                       <div className="flex items-center justify-between">
                         <span className="text-sm text-mute">Subtotal</span>
                         <span className="font-mono tabular-nums text-ink">
-                          ${parseFloat(order.subtotal).toFixed(2)}
+                          {formatPrice(order.subtotal) ?? "—"}
                         </span>
                       </div>
                     )}
@@ -254,7 +255,7 @@ export default async function OrderDetailPage({ params }: Props) {
                       <div className="flex items-center justify-between">
                         <span className="text-sm text-mute">Service fee</span>
                         <span className="font-mono tabular-nums text-ink">
-                          ${parseFloat(order.serviceFee).toFixed(2)}
+                          {formatPrice(order.serviceFee) ?? "—"}
                         </span>
                       </div>
                     )}
@@ -262,7 +263,7 @@ export default async function OrderDetailPage({ params }: Props) {
                       <div className="flex items-center justify-between">
                         <span className="text-sm text-mute">Facility fee</span>
                         <span className="font-mono tabular-nums text-ink">
-                          ${parseFloat(order.facilityFee).toFixed(2)}
+                          {formatPrice(order.facilityFee) ?? "—"}
                         </span>
                       </div>
                     )}
@@ -270,7 +271,7 @@ export default async function OrderDetailPage({ params }: Props) {
                       <div className="flex items-center justify-between">
                         <span className="text-sm text-mute">Tax</span>
                         <span className="font-mono tabular-nums text-ink">
-                          ${parseFloat(order.tax).toFixed(2)}
+                          {formatPrice(order.tax) ?? "—"}
                         </span>
                       </div>
                     )}
@@ -279,7 +280,7 @@ export default async function OrderDetailPage({ params }: Props) {
                   <div className="flex items-center justify-between">
                     <span className="text-sm font-semibold text-ink">Total</span>
                     <span className="text-2xl font-semibold font-mono tabular-nums text-ink">
-                      ${amount.toFixed(2)}
+                      {amount}
                     </span>
                   </div>
                 </div>
@@ -291,7 +292,7 @@ export default async function OrderDetailPage({ params }: Props) {
                   <div className="flex flex-col gap-0.5">
                     <p className="text-xs text-mute uppercase tracking-wider">Amount</p>
                     <p className="font-semibold text-2xl text-ink font-mono tabular-nums">
-                      ${amount.toFixed(2)}
+                      {amount}
                     </p>
                   </div>
                 </div>
@@ -306,25 +307,26 @@ export default async function OrderDetailPage({ params }: Props) {
                   <div className="flex items-center justify-between">
                     <h3 className="text-sm font-semibold text-ink">Tickets</h3>
                     <span className="text-xs text-mute">
-                      {order.seats.length} {order.seats.length === 1 ? "seat" : "seats"}
+                      {order.seats.length} {order.seats.some(s => nameFor?.(s.seatId)?.standing ?? standingPlace(s.seatLabel)) ? (order.seats.length === 1 ? "pass" : "passes") : order.seats.length === 1 ? "seat" : "seats"}
                     </span>
                   </div>
                   <div className="flex flex-col divide-y divide-line overflow-hidden rounded-xl border border-line">
                     {order.seats.toSorted((a, b) =>
                       a.sectionId.localeCompare(b.sectionId) || compareSeatLabels(a.seatLabel, b.seatLabel)
-                    ).map((s) => {
+                    ).map((s, index, items) => {
+                      const standing = nameFor?.(s.seatId)?.standing ?? standingPlace(s.seatLabel);
                       const [row, seat] = seatParts(s.seatLabel);
                       const section = nameFor?.(s.seatId)?.section;
                       return (
                         <div key={s.seatId} className="flex items-center gap-3 px-4 py-3">
                           <span className="inline-flex h-8 min-w-10 items-center justify-center rounded-md bg-accent-soft px-2 font-mono text-xs font-semibold tabular-nums text-accent">
-                            {s.seatLabel}
+                            {standing ? `Pass ${index + 1} of ${items.length}` : s.seatLabel}
                           </span>
                           <span className="flex-1 text-sm font-medium text-ink">
-                            {section && `${section} · `}{seat !== "—" ? `Row ${row} · Seat ${seat}` : row}
+                            {standing ? section ?? "General admission" : <>{section && `${section} · `}{seat !== "—" ? `Row ${row} · Seat ${seat}` : row}</>}
                           </span>
                           <span className="font-mono text-sm tabular-nums text-ink">
-                            ${parseFloat(s.price).toFixed(2)}
+                            {formatPrice(s.price) ?? "—"}
                           </span>
                         </div>
                       );

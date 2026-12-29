@@ -24,7 +24,10 @@ func (r *mutationResolver) CreateTicket(ctx context.Context, input CreateTicketI
 	if userID == "" {
 		return nil, fmt.Errorf("createTicket: unauthorized: user identity required")
 	}
-	price := intPriceToDecimalString(input.Price)
+	price, err := mutationPrice(input.Price)
+	if err != nil {
+		return nil, fmt.Errorf("createTicket: %w", err)
+	}
 
 	svcInput := service.CreateTicketInput{
 		Title:  input.Title,
@@ -82,7 +85,11 @@ func (r *mutationResolver) UpdateTicket(ctx context.Context, id string, input Up
 		svcInput.Title = *input.Title
 	}
 	if input.Price != nil {
-		svcInput.Price = intPriceToDecimalString(*input.Price)
+		price, err := mutationPrice(*input.Price)
+		if err != nil {
+			return nil, fmt.Errorf("updateTicket: %w", err)
+		}
+		svcInput.Price = price
 	}
 	if input.Event != nil {
 		ev, err := mapEventInput(input.Event)
@@ -167,12 +174,26 @@ func (r *queryResolver) TicketsConnection(ctx context.Context, filter *TicketFil
 		cursorIn = *after
 	}
 
+	if filter != nil && filter.Sort != nil {
+		return r.orderedConnection(ctx, filter, limit, cursorIn)
+	}
+
 	// OpenSearch refill loop: only when backend is configured and a search term is present.
 	useOpenSearch := r.Config != nil &&
 		r.Config.SearchBackend == "opensearch" &&
 		filter != nil &&
 		filter.Search != nil &&
 		*filter.Search != ""
+
+	// Continuations must keep the initial sort order, even after recovery.
+	if cursorIn != "" {
+		if _, _, ok := repository.ParseCursor(cursorIn); ok {
+			return r.ticketsConnectionMongo(ctx, filter, limit, cursorIn)
+		}
+		if _, _, ok := search.ParseCursor(cursorIn); !ok || !useOpenSearch {
+			return nil, errors.New("cannot continue this search cursor")
+		}
+	}
 
 	if useOpenSearch {
 		// Observe total OpenSearch path latency (includes all refill iterations).
@@ -181,22 +202,7 @@ func (r *queryResolver) TicketsConnection(ctx context.Context, filter *TicketFil
 			osT0 = time.Now()
 		}
 
-		params := repository.PaginationParams{
-			Limit:         limit,
-			AvailableOnly: filter.AvailableOnly != nil && *filter.AvailableOnly,
-			Search:        *filter.Search,
-		}
-		if filter.Category != nil {
-			params.Category = string(*filter.Category)
-		}
-		if filter.MinPrice != nil {
-			minPriceFloat := float64(*filter.MinPrice)
-			params.MinPrice = &minPriceFloat
-		}
-		if filter.MaxPrice != nil {
-			maxPriceFloat := float64(*filter.MaxPrice)
-			params.MaxPrice = &maxPriceFloat
-		}
+		params := catalogParams(filter, limit, cursorIn)
 
 		type pageItem struct {
 			gql    *Ticket
@@ -218,6 +224,9 @@ func (r *queryResolver) TicketsConnection(ctx context.Context, filter *TicketFil
 			results, batchNextCursor, ex, err := r.TicketService.SearchTickets(ctx, params, afterCursor)
 			exhausted = ex
 			if err != nil {
+				if cursorIn != "" {
+					return nil, fmt.Errorf("continue ranked search: %w", err)
+				}
 				log := r.Log
 				if log == nil {
 					log = zap.NewNop()

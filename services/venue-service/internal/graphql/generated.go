@@ -65,6 +65,7 @@ type ComplexityRoot struct {
 	Query struct {
 		SeatingPlan        func(childComplexity int, id string) int
 		SeatingPlans       func(childComplexity int, venueID string) int
+		StandingZone       func(childComplexity int, ticketID string, seatID string) int
 		Venue              func(childComplexity int, id string) int
 		Venues             func(childComplexity int) int
 		__resolve__service func(childComplexity int) int
@@ -96,7 +97,9 @@ type ComplexityRoot struct {
 		AvailableSeats func(childComplexity int) int
 		ID             func(childComplexity int) int
 		Name           func(childComplexity int) int
+		Price          func(childComplexity int) int
 		Seats          func(childComplexity int) int
+		Type           func(childComplexity int) int
 	}
 
 	Venue struct {
@@ -141,6 +144,7 @@ type MutationResolver interface {
 	ReleaseSeats(ctx context.Context, planID string, seatIds []string) (bool, error)
 }
 type QueryResolver interface {
+	StandingZone(ctx context.Context, ticketID string, seatID string) (*string, error)
 	Venues(ctx context.Context) ([]*Venue, error)
 	Venue(ctx context.Context, id string) (*Venue, error)
 	SeatingPlans(ctx context.Context, venueID string) ([]*SeatingPlan, error)
@@ -342,6 +346,17 @@ func (e *executableSchema) Complexity(ctx context.Context, typeName, field strin
 		}
 
 		return e.ComplexityRoot.Query.SeatingPlans(childComplexity, args["venueId"].(string)), true
+	case "Query.standingZone":
+		if e.ComplexityRoot.Query.StandingZone == nil {
+			break
+		}
+
+		args, err := ec.field_Query_standingZone_args(ctx, rawArgs)
+		if err != nil {
+			return 0, false
+		}
+
+		return e.ComplexityRoot.Query.StandingZone(childComplexity, args["ticketId"].(string), args["seatId"].(string)), true
 	case "Query.venue":
 		if e.ComplexityRoot.Query.Venue == nil {
 			break
@@ -470,12 +485,24 @@ func (e *executableSchema) Complexity(ctx context.Context, typeName, field strin
 		}
 
 		return e.ComplexityRoot.Section.Name(childComplexity), true
+	case "Section.price":
+		if e.ComplexityRoot.Section.Price == nil {
+			break
+		}
+
+		return e.ComplexityRoot.Section.Price(childComplexity), true
 	case "Section.seats":
 		if e.ComplexityRoot.Section.Seats == nil {
 			break
 		}
 
 		return e.ComplexityRoot.Section.Seats(childComplexity), true
+	case "Section.type":
+		if e.ComplexityRoot.Section.Type == nil {
+			break
+		}
+
+		return e.ComplexityRoot.Section.Type(childComplexity), true
 
 	case "Venue.address":
 		if e.ComplexityRoot.Venue.Address == nil {
@@ -956,6 +983,22 @@ func (ec *executionContext) field_Query_seatingPlans_args(ctx context.Context, r
 		return nil, err
 	}
 	args["venueId"] = arg0
+	return args, nil
+}
+
+func (ec *executionContext) field_Query_standingZone_args(ctx context.Context, rawArgs map[string]any) (map[string]any, error) {
+	var err error
+	args := map[string]any{}
+	arg0, err := graphql.ProcessArgField(ctx, rawArgs, "ticketId", ec.unmarshalNID2string)
+	if err != nil {
+		return nil, err
+	}
+	args["ticketId"] = arg0
+	arg1, err := graphql.ProcessArgField(ctx, rawArgs, "seatId", ec.unmarshalNID2string)
+	if err != nil {
+		return nil, err
+	}
+	args["seatId"] = arg1
 	return args, nil
 }
 
@@ -1760,6 +1803,47 @@ func (ec *executionContext) fieldContext_PriceTier_price(_ context.Context, fiel
 	return fc, nil
 }
 
+func (ec *executionContext) _Query_standingZone(ctx context.Context, field graphql.CollectedField) (ret graphql.Marshaler) {
+	return graphql.ResolveField(
+		ctx,
+		ec.OperationContext,
+		field,
+		ec.fieldContext_Query_standingZone,
+		func(ctx context.Context) (any, error) {
+			fc := graphql.GetFieldContext(ctx)
+			return ec.Resolvers.Query().StandingZone(ctx, fc.Args["ticketId"].(string), fc.Args["seatId"].(string))
+		},
+		nil,
+		ec.marshalOString2ᚖstring,
+		true,
+		false,
+	)
+}
+
+func (ec *executionContext) fieldContext_Query_standingZone(ctx context.Context, field graphql.CollectedField) (fc *graphql.FieldContext, err error) {
+	fc = &graphql.FieldContext{
+		Object:     "Query",
+		Field:      field,
+		IsMethod:   true,
+		IsResolver: true,
+		Child: func(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
+			return nil, errors.New("field of type String does not have child fields")
+		},
+	}
+	defer func() {
+		if r := recover(); r != nil {
+			err = ec.Recover(ctx, r)
+			ec.Error(ctx, err)
+		}
+	}()
+	ctx = graphql.WithFieldContext(ctx, fc)
+	if fc.Args, err = ec.field_Query_standingZone_args(ctx, field.ArgumentMap(ec.Variables)); err != nil {
+		ec.Error(ctx, err)
+		return fc, err
+	}
+	return fc, nil
+}
+
 func (ec *executionContext) _Query_venues(ctx context.Context, field graphql.CollectedField) (ret graphql.Marshaler) {
 	return graphql.ResolveField(
 		ctx,
@@ -2427,6 +2511,10 @@ func (ec *executionContext) fieldContext_SeatingPlan_sections(_ context.Context,
 		IsResolver: false,
 		Child: func(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
 			switch field.Name {
+			case "type":
+				return ec.fieldContext_Section_type(ctx, field)
+			case "price":
+				return ec.fieldContext_Section_price(ctx, field)
 			case "id":
 				return ec.fieldContext_Section_id(ctx, field)
 			case "name":
@@ -2495,6 +2583,64 @@ func (ec *executionContext) fieldContext_SeatingPlan_status(_ context.Context, f
 		IsResolver: false,
 		Child: func(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
 			return nil, errors.New("field of type PlanStatus does not have child fields")
+		},
+	}
+	return fc, nil
+}
+
+func (ec *executionContext) _Section_type(ctx context.Context, field graphql.CollectedField, obj *Section) (ret graphql.Marshaler) {
+	return graphql.ResolveField(
+		ctx,
+		ec.OperationContext,
+		field,
+		ec.fieldContext_Section_type,
+		func(ctx context.Context) (any, error) {
+			return obj.Type, nil
+		},
+		nil,
+		ec.marshalNSectionType2githubᚗcomᚋacmeᚋvenueᚑserviceᚋinternalᚋgraphqlᚐSectionType,
+		true,
+		true,
+	)
+}
+
+func (ec *executionContext) fieldContext_Section_type(_ context.Context, field graphql.CollectedField) (fc *graphql.FieldContext, err error) {
+	fc = &graphql.FieldContext{
+		Object:     "Section",
+		Field:      field,
+		IsMethod:   false,
+		IsResolver: false,
+		Child: func(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
+			return nil, errors.New("field of type SectionType does not have child fields")
+		},
+	}
+	return fc, nil
+}
+
+func (ec *executionContext) _Section_price(ctx context.Context, field graphql.CollectedField, obj *Section) (ret graphql.Marshaler) {
+	return graphql.ResolveField(
+		ctx,
+		ec.OperationContext,
+		field,
+		ec.fieldContext_Section_price,
+		func(ctx context.Context) (any, error) {
+			return obj.Price, nil
+		},
+		nil,
+		ec.marshalOString2ᚖstring,
+		true,
+		false,
+	)
+}
+
+func (ec *executionContext) fieldContext_Section_price(_ context.Context, field graphql.CollectedField) (fc *graphql.FieldContext, err error) {
+	fc = &graphql.FieldContext{
+		Object:     "Section",
+		Field:      field,
+		IsMethod:   false,
+		IsResolver: false,
+		Child: func(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
+			return nil, errors.New("field of type String does not have child fields")
 		},
 	}
 	return fc, nil
@@ -5159,6 +5305,25 @@ func (ec *executionContext) _Query(ctx context.Context, sel ast.SelectionSet) gr
 		switch field.Name {
 		case "__typename":
 			out.Values[i] = graphql.MarshalString("Query")
+		case "standingZone":
+			field := field
+
+			innerFunc := func(ctx context.Context, _ *graphql.FieldSet) (res graphql.Marshaler) {
+				defer func() {
+					if r := recover(); r != nil {
+						ec.Error(ctx, ec.Recover(ctx, r))
+					}
+				}()
+				res = ec._Query_standingZone(ctx, field)
+				return res
+			}
+
+			rrm := func(ctx context.Context) graphql.Marshaler {
+				return ec.OperationContext.RootResolverMiddleware(ctx,
+					func(ctx context.Context) graphql.Marshaler { return innerFunc(ctx, out) })
+			}
+
+			out.Concurrently(i, func(ctx context.Context) graphql.Marshaler { return rrm(innerCtx) })
 		case "venues":
 			field := field
 
@@ -5489,6 +5654,13 @@ func (ec *executionContext) _Section(ctx context.Context, sel ast.SelectionSet, 
 		switch field.Name {
 		case "__typename":
 			out.Values[i] = graphql.MarshalString("Section")
+		case "type":
+			out.Values[i] = ec._Section_type(ctx, field, obj)
+			if out.Values[i] == graphql.Null {
+				out.Invalids++
+			}
+		case "price":
+			out.Values[i] = ec._Section_price(ctx, field, obj)
 		case "id":
 			out.Values[i] = ec._Section_id(ctx, field, obj)
 			if out.Values[i] == graphql.Null {

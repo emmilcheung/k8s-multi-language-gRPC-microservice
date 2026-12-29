@@ -14,13 +14,17 @@ export async function generateStaticParams(): Promise<{ ticketId: string }[]> {
 
 import { notFound } from "next/navigation";
 import Link from "next/link";
-import { ApiError } from "@/lib/api-error";
+import type { z } from "zod";
 import { executePublicQuery } from "@/lib/graphql/execute-public";
 import {
   TicketDetailPublicDocument,
+  ZoneBalancesDocument,
   TicketsBrowseDocument,
 } from "@/lib/graphql/generated";
-import type { Ticket } from "@/lib/types";
+import { eventOffer, linkedPlanId, listingOffer, zoneCents, zoneOverview } from "@/lib/listing-price";
+import { formatCents, formatPrice, toCents } from "@/lib/money";
+import { withTimeLimit } from "@/lib/time-limit";
+import type { EventTicket, Ticket } from "@/lib/types";
 import { buttonVariants } from "@/components/ui/button-variants";
 import { Badge } from "@/components/ui/badge";
 import { Card, CardHeader, CardTitle, CardContent } from "@/components/ui/card";
@@ -51,9 +55,10 @@ function coarseAvailability(remaining: number | null): Availability {
 async function getTicket(ticketId: string): Promise<Ticket> {
   const data = await executePublicQuery(TicketDetailPublicDocument, { id: ticketId });
 
-  if (!data.ticket) {
-    notFound();
-  }
+  // Only an explicit null says that there is no such event. Everything else that
+  // is not an event must not turn a page that exists into "not found".
+  if (data.ticket === null) notFound();
+  if (!data.ticket) throw new Error("Missing event answer");
 
   const gql = data.ticket;
 
@@ -70,7 +75,8 @@ async function getTicket(ticketId: string): Promise<Ticket> {
     available: gql.available,
     maxPerUser: gql.maxPerUser ?? undefined,
     ticketType: gql.ticketType,
-    seatingPlanId: gql.seatingPlan?.id ?? undefined,
+    // Throws when the answer does not say, so that no stored price is shown for a plan.
+    seatingPlanId: linkedPlanId(gql) ?? undefined,
     event: gql.event
       ? {
           title: gql.event.title,
@@ -85,6 +91,61 @@ async function getTicket(ticketId: string): Promise<Ticket> {
   };
 }
 
+/** One plan's price and availability, and all related lookups together. */
+const LOOKUP_MS = 2_500;
+const RELATED_MS = 5_000;
+const RELATED_EVENTS = 3;
+const RELATED_CANDIDATES = 20;
+/** Lookups at the same time. Two rounds cover all candidates also when none answers. */
+const RELATED_CONCURRENCY = 10;
+
+/**
+ * Null means that there is no such plan. Throws when there is no answer in
+ * time. The request itself cannot carry the abort signal: Next.js would stop
+ * caching the page.
+ */
+async function getPlan(id: string, ms = LOOKUP_MS) {
+  const { seatingPlan } = await withTimeLimit(ms, () => executePublicQuery(ZoneBalancesDocument, { id }));
+  if (seatingPlan === undefined) throw new Error("Missing seating plan answer");
+  return seatingPlan;
+}
+
+/**
+ * Up to three other events that can be bought. The ones that could not be read
+ * only fill places left over. The price is null when there is none to show.
+ */
+async function getRelatedEvents(ticketId: string) {
+  const deadline = Date.now() + RELATED_MS;
+  const data = await withTimeLimit(RELATED_MS, () =>
+    executePublicQuery(TicketsBrowseDocument, { first: RELATED_CANDIDATES + 1 }));
+  const candidates = (data.ticketsConnection?.edges ?? [])
+    .map(edge => edge.node)
+    .filter(node => node.id !== ticketId && (node.seatingPlan !== null || !(node.available <= 0)))
+    .slice(0, RELATED_CANDIDATES);
+
+  type Related = Pick<(typeof candidates)[number], "id" | "title" | "event"> & { price: string | null };
+  const onSale: Related[] = [];
+  const unread: Related[] = [];
+  for (let i = 0; i < candidates.length && onSale.length < RELATED_EVENTS; i += RELATED_CONCURRENCY) {
+    const rounds = Math.ceil((candidates.length - i) / RELATED_CONCURRENCY);
+    const ms = Math.min(LOOKUP_MS, (deadline - Date.now()) / rounds);
+    const answers = await Promise.all(candidates.slice(i, i + RELATED_CONCURRENCY).map(
+      async ({ id, title, event, available, seatingPlan, priceDecimal }) => {
+        const item: Related = { id, title, event, price: null };
+        try {
+          const planId = linkedPlanId({ seatingPlan });
+          if (!planId) return { list: available > 0 ? onSale : unread, item: { ...item, price: priceDecimal } };
+          const offer = listingOffer(await getPlan(planId, ms), priceDecimal);
+          return offer && { list: onSale, item: { ...item, price: offer.price } };
+        } catch {
+          return { list: unread, item };
+        }
+      }));
+    for (const answer of answers) answer?.list.push(answer.item);
+  }
+  return [...onSale, ...unread].slice(0, RELATED_EVENTS);
+}
+
 export async function generateMetadata() {
   return { title: "Ticket — Ticketing" };
 }
@@ -92,51 +153,58 @@ export async function generateMetadata() {
 export default async function TicketDetailPage({ params }: Props) {
   const { ticketId } = await params;
 
-  let ticket: Ticket;
-  try {
-    ticket = await getTicket(ticketId);
-  } catch (error) {
-    if (!(error instanceof ApiError) || error.status !== 404) {
-      throw error;
-    }
-    notFound();
-  }
+  const stored = await getTicket(ticketId);
+  // Both at the same time, so that one does not add to the wait for the other.
+  const ownPlan = stored.seatingPlanId ? getPlan(stored.seatingPlanId) : null;
+  const related = getRelatedEvents(stored.id).catch(() => []);
 
-  const isSeated = Boolean(ticket.seatingPlanId);
+  let ticket: EventTicket = toCents(stored.price) === null ? { ...stored, price: null } : stored;
+  const isSeated = Boolean(stored.seatingPlanId);
+  // Events with a plan store zero quota and may have a zero base price. Only
+  // the plan knows the actual supply and the prices shown at checkout.
+  const basePrice = stored.price;
+  let offer: ReturnType<typeof eventOffer> | null = null;
+  let zones: z.infer<typeof zoneOverview>["sections"] | null = null;
+  if (ownPlan) {
+    try {
+      const plan = await ownPlan;
+      const read = eventOffer(plan, basePrice);
+      const overview = zoneOverview.safeParse(plan);
+      // A plan that is not for sale is that, whatever else is wrong with the answer.
+      if (!overview.success && !read.paused) throw overview.error;
+      offer = read;
+      if (overview.data?.assignmentMode === "AUTO" && overview.data.sections.some(s => s.type === "GA")) zones = overview.data.sections;
+    } catch {
+      // The page then states neither price nor availability.
+    }
+    // Everything on the ticket is sent to the browser, so what is stored on it goes.
+    ticket = {
+      ...ticket,
+      price: offer?.price ?? null,
+      available: offer?.available,
+      quota: undefined, reserved: undefined, sold: undefined,
+      ...(zones && { ticketType: "GA zones" }),
+    };
+  }
+  const unknown = isSeated && !offer;
+  const paused = offer?.paused ?? false;
 
   // GA max-per-order: honour maxPerUser if set; fall back to quota cap at 10; default 1.
   const gaMaxQuantity = ticket.quota
     ? Math.min(ticket.maxPerUser ?? ticket.quota, Math.min(ticket.quota, 10))
     : 1;
 
-  let relatedEvents: Array<{
-    id: string;
-    title: string;
-    price: number;
-    event?: {
-      title?: string | null;
-      startsAt?: string | null;
-      venueName?: string | null;
-    } | null;
-  }> = [];
-  try {
-    const data = await executePublicQuery(TicketsBrowseDocument, { first: 4 });
-    relatedEvents = (data?.ticketsConnection?.edges ?? [])
-      .map((edge) => edge.node)
-      .filter((node) => node.id !== ticket.id)
-      .slice(0, 3);
-  } catch {
-    relatedEvents = [];
-  }
+  const relatedEvents = await related;
 
-  // GA availability: compute coarse bucket from quota counters.
-  // For seated tickets the seats page handles per-section availability.
+  // GA availability: compute coarse bucket from quota counters. A plan without
+  // GA zones is on sale or sold out; its seats page handles the rest.
   const gaRemaining =
     !isSeated && ticket.quota != null
       ? Math.max(0, ticket.quota - (ticket.reserved ?? 0) - (ticket.sold ?? 0))
       : null;
 
-  const availability = coarseAvailability(isSeated ? null : gaRemaining);
+  const availability = coarseAvailability(
+    zones || (isSeated && ticket.available === 0) ? ticket.available ?? null : gaRemaining);
 
   // GA purchase gate: only block when sold out / unavailable at the coarse level.
   // "isReserved" is not derivable without a cookie, so we skip that gate on the
@@ -151,7 +219,14 @@ export default async function TicketDetailPage({ params }: Props) {
         }
       : null;
 
-  const availabilityLabel =
+  // A zone that sells nothing may still have the zero stored for events priced in the plan.
+  const zonePrice = (zone: NonNullable<typeof zones>[number]) => {
+    const cents = zoneCents(zone.price, basePrice);
+    const selling = !paused && zone.availableSeats > 0;
+    return formatCents(cents === 0 && !selling ? null : cents) ?? "—";
+  };
+
+  const availabilityLabel = paused ? "Sales paused" :
     availability === "sold_out"
       ? "Sold out"
       : availability === "few_left"
@@ -196,13 +271,15 @@ export default async function TicketDetailPage({ params }: Props) {
 
             {/* Top-left badges */}
             <div className="absolute top-4 left-4 flex gap-2 z-10">
-              <Badge
-                tone="neutral"
-                dot
-                className="bg-black/40 text-white border-white/25"
-              >
-                {availabilityLabel}
-              </Badge>
+              {!unknown && (
+                <Badge
+                  tone="neutral"
+                  dot
+                  className="bg-black/40 text-white border-white/25"
+                >
+                  {availabilityLabel}
+                </Badge>
+              )}
               <Badge
                 tone="neutral"
                 className="bg-black/40 text-white border-white/25"
@@ -242,7 +319,7 @@ export default async function TicketDetailPage({ params }: Props) {
           </div>
 
           {/* Quick facts strip */}
-          <QuickFacts ticket={ticket} gaRemaining={null} />
+          <QuickFacts ticket={ticket} gaRemaining={null} startingPrice={!!zones || !!offer?.varies} paused={paused} />
 
           {/* About section */}
           {ticket.event?.description ? (
@@ -256,7 +333,23 @@ export default async function TicketDetailPage({ params }: Props) {
           )}
 
           {/* Ticket-content card (for all viewers) */}
-          {isSeated ? (
+          {zones ? (
+            <Card>
+              <CardHeader>
+                <CardTitle>Admission zones</CardTitle>
+                <p className="text-sm text-mute">{paused ? "Sales are paused." : "Check live availability when you choose a zone."}</p>
+              </CardHeader>
+              <CardContent className="grid gap-3">
+                {zones.map(zone => (
+                  <div key={zone.id} className="flex items-center justify-between gap-3 border-b border-line pb-3">
+                    <span className="min-w-0 break-words">{zone.name} · {zone.type === "GA" ? "GA" : "Seated"}</span>
+                    <span className="shrink-0 font-mono">{zonePrice(zone)}</span>
+                  </div>
+                ))}
+                <Link href={`/tickets/${ticketId}/seats`} className={buttonVariants()}>Choose a zone</Link>
+              </CardContent>
+            </Card>
+          ) : isSeated ? (
             <Card>
               <CardHeader>
                 <CardTitle className="text-base">Pick your section</CardTitle>
@@ -293,7 +386,7 @@ export default async function TicketDetailPage({ params }: Props) {
                       {ticket.ticketType ?? "General Admission"}
                     </span>
                     <span className="text-sm font-semibold font-mono tabular-nums text-ink">
-                      ${parseFloat(ticket.price).toFixed(2)}
+                      {formatPrice(ticket.price) ?? "—"}
                     </span>
                   </div>
                   <div className="flex items-center justify-between">
@@ -340,7 +433,7 @@ export default async function TicketDetailPage({ params }: Props) {
                       title={item.event?.title || item.title}
                       venue={item.event?.venueName || "Venue TBA"}
                       date={date}
-                      priceFromCents={Math.round(item.price * 100)}
+                      priceFromCents={toCents(item.price)}
                       href={`/tickets/${item.id}`}
                     />
                   );
@@ -356,6 +449,8 @@ export default async function TicketDetailPage({ params }: Props) {
           <PurchasePanel
             ticket={ticket}
             isSeated={isSeated}
+            zoned={!!zones}
+            paused={paused}
             gaMaxQuantity={gaMaxQuantity}
             purchaseGate={purchaseGate}
           />

@@ -73,16 +73,16 @@ export async function saveDraft(
         const changes = changesTo(old, zone);
         if (
           !old &&
-          (zone.type !== "seated" || (mode === "section" && !zone.price))
+          mode === "section" && !zone.price
         )
           return result(
-            "Add a seated zone and enter its price for per-zone pricing.",
+            "Enter a price for each new zone.",
           );
         if (old && ("type" in changes || "price" in changes))
           return result("Zone types and prices are fixed after activation.");
       }
     }
-    if (mode !== "single" && zones.some((z) => z.type === "ga"))
+    if ((mode === "seat" || (mode === "section" && plan.assignmentMode !== "auto")) && zones.some((z) => z.type === "ga"))
       return result("Choose one event price for standing zones.");
     if (activate) {
       await serverApi(base + "/activate", { method: "POST" });
@@ -110,7 +110,12 @@ export async function saveDraft(
         (z.rowCount < old.rowCount || z.columnCount < old.columnCount)
       )
         notices.push(
-          updated.name +
+          z.type === "ga"
+            ? updated.name + ": Capacity is now " + updated.columnCount +
+              (updated.columnCount > z.columnCount
+                ? ". Held, reserved or sold places prevented a further reduction. Try again if places are released."
+                : ".")
+            : updated.name +
             ": Kept the physical dimensions and closed available surplus seats. " +
             skippedMessage(skipped ?? []),
         );

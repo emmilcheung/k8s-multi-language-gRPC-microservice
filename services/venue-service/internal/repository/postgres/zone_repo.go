@@ -64,8 +64,9 @@ func inTx(ctx context.Context, pool *pgxpool.Pool, fn func(ctx context.Context, 
 }
 
 type lockedPlan struct {
-	status      repository.PlanStatus
-	pricingMode string
+	status         repository.PlanStatus
+	pricingMode    string
+	assignmentMode string
 }
 
 // lockPlan makes zone changes and activation of one plan take turns. NO KEY
@@ -74,8 +75,8 @@ type lockedPlan struct {
 func lockPlan(ctx context.Context, tx pgx.Tx, planID string) (lockedPlan, error) {
 	var p lockedPlan
 	err := tx.QueryRow(ctx,
-		`SELECT status, pricing_mode FROM seating_plans WHERE id = $1 FOR NO KEY UPDATE`, planID,
-	).Scan(&p.status, &p.pricingMode)
+		`SELECT status, pricing_mode, assignment_mode FROM seating_plans WHERE id = $1 FOR NO KEY UPDATE`, planID,
+	).Scan(&p.status, &p.pricingMode, &p.assignmentMode)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return p, repository.ErrPlanNotFound
 	}

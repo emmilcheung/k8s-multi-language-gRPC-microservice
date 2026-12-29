@@ -117,6 +117,7 @@ type ComplexityRoot struct {
 	ScanCheckInResult struct {
 		CredentialID func(childComplexity int) int
 		Outcome      func(childComplexity int) int
+		SeatID       func(childComplexity int) int
 	}
 
 	ScanValidationResult struct {
@@ -580,6 +581,12 @@ func (e *executableSchema) Complexity(ctx context.Context, typeName, field strin
 		}
 
 		return e.ComplexityRoot.ScanCheckInResult.Outcome(childComplexity), true
+	case "ScanCheckInResult.seatId":
+		if e.ComplexityRoot.ScanCheckInResult.SeatID == nil {
+			break
+		}
+
+		return e.ComplexityRoot.ScanCheckInResult.SeatID(childComplexity), true
 
 	case "ScanValidationResult.eventId":
 		if e.ComplexityRoot.ScanValidationResult.EventID == nil {
@@ -925,6 +932,8 @@ func (ec *executionContext) childFields_ScanCheckInResult(ctx context.Context, f
 		return ec.fieldContext_ScanCheckInResult_outcome(ctx, field)
 	case "credentialId":
 		return ec.fieldContext_ScanCheckInResult_credentialId(ctx, field)
+	case "seatId":
+		return ec.fieldContext_ScanCheckInResult_seatId(ctx, field)
 	}
 	return nil, fmt.Errorf("no field named %q was found under type ScanCheckInResult", field.Name)
 }
@@ -3075,6 +3084,29 @@ func (ec *executionContext) _ScanCheckInResult_credentialId(ctx context.Context,
 	)
 }
 func (ec *executionContext) fieldContext_ScanCheckInResult_credentialId(_ context.Context, field graphql.CollectedField) (fc *graphql.FieldContext, err error) {
+	return graphql.NewScalarFieldContext("ScanCheckInResult", field, false, false, errors.New("field of type ID does not have child fields"))
+}
+
+func (ec *executionContext) _ScanCheckInResult_seatId(ctx context.Context, field graphql.CollectedField, obj *ScanCheckInResult) (ret graphql.Marshaler) {
+	return graphql.ResolveField(
+		ctx,
+		ec.OperationContext,
+		field,
+		func(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
+			return ec.fieldContext_ScanCheckInResult_seatId(ctx, field)
+		},
+		func(ctx context.Context) (any, error) {
+			return obj.SeatID, nil
+		},
+		nil,
+		func(ctx context.Context, selections ast.SelectionSet, v *string) graphql.Marshaler {
+			return ec.marshalOID2ᚖstring(ctx, selections, v)
+		},
+		true,
+		false,
+	)
+}
+func (ec *executionContext) fieldContext_ScanCheckInResult_seatId(_ context.Context, field graphql.CollectedField) (fc *graphql.FieldContext, err error) {
 	return graphql.NewScalarFieldContext("ScanCheckInResult", field, false, false, errors.New("field of type ID does not have child fields"))
 }
 
@@ -5326,6 +5358,8 @@ func (ec *executionContext) _ScanCheckInResult(ctx context.Context, sel ast.Sele
 			}
 		case "credentialId":
 			out.Values[i] = ec._ScanCheckInResult_credentialId(ctx, field, obj)
+		case "seatId":
+			out.Values[i] = ec._ScanCheckInResult_seatId(ctx, field, obj)
 		default:
 			panic("unknown field " + strconv.Quote(field.Name))
 		}
