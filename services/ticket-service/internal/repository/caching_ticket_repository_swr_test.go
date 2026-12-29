@@ -156,7 +156,7 @@ func TestCachingRepo_FindAll_FilteredQuery_BypassesCache(t *testing.T) {
 		{Sort: "DATE", Limit: 20}, {Sort: "PRICE", Limit: 20},
 		{MinPrice: &min},
 		{MaxPrice: &max},
-		{Category: "comedy"},
+		{Categories: []string{"COMEDY"}},
 		{Search: "taylor"},
 		{AvailableOnly: true},
 	}
