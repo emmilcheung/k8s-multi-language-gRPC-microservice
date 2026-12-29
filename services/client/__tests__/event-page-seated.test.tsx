@@ -1,4 +1,4 @@
-import { cleanup, render } from "@testing-library/react";
+import { cleanup, render, screen } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import TicketDetailPage from "@/app/tickets/[ticketId]/page";
 import { TicketDetailPublicDocument, ZoneBalancesDocument } from "@/lib/graphql/generated";
@@ -226,4 +226,50 @@ it("leaves plain general admission as it was", async () => {
   expect(page.status).toBe("StatusOn sale");
   expect(page.panel).toMatch(/From\$20\.00\+ fees at checkout80 leftGAOn saleBuy/);
   expect(page.bar).toContain("From$20.00");
+});
+
+const NOT_FOR_SALE = "The price can’t be shown right now, so this ticket can’t be ordered. Please try again later.";
+const plainEvent = (priceDecimal: unknown, sold = 15) => {
+  planId = null;
+  stored = { priceDecimal, quota: 100, reserved: 5, sold, available: 95 - sold, ticketType: "GA" };
+};
+
+it.each([
+  ["below zero", "-5.00"], ["above the limit", "10000000000.00"], ["empty", ""], ["no number", "free"],
+])("does not offer a plain event for sale when its price is %s, and says why", async (_, price) => {
+  plainEvent(price);
+  const page = await visit();
+  expect(screen.queryByRole("button", { name: "Buy" })).toBeNull();
+  const buttons = screen.getAllByRole("button", { name: "Purchase Ticket" });
+  expect(buttons).toHaveLength(2);
+  for (const button of buttons) expect(button).toBeDisabled();
+  for (const place of [page.panel, page.bar]) {
+    expect(place).toContain("Price unavailable right now");
+    expect(place).toContain(NOT_FOR_SALE);
+  }
+  expect(page.price).toBe("PricePrice unavailable right now");
+  expect(page.status).toBe("StatusOn sale");
+  expect(page.all).not.toContain("$");
+});
+
+it.each([["0", "$0.00"], ["24.755", "$24.76"], ["9999999999.99", "$9999999999.99"]])(
+  "offers a plain event for sale at a price of %s", async (price, shown) => {
+    plainEvent(price);
+    const page = await visit();
+    const buttons = screen.getAllByRole("button", { name: "Buy" });
+    expect(buttons).toHaveLength(2);
+    for (const button of buttons) expect(button).toBeEnabled();
+    for (const place of [page.panel, page.bar]) expect(place).toContain(shown);
+    expect(page.all).not.toMatch(/can’t be ordered|unavailable/);
+  });
+
+it.each(["-5.00", "20.00"])("says sold out before anything about a price of %s", async price => {
+  plainEvent(price, 95);
+  const page = await visit();
+  const buttons = screen.getAllByRole("button", { name: "Sold Out" });
+  expect(buttons).toHaveLength(2);
+  for (const button of buttons) expect(button).toBeDisabled();
+  expect(screen.queryByRole("button", { name: /buy|purchase/i })).toBeNull();
+  expect(page.panel).toContain("This ticket is sold out.");
+  expect(page.all).not.toMatch(/can’t be ordered|unavailable/);
 });

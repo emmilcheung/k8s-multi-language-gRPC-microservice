@@ -39,6 +39,10 @@ export function PurchasePanel({
   const price = formatPrice(ticket.price);
   const status = saleState(ticket.available, paused);
   const noPrice = status === null || status === "On sale" ? "Price unavailable right now" : status;
+  // Nothing is sold at a price that the buyer cannot see. Zones and seats have
+  // prices of their own, so their pickers decide this for each one.
+  const priceNote = !purchaseGate && !isSeated && price === null
+    ? "The price can’t be shown right now, so this ticket can’t be ordered. Please try again later." : null;
   const renderPrimaryAction = (compact = false) => {
     if (purchaseGate) {
       if (purchaseGate.label === "Already Reserved") {
@@ -64,6 +68,14 @@ export function PurchasePanel({
             {zoned ? "Choose a zone" : "Continue to seat map"}
           </Button>
         </Link>
+      );
+    }
+
+    if (priceNote) {
+      return (
+        <Button disabled variant="outline" className="w-full">
+          Purchase Ticket
+        </Button>
       );
     }
 
@@ -117,7 +129,7 @@ export function PurchasePanel({
             <p className="text-center text-xs text-mute">
               {purchaseGate
                 ? purchaseGate.message
-                : "No hidden fees. Cancel before payment completes."}
+                : priceNote ?? "No hidden fees. Cancel before payment completes."}
             </p>
           </div>
 
@@ -152,6 +164,7 @@ export function PurchasePanel({
             )}
           </div>
           <div className="flex-1">{renderPrimaryAction(true)}</div>
+          {priceNote && <p className="w-full text-xs text-mute">{priceNote}</p>}
         </div>
       </MobileActionBar>
     </>
