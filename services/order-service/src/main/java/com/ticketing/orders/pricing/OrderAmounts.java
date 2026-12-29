@@ -14,7 +14,8 @@ import java.util.List;
  * the prices in {@code order_seats}. Never from {@code order_tickets}, which follows later
  * price edits. Once a payment was captured, its amount is the total.
  *
- * @param unitPrice price of one ticket; for a seated order the lowest price among its seats
+ * @param unitPrice price of one ticket, to the nearest cent if worked back from a captured
+ *                  amount; for a seated order the lowest price among its seats
  */
 public record OrderAmounts(
         BigDecimal unitPrice,
@@ -55,48 +56,53 @@ public record OrderAmounts(
      * Amounts of a stored order.
      *
      * <p>A general-admission order may have no recorded price: it was completed before
-     * {@code unit_price} existed. If its captured amount is known, the parts are worked back
+     * {@code unit_price} existed. If its captured amount is known, every part is worked back
      * from it. If not, nothing records what was paid, and the current ticket price is all
      * there is to show.
      */
     public static OrderAmounts of(Order order, List<OrderSeat> seats) {
         boolean seated = seats != null && !seats.isEmpty();
-        BigDecimal unit = order.getUnitPrice();
-        if (unit == null) {
-            unit = order.getTicket() == null || order.getTicket().getPrice() == null
-                    ? BigDecimal.ZERO
-                    : order.getTicket().getPrice();
+        OrderAmounts recorded = null;
+        if (seated) {
+            recorded = ofSeats(seats.stream().map(OrderSeat::getPrice).toList());
+        } else if (order.getUnitPrice() != null) {
+            recorded = ofUnits(order.getUnitPrice(), order.getQuantity());
         }
-        OrderAmounts recorded = seated
-                ? ofSeats(seats.stream().map(OrderSeat::getPrice).toList())
-                : ofUnits(unit, order.getQuantity());
         if (order.getCapturedAmount() == null) {
-            return recorded;
+            return recorded != null ? recorded : ofUnits(currentTicketPrice(order), order.getQuantity());
         }
         BigDecimal captured = BigDecimal.valueOf(order.getCapturedAmount(), 2);
-        if (captured.compareTo(recorded.total) == 0) {
+        if (recorded != null && captured.compareTo(recorded.total) == 0) {
             return recorded;
         }
-        return fromCaptured(captured, recorded, seated, seated ? seats.size() : order.getQuantity());
+        return seated
+                ? fromCaptured(captured, recorded, seats.size())
+                : fromCaptured(captured, null, order.getQuantity());
+    }
+
+    private static BigDecimal currentTicketPrice(Order order) {
+        return order.getTicket() == null || order.getTicket().getPrice() == null
+                ? BigDecimal.ZERO
+                : order.getTicket().getPrice();
     }
 
     /**
      * Splits a captured amount that the recorded price does not lead to. That is an order
      * without a recorded price, or one charged by an older version of this service, which used
-     * the ticket's current price.
+     * the ticket's current price. The ticket's price now has no part in it.
+     *
+     * @param seatAmounts amounts of the order's seats, null for general admission
      */
-    private static OrderAmounts fromCaptured(
-            BigDecimal captured, OrderAmounts recorded, boolean seated, int count) {
-        BigDecimal facilityFee = recorded.facilityFee.min(captured);
+    private static OrderAmounts fromCaptured(BigDecimal captured, OrderAmounts seatAmounts, int count) {
+        BigDecimal facilityFee = FACILITY_FEE.multiply(BigDecimal.valueOf(count)).min(captured);
         BigDecimal rest = captured.subtract(facilityFee);
         // The seats show their own prices, so keep their sum as the subtotal if it fits.
-        BigDecimal subtotal = seated && recorded.subtotal.compareTo(rest) <= 0
-                ? recorded.subtotal
+        BigDecimal subtotal = seatAmounts != null && seatAmounts.subtotal.compareTo(rest) <= 0
+                ? seatAmounts.subtotal
                 : beforeServiceFee(rest);
-        BigDecimal[] perTicket = subtotal.movePointRight(2).divideAndRemainder(BigDecimal.valueOf(count));
-        BigDecimal unitPrice = seated || perTicket[1].signum() != 0
-                ? recorded.unitPrice
-                : cents(perTicket[0].movePointLeft(2));
+        BigDecimal unitPrice = seatAmounts != null
+                ? seatAmounts.unitPrice
+                : subtotal.divide(BigDecimal.valueOf(count), 2, RoundingMode.HALF_UP);
         return new OrderAmounts(
                 unitPrice, subtotal, rest.subtract(subtotal), facilityFee, NO_TAX, captured);
     }

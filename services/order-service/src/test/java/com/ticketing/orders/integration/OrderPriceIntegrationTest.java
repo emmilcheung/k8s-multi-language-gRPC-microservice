@@ -3,6 +3,7 @@ package com.ticketing.orders.integration;
 import com.ticketing.orders.dto.CreateOrderRequest;
 import com.ticketing.orders.dto.OrderResponse;
 import com.ticketing.orders.entity.OrderStatus;
+import com.ticketing.orders.exception.OrderTotalTooHighException;
 import com.ticketing.orders.grpc.AutoAssignAndReserveResponse;
 import com.ticketing.orders.grpc.GetSeatingPlanResponse;
 import com.ticketing.orders.grpc.GetTicketResponse;
@@ -48,15 +49,19 @@ import java.sql.SQLException;
 import java.time.Instant;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyList;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
@@ -88,6 +93,7 @@ class OrderPriceIntegrationTest {
     private static final UUID OPEN_WITHOUT_EVENT = UUID.randomUUID();
     private static final UUID OPEN_SEATED = UUID.randomUUID();
     private static final UUID PAID_WITH_AMOUNT = UUID.randomUUID();
+    private static final UUID PAID_UNEVEN_AMOUNT = UUID.randomUUID();
     private static final UUID PAID_YESTERDAY = UUID.randomUUID();
     private static final UUID PAID_WITH_NEITHER = UUID.randomUUID();
     private static final UUID CANCELLED = UUID.randomUUID();
@@ -124,6 +130,7 @@ class OrderPriceIntegrationTest {
                         OPEN_SEATED, new BigDecimal(price));
             }
             insertOrder(db, PAID_WITH_AMOUNT, "COMPLETE", "GA", 5747, null);
+            insertOrder(db, PAID_UNEVEN_AMOUNT, "COMPLETE", "GA", 5748, null);
             insertOrder(db, PAID_YESTERDAY, "COMPLETE", "GA", null, null);
             insertCreatedEvent(db, PAID_YESTERDAY, "24.76");
             insertOrder(db, PAID_WITH_NEITHER, "COMPLETE", "GA", null, null);
@@ -197,6 +204,10 @@ class OrderPriceIntegrationTest {
             assertShown(BUYER, OPEN_WITHOUT_EVENT, "80.00", "8.00", "3.00", "91.00");
             assertShown(BUYER, OPEN_SEATED, "65.00", "6.50", "3.00", "74.50");
             assertShown(BUYER, PAID_WITH_AMOUNT, "49.52", "4.95", "3.00", "57.47");
+            // Half of $49.53 is no whole cent. The unit price must still not follow the ticket.
+            assertShown(BUYER, PAID_UNEVEN_AMOUNT, "49.53", "4.95", "3.00", "57.48");
+            assertThat(orderJson(BUYER, PAID_UNEVEN_AMOUNT).path("ticket").path("price").asString())
+                    .isEqualTo("24.77");
             assertShown(BUYER, PAID_YESTERDAY, "49.52", "4.95", "3.00", "57.47");
             assertShown(BUYER, CANCELLED, "80.00", "8.00", "3.00", "91.00");
         }
@@ -205,7 +216,7 @@ class OrderPriceIntegrationTest {
         assertShown(BUYER, REFUNDED_WITH_NEITHER, "110.00", "11.00", "3.00", "124.00");
         assertThat(jdbc.queryForList("SELECT id FROM orders WHERE user_id = ? AND unit_price IS NULL",
                 UUID.class, BUYER)).containsExactlyInAnyOrder(
-                OPEN_SEATED, PAID_WITH_AMOUNT, PAID_WITH_NEITHER, REFUNDED_WITH_NEITHER);
+                OPEN_SEATED, PAID_WITH_AMOUNT, PAID_UNEVEN_AMOUNT, PAID_WITH_NEITHER, REFUNDED_WITH_NEITHER);
     }
 
     @Test
@@ -376,6 +387,48 @@ class OrderPriceIntegrationTest {
         stubQuota(ticket, "454544.08");
         assertThat(post(buyer, "/api/orders", input).statusCode()).isEqualTo(201);
         assertThat(orderService.listOrders(buyer)).extracting(OrderResponse::getTotal).containsExactly("999999.98");
+    }
+
+    /**
+     * Two requests with one key, and a reprice between them. ticket-service answers the second
+     * with the new price, so it is refused and releases the reservation the first one commits
+     * its order on. A released reservation cannot be finalized, so the payment is refunded.
+     */
+    @Test
+    void orderWhoseReservationARefusedDuplicateReleased_isRefundedOncePaid() throws Exception {
+        UUID ticket = UUID.randomUUID();
+        UUID buyer = UUID.randomUUID();
+        tickets.put(ticket, snapshot(ticket, "", 1, "24.76"));
+        CreateOrderRequest request = new CreateOrderRequest();
+        request.setTicketId(ticket.toString());
+        request.setQuantity(2);
+        Set<UUID> released = ConcurrentHashMap.newKeySet();
+        doAnswer(inv -> released.add(inv.getArgument(0)))
+                .when(ticketServiceClient).releaseReservation(any(UUID.class), anyString());
+        when(ticketServiceClient.finalizeReservation(any(UUID.class), anyString()))
+                .thenAnswer(inv -> !released.contains(inv.<UUID>getArgument(0)));
+        AtomicInteger calls = new AtomicInteger();
+        when(ticketServiceClient.reserveQuota(
+                eq(ticket.toString()), any(UUID.class), any(UUID.class), anyInt(), any(Instant.class)))
+                .thenAnswer(inv -> {
+                    boolean first = calls.incrementAndGet() == 1;
+                    if (first) { // the duplicate runs before the first request commits
+                        assertThatThrownBy(() -> orderService.createOrder(buyer, request, "one-key-for-both"))
+                                .isInstanceOf(OrderTotalTooHighException.class);
+                    }
+                    return ReserveQuotaResponse.newBuilder().setSuccess(true)
+                            .setReservationId(inv.getArgument(1).toString()).setTicketId(ticket.toString())
+                            .setTitle("Show").setPrice(first ? "24.76" : "454544.09").setQuantity(2).build();
+                });
+
+        UUID order = orderService.createOrder(buyer, request, "one-key-for-both").order().getId();
+        assertThat(released).hasSize(1);
+        capture(order, 5747);
+
+        assertThat(orderService.getOrder(order, buyer).getStatus()).isEqualTo(OrderStatus.CANCELLED);
+        assertThat(jdbc.queryForList("SELECT topic FROM outbox WHERE partition_key = ?", String.class,
+                order.toString())).containsExactlyInAnyOrder(
+                "orders.order.created", "orders.order.cancelled", "orders.order.unfulfillable");
     }
 
     // ── helpers ──────────────────────────────────────────────────────────────

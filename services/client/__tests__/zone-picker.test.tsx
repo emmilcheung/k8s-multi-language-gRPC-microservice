@@ -1,4 +1,4 @@
-import { fireEvent, render, screen } from "@testing-library/react";
+import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
 import { print } from "graphql";
 import { ZonePicker, zoneRefusal } from "@/components/zone-picker";
@@ -73,8 +73,16 @@ it.each([
   ["Purchase limit exceeded for this ticket", /buyer limit/],
   ["Not enough seats are available in this section", /Too few places/],
   ["Seating plan is not active", /paused/],
+  ["The total is too high for one order. An order can be at most $999,999.99, fees included. Choose fewer tickets.", /^The total is too high for one order\. Choose fewer places\.$/],
   ["Other buyers are taking these seats", /try again/],
 ])("explains %s", (message, expected) => expect(zoneRefusal(message)).toMatch(expected));
+
+it("says that a refused total is too high, not to try again", async () => {
+  order.mockResolvedValueOnce({ error: "The total is too high for one order. An order can be at most $999,999.99, fees included. Choose fewer tickets." });
+  render(picker);
+  fireEvent.click(screen.getByRole("button", { name: "Continue to order" }));
+  await waitFor(() => expect(screen.getByRole("alert")).toHaveTextContent("The total is too high for one order. Choose fewer places."));
+});
 
 it.each(spoiled({
   "seatingPlan": "plan", "seatingPlan.status": 1, "seatingPlan.sections": "zones",

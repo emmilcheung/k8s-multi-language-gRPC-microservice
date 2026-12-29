@@ -245,3 +245,17 @@ it.each([["-5.00", {}], ["20", { price: "free" }], ["20", { price: "10000000000.
       cleanup();
     }
   });
+
+it.each(["manual", "auto"])("shows why an order was refused when its total is too high (%s)", async (mode) => {
+  const error = "The total is too high for one order. An order can be at most $999,999.99, fees included. Choose fewer tickets.";
+  plan.assignmentMode = mode;
+  manual.mockResolvedValue({ error });
+  auto.mockResolvedValue({ error });
+  await openMap();
+  if (mode === "manual") {
+    fireEvent.click(buttons()[2]);
+    await waitFor(() => expect(hold).toHaveBeenCalled());
+  }
+  fireEvent.click(screen.getByRole("button", { name: mode === "manual" ? "Reserve 1 Seat" : "Find Best Seats" }));
+  await waitFor(() => expect(screen.getAllByText(error)).not.toHaveLength(0));
+});

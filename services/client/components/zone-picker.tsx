@@ -13,6 +13,7 @@ import { Input } from "@/components/ui/input";
 export function zoneRefusal(message: string) {
   if (/purchase limit exceeded/i.test(message)) return "You’ve reached your buyer limit or this quantity would exceed it. Check your other orders.";
   if (/not active/i.test(message)) return "Sales are paused. Check back later.";
+  if (/too high for one order/i.test(message)) return "The total is too high for one order. Choose fewer places.";
   if (/not enough seats|no longer available/i.test(message)) return "Too few places left in this zone. Choose fewer or another zone.";
   return "We couldn’t reserve these places. Please try again.";
 }

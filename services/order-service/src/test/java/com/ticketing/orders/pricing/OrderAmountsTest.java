@@ -54,6 +54,21 @@ class OrderAmountsTest {
                 "24.76", "49.52", "4.95", "3.00", "57.47");
     }
 
+    /** 57.48 - 3.00 is 54.48, so 49.53 and 4.95: half of 49.53 is 24.765. */
+    @ParameterizedTest
+    @CsvSource(nullValues = "none", value = {
+            "40.00, none, 2, 5748, 24.77, 49.53, 4.95, 3.00, 57.48",
+            "55.00, none, 2, 5748, 24.77, 49.53, 4.95, 3.00, 57.48",
+            "40.00, 24.76, 2, 5748, 24.77, 49.53, 4.95, 3.00, 57.48",
+            "40.00, none, 3, 10000, 28.94, 86.82, 8.68, 4.50, 100.00",
+            "40.00, none, 3, 10001, 28.94, 86.83, 8.68, 4.50, 100.01"})
+    void capturedAmount_leavesNoPartToTheTicketsCurrentPrice(
+            String ticketPriceNow, String unitPrice, int quantity, int captured,
+            String unit, String subtotal, String serviceFee, String facilityFee, String total) {
+        assertAmounts(OrderAmounts.of(order(ticketPriceNow, unitPrice, quantity, captured), List.of()),
+                unit, subtotal, serviceFee, facilityFee, total);
+    }
+
     @Test
     void capturedAmountIsTheTotal_alsoWhenItDiffersFromTheRecordedPrice() {
         // Charged by a version that used the ticket's price of that moment, $40.00.

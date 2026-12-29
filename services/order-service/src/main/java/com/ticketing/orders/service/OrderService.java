@@ -482,8 +482,12 @@ public class OrderService {
      * winning order if there is one; the caller rethrows the original failure otherwise.
      *
      * <p>One failure does compensate: a refused total ({@link OrderTotalTooHighException}).
-     * The other requests with the key have the same reservation, so the same prices, and are
-     * refused as well. A retry with the key is then answered as exhausted.
+     * A retry with the key is then answered as exhausted. For seats no sibling can be
+     * stranded: venue-service answers each request with the prices stored on the reservation,
+     * so all of them are refused. ticket-service answers a repeated GA reservation with the
+     * ticket's price now, so after a reprice between two such requests one can be refused here
+     * while the other commits its order. Nothing is oversold: a released reservation cannot be
+     * finalized, so if that order is paid it is refunded, see {@link #markComplete}.
      *
      * <p>Cost: a failed keyed order holds its quota until the reservation expires. The expiry
      * is order.expiration.minutes + 1 (default 16 min, set in this class); ticket-service
