@@ -2,6 +2,7 @@ import { cleanup, render } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import TicketDetailPage from "@/app/tickets/[ticketId]/page";
 import { TicketDetailPublicDocument, ZoneBalancesDocument } from "@/lib/graphql/generated";
+import { ApiError } from "@/lib/api-error";
 import { listingOffer } from "@/lib/listing-price";
 
 const gateway = vi.hoisted(() => ({ query: vi.fn(), panel: vi.fn() }));
@@ -152,8 +153,6 @@ it.each(["ARCHIVED", "DRAFT"])("says that sales are paused when the plan is %s",
 it.each<[string, unknown]>([
   ["is missing from the answer", undefined],
   ["does not exist", null],
-  ["has a price that is no number", seating(SELF_PICK, "ACTIVE", ["free", 4], ["45.00", 4])],
-  ["has a negative price", seating(SELF_PICK, "ACTIVE", ["-5.00", 4])],
   ["has a negative stock", seating(SELF_PICK, "ACTIVE", ["25.00", -1])],
   ["has an unknown status", seating(SELF_PICK, "SOMETHING", ["25.00", 4])],
 ])("states no price and no status when the plan %s", async (_, answer) => {
@@ -167,6 +166,32 @@ it.each<[string, unknown]>([
   expect(page.all).not.toMatch(/\$|on sale|sold out|few left|paused|\d left/i);
   expect(page.html + page.props).not.toMatch(/99\.99|777\d/);
   expect(page.links).toHaveLength(3);
+});
+
+it.each([
+  ["that is no number", seating(SELF_PICK, "ACTIVE", ["free", 4], ["45.00", 4])],
+  ["below zero", seating(SELF_PICK, "ACTIVE", ["-5.00", 4])],
+])("states no price but keeps the status when a selling section has a price %s", async (_, answer) => {
+  Object.assign(stored, { priceDecimal: "99.99", quota: 7777, available: 7774 });
+  plan = answer;
+  const page = await visit();
+  expect(page.price).toBe("PricePrice unavailable right now");
+  expect(page.status).toBe("StatusOn sale");
+  expect(page.panel).toMatch(/price unavailable right now.*on sale/i);
+  expect(page.bar).toMatch(/price unavailable right now/i);
+  expect(page.hero).toContain("On sale");
+  expect(page.all).not.toMatch(/\$|sold out|paused|\d left/i);
+  expect(page.html + page.props).not.toMatch(/99\.99|777\d/);
+});
+
+it("answers a missing event with 'not found', but not a gateway that knows no answer", async () => {
+  const visitWith = (answer: () => unknown) => {
+    gateway.query.mockImplementation(async () => answer());
+    return visit();
+  };
+  await expect(visitWith(() => ({ ticket: null }))).rejects.toThrow("NEXT_NOT_FOUND");
+  await expect(visitWith(() => ({}))).rejects.toThrow("Missing event answer");
+  await expect(visitWith(() => { throw new ApiError(404, "no Route matched"); })).rejects.toThrow("no Route matched");
 });
 
 it.each<[string, string, ReturnType<typeof seating>]>([

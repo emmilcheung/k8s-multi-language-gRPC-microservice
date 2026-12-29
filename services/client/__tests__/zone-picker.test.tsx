@@ -46,6 +46,27 @@ it("stops selling when paused", () => {
   expect(screen.queryByLabelText("Quantity")).toBeNull();
 });
 
+it("adds up the amount shown for one place, and prints no price that makes no sense", () => {
+  const stored = balances.sections;
+  const zone = (id: string, price: string | null, availableSeats: number) => ({ id, name: "Zone " + id, type: "GA", price, availableSeats });
+  balances.sections = [zone("a", "10.075", 6), zone("b", null, 4), zone("c", null, 0), zone("d", "24.755", 3)];
+  try {
+    render(<ZonePicker plan={plan} ticketId="t" basePrice="-5.00" />);
+    const subtotal = () => screen.getByText("Subtotal").parentElement;
+    expect(screen.getByRole("button", { name: /Zone a.*\$10\.08/ })).toBeEnabled();
+    fireEvent.change(screen.getByLabelText("Quantity"), { target: { value: "3" } });
+    expect(subtotal()).toHaveTextContent("$30.24");
+    fireEvent.click(screen.getByRole("button", { name: /Zone d.*\$24\.76/ }));
+    expect(subtotal()).toHaveTextContent("$24.76");
+    fireEvent.click(screen.getByRole("button", { name: /Zone b.*—/ }));
+    expect(subtotal()).toHaveTextContent("Subtotal—");
+    expect(screen.getByRole("button", { name: /Zone c.*—.*Sold out/ })).toBeDisabled();
+    expect(document.body).not.toHaveTextContent(/-5|NaN/);
+  } finally {
+    balances.sections = stored;
+  }
+});
+
 it.each([
   ["Purchase limit exceeded for this ticket", /buyer limit/],
   ["Not enough seats are available in this section", /Too few places/],

@@ -1,4 +1,5 @@
 import Link from "next/link";
+import { formatCents } from "@/lib/money";
 import { cn } from "@/lib/utils";
 
 type EventPosterProps = {
@@ -49,7 +50,7 @@ export function EventPoster({
           <span className="text-xs text-mute">Price unavailable right now</span>
         ) : (
           <span className="text-sm font-mono tabular-nums text-ink">
-            {`$${(priceFromCents / 100).toFixed(2)}`}
+            {formatCents(priceFromCents)}
           </span>
         )}
       </div>

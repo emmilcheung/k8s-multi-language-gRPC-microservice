@@ -5,6 +5,7 @@ import Link from "next/link";
 import { ArrowRight, Tag, Ticket as TicketIcon, Loader2, ShoppingBag, Armchair, Zap, MapPin, CalendarDays } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { buttonVariants } from "@/components/ui/button-variants";
+import { formatPrice } from "@/lib/money";
 import { cn } from "@/lib/utils";
 import type { ListedTicket } from "@/lib/types";
 import { fetchTicketPageViaGraphQL } from "@/app/actions/tickets";
@@ -151,7 +152,7 @@ function TicketCard({ ticket }: { ticket: ListedTicket }) {
             )}
           </div>
           <span className="font-sans font-bold text-base text-ink shrink-0 group-hover:text-accent transition-colors">
-            {ticket.price === null ? "Price unavailable right now" : `$${parseFloat(ticket.price).toFixed(2)}`}
+            {formatPrice(ticket.price) ?? "Price unavailable right now"}
           </span>
         </div>
 

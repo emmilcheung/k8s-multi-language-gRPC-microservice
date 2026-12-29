@@ -84,7 +84,23 @@ it("adds up what the seats of an order cost, not the price stored on the event",
   expect(container).not.toHaveTextContent("$0.00");
 });
 
+it("shows the total an order is charged with, fees included", async () => {
+  const order = { userId: "b", quantity: 2, expiresAt: "2099-01-01T00:00:00Z", createdAt: "2026-12-01T19:00:00Z", seats: [] };
+  orders = [
+    { ...order, id: "open", status: "CREATED", total: "28.73", ticket: { id: "a", title: "Open show", price: "10.075" } },
+    { ...order, id: "older", status: "CREATED", total: null, ticket: { id: "b", title: "Older show", price: "10.075" } },
+    { ...order, id: "bad", status: "CREATED", total: null, ticket: { id: "c", title: "Bad show", price: "-5.00" } },
+  ];
+  const { container } = render(await OrdersPage());
+  expect(container).toHaveTextContent("Pay $28.73");
+  expect(container).toHaveTextContent("Pay $20.16");
+  expect(container).toHaveTextContent("Pay —");
+  expect(container).not.toHaveTextContent(/-5|NaN|\$20\.15/);
+});
+
 it("asks for the plan and the seat prices it needs", () => {
   expect(print(SavedEventsDocument)).toMatch(/seatingPlan\s*\{\s*id/);
+  expect(print(SavedEventsDocument)).toContain("available");
+  expect(print(OrdersPageDocument)).toContain("total");
   expect(print(OrdersPageDocument)).toMatch(/seats\s*\{[^}]*price/);
 });

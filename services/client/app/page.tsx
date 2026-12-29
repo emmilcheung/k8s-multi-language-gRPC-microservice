@@ -8,6 +8,7 @@ import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
 import { Search, MapPin, Calendar } from "lucide-react";
 import BrowseFiltersClient from "@/app/_components/browse-filters";
+import { formatPrice, toCents } from "@/lib/money";
 import { cn } from "@/lib/utils";
 import type { TicketFilter, TicketCategory } from "@/lib/graphql/generated";
 
@@ -244,7 +245,7 @@ export default async function HomePage({ searchParams }: HomePageProps = {}) {
                 <div>
                   <div className="text-xs text-mute uppercase tracking-wider mb-2">Starting at</div>
                   <div className="text-3xl font-semibold font-mono tabular-nums text-ink">
-                    ${parseFloat(heroTicket.price).toFixed(2)}
+                    {formatPrice(heroTicket.price)}
                   </div>
                   <div className="text-xs text-mute mt-2">+ fees shown at checkout</div>
                 </div>
@@ -334,7 +335,7 @@ export default async function HomePage({ searchParams }: HomePageProps = {}) {
                     title={ticket.event?.title || ticket.title}
                     venue={ticket.event?.venueName || "Venue TBA"}
                     date={date}
-                    priceFromCents={ticket.price === null ? null : Math.round(parseFloat(ticket.price) * 100)}
+                    priceFromCents={toCents(ticket.price)}
                     href={`/tickets/${ticket.id}`}
                     className={view === "list" ? "sm:max-w-none lg:max-w-none" : undefined}
                   />

@@ -4,6 +4,8 @@ import { useActionState, useEffect, useState } from "react";
 import { useQuery } from "urql";
 import { createAutoAssignSeatedOrder } from "@/app/actions/orders";
 import { ZoneBalancesDocument } from "@/lib/graphql/generated";
+import { zoneCents } from "@/lib/listing-price";
+import { formatCents } from "@/lib/money";
 import type { SeatingPlan } from "@/lib/types";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -42,9 +44,11 @@ export function ZonePicker({ ticketId, plan, basePrice, limit }: {
   if (!current) return <p role="status">Checking availability…</p>;
   if (current.status !== "ACTIVE") return <p role="status">Sales are paused. Check back later.</p>;
 
-  const zones = current.sections.map(s => ({
-    ...s, left: s.availableSeats, unit: Number(s.price ?? basePrice),
-  }));
+  const zones = current.sections.map(s => {
+    const cents = zoneCents(s.price, basePrice);
+    // A sold-out zone may still have the zero stored for events priced in the plan.
+    return { ...s, left: s.availableSeats, unit: cents === 0 && !s.availableSeats ? null : cents };
+  });
   const active = zones.find(z => z.id === chosen) ?? zones.find(z => z.left > 0) ?? zones[0];
   if (!active) return <p role="status">No zones available.</p>;
   const ga = active.type === "GA";
@@ -61,7 +65,7 @@ export function ZonePicker({ ticketId, plan, basePrice, limit }: {
             onClick={() => { choose(zone.id); setQuantity("1"); setSubmitted(""); }}
             className="grid min-w-0 grid-cols-[1fr_auto] items-center gap-2 rounded-2xl border border-line bg-card p-4 text-left focus-visible:outline-2 focus-visible:outline-offset-2 disabled:opacity-65 aria-pressed:border-indigo-700 aria-pressed:bg-indigo-50 aria-pressed:text-slate-950">
             <span className="min-w-0 break-words font-semibold">{zone.name} • {zone.type}</span>
-            <span className="font-mono font-semibold">${zone.unit.toFixed(2)}</span>
+            <span className="font-mono font-semibold">{formatCents(zone.unit) ?? "—"}</span>
             <span className="col-span-2 text-sm" aria-live="polite">{zone.left ? zone.left + " left" : "Sold out"}</span>
           </button>
         ))}
@@ -79,7 +83,7 @@ export function ZonePicker({ ticketId, plan, basePrice, limit }: {
             : "We’ll find the best available seats together."}
         </p>
         <div className="flex justify-between border-t border-white/20 pt-4">
-          <span>Subtotal</span><strong className="font-mono">{invalid ? "—" : "$" + (count * active.unit).toFixed(2)}</strong>
+          <span>Subtotal</span><strong className="font-mono">{formatCents(invalid || active.unit === null ? null : count * active.unit) ?? "—"}</strong>
         </div>
         <div role="alert" className="empty:hidden text-sm text-amber-200">
           {!active.left ? "Sold out." : overLimit ? "This quantity exceeds your GA buyer limit."

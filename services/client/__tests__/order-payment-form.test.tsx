@@ -33,7 +33,7 @@ describe("OrderPaymentForm", () => {
     const { container } = render(
       <OrderPaymentForm
         orderId="ord-1"
-        amount={25.5}
+        amount="$25.50"
         expiresAt="2099-12-31T23:59:59.000Z"
       />
     );
@@ -84,7 +84,7 @@ describe("OrderPaymentForm", () => {
     const { container } = render(
       <OrderPaymentForm
         orderId="ord-1"
-        amount={25.5}
+        amount="$25.50"
         expiresAt="2099-12-31T23:59:59.000Z"
       />
     );
@@ -145,7 +145,7 @@ describe("OrderPaymentForm", () => {
     render(
       <OrderPaymentForm
         orderId="ord-1"
-        amount={25.5}
+        amount="$25.50"
         expiresAt="2099-12-31T23:59:59.000Z"
       />
     );
@@ -218,7 +218,7 @@ describe("OrderPaymentForm", () => {
     render(
       <OrderPaymentForm
         orderId="ord-1"
-        amount={25.5}
+        amount="$25.50"
         expiresAt="2099-12-31T23:59:59.000Z"
       />
     );
@@ -265,7 +265,7 @@ describe("OrderPaymentForm", () => {
     render(
       <OrderPaymentForm
         orderId="ord-1"
-        amount={25.5}
+        amount="$25.50"
         expiresAt="2099-12-31T23:59:59.000Z"
         savedPaymentMethods={[
           {
@@ -366,7 +366,7 @@ describe("OrderPaymentForm", () => {
     render(
       <OrderPaymentForm
         orderId="ord-1"
-        amount={25.5}
+        amount="$25.50"
         expiresAt="2099-12-31T23:59:59.000Z"
       />
     );

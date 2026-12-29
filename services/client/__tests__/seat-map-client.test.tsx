@@ -23,10 +23,13 @@ const data = { seatingPlan: { sections: [
 
 vi.mock("next/headers", () => ({ cookies: async () => ({ get: () => ({ value: "buyer" }) }) }));
 vi.mock("@/lib/graphql/execute", () => ({
-  executeQuery: async () => ({ ticket: { id: "ticket", title: "Show", priceDecimal: "20", seatingPlan: { id: "plan" } } }),
+  executeQuery: async () => ({ ticket: { id: "ticket", title: "Show", priceDecimal: basePrice.value, seatingPlan: { id: "plan" } } }),
 }));
-vi.mock("@/lib/api", () => ({ serverApi: async () => plan }));
-vi.mock("@/app/actions/venues", () => ({ fetchPriceTiers: async () => [] }));
+const basePrice = vi.hoisted(() => ({ value: "20" }));
+const tiers = vi.hoisted(() => ({ value: [] as { id: string; price: string }[] }));
+const readPlan = vi.hoisted(() => vi.fn());
+vi.mock("@/lib/api", async () => ({ ...(await vi.importActual<object>("@/lib/api")), serverApi: readPlan }));
+vi.mock("@/app/actions/venues", () => ({ fetchPriceTiers: async () => tiers.value }));
 vi.mock("@/app/_lib/urql-client", () => ({ UrqlProvider: ({ children }: React.PropsWithChildren) => children }));
 vi.mock("urql", () => ({
   useQuery: () => [{ data }, vi.fn()],
@@ -44,6 +47,9 @@ const buttons = () => within(screen.getByRole("grid")).getAllByRole("button");
 beforeEach(() => {
   vi.clearAllMocks();
   plan.assignmentMode = "manual";
+  readPlan.mockImplementation(async () => plan);
+  basePrice.value = "20";
+  tiers.value = [];
   hold.mockImplementation(async ({ seatIds }) => ({ data: { holdSeats: { held: seatIds } } }));
   manual.mockResolvedValue({});
   auto.mockResolvedValue({});
@@ -158,4 +164,34 @@ it("groups custom and blank labels by stored row before letter rows", async () =
   } finally {
     section.seats = original;
   }
+});
+
+type Priced = { price?: string; priceTierId?: string };
+it.each<[string, Priced, Priced, string, string]>([
+  // Event price, prices of Floor and Box, then the total of two Floor seats and of those with a Box seat.
+  ["1.005", {}, { price: "24.755" }, "$2.02", "$26.78"],
+  ["0", { price: "10.075" }, { priceTierId: "vip" }, "$20.16", "$45.15"],
+  ["-5.00", { price: "10.00" }, {}, "$20.00", "—"],
+  ["20", { price: "-5.00" }, {}, "—", "—"],
+  ["20", { priceTierId: "gone" }, {}, "—", "—"],
+])("adds up seats at the amount an order records (event price %s)", async (price, floorPrice, boxPrice, floorTotal, total) => {
+  basePrice.value = price;
+  tiers.value = [{ id: "vip", price: "24.985" }];
+  readPlan.mockResolvedValue({ ...plan, sections: [{ ...sections[0], ...floorPrice }, { ...sections[1], ...boxPrice }] });
+  await openMap();
+  fireEvent.click(buttons()[0]);
+  fireEvent.click(buttons()[1]);
+  const sum = () => [...document.querySelectorAll(".font-mono")].map(node => node.textContent);
+  await waitFor(() => expect(sum()).toContain(floorTotal));
+  fireEvent.click(screen.getByRole("button", { name: /Box/ }));
+  fireEvent.click(buttons()[0]);
+  await waitFor(() => expect(sum()).toContain(total));
+  expect(document.body).not.toHaveTextContent(/\$-|NaN/);
+});
+
+it.each([[null], [{}], [[]], ["<html>"]])("does not call sales paused on an answer that is no plan: %j", async (answer) => {
+  readPlan.mockResolvedValue(answer);
+  await openMap();
+  expect(screen.getByText("Seating plan unavailable")).toBeInTheDocument();
+  expect(document.body).not.toHaveTextContent(/not active|paused/);
 });

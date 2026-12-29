@@ -109,6 +109,8 @@ export default async function SeatsPage({ params }: Props) {
   let plan: SeatingPlan;
   try {
     plan = await serverApi<SeatingPlan>(`/api/seating-plans/${planId}`);
+    // Without a state nobody knows whether it sells, so that is no answer either.
+    if (!plan?.status) throw new Error("Unreadable seating plan");
   } catch {
     // Plan not found or venue-service unavailable — surface a graceful error.
     return (

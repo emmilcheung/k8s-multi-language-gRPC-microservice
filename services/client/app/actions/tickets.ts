@@ -19,6 +19,7 @@ import {
 import { z } from "zod";
 import { cursorKind, matchesDate, type BrowseChecks } from "@/lib/catalog-filter";
 import { listingOffer } from "@/lib/listing-price";
+import { toCents } from "@/lib/money";
 import { withTimeLimit } from "@/lib/time-limit";
 import type { ListedTicket, Ticket } from "@/lib/types";
 import { createSeatingPlanForTicket } from "./venues";
@@ -67,20 +68,26 @@ const listingPlan = z.object({
 });
 
 const seatCounts = z.object({ counts: z.object({ available: z.number().int().nonnegative() }) });
+const noSuchPlan = z.object({ error: z.literal("seating plan not found") });
 
-/** Reads a plan resource. Null means venue-service answered that there is no such plan. */
+/**
+ * Reads a plan resource. Null means venue-service answered that there is no such
+ * plan. Any other 404, such as a gateway without a route, says nothing about it.
+ */
 async function readPlan(path: string, signal: AbortSignal): Promise<unknown> {
   const res = await fetch(`${base()}/api/seating-plans/${path}`, { cache: "no-store", signal });
-  if (res.status === 404) return null;
+  if (res.status === 404 && noSuchPlan.safeParse(await res.json()).success) return null;
   if (!res.ok) throw new Error(`Plan read failed: ${res.status}`);
-  return res.json();
+  const body: unknown = await res.json();
+  if (body === null) throw new Error("Plan read returned nothing");
+  return body;
 }
 
 /**
  * The ticket at its live price, or null when it is clearly not for sale.
  * Throws when there is no answer, or none that can be read.
  */
-async function availablePlanTicket(ticket: Ticket, planId: string, signal: AbortSignal): Promise<Ticket | null> {
+async function availablePlanTicket(ticket: Ticket, planId: string, signal: AbortSignal): Promise<ListedTicket | null> {
   const body = await readPlan(planId, signal);
   if (body === null || planState.parse(body).status !== "active") return null;
 
@@ -88,12 +95,14 @@ async function availablePlanTicket(ticket: Ticket, planId: string, signal: Abort
   if (plan.pricingMode === "section" || plan.sections.some(s => s.type === "ga" || s.price != null)) {
     const balances = await executeQuery(ZoneBalancesDocument, { id: planId }, { signal });
     const offer = listingOffer(balances.seatingPlan, ticket.price);
-    return offer ? { ...ticket, ...offer } : null;
+    return offer && { ...ticket, ...offer };
   }
 
   const seats = await readPlan(`${planId}/availability`, signal);
   if (seats === null) return null;
-  return seatCounts.parse(seats).counts.available > 0 ? ticket : null;
+  const { available } = seatCounts.parse(seats).counts;
+  const offer = listingOffer({ status: "ACTIVE", sections: [{ availableSeats: available, price: null }] }, ticket.price);
+  return offer && { ...ticket, ...offer };
 }
 
 /** The stored price and stock may be wrong for this event, so neither is passed on. */
@@ -160,12 +169,12 @@ export async function fetchTicketPageViaGraphQL(after: string | null, filter?: T
   const ordering = after ? cursorKind(after, filter?.sort) : null;
   if (after && (!ordering || (ordering !== "mongo" && !filter?.search))) return failedPage;
   const now = new Date();
-  const priced = (t: ListedTicket) => {
-    const price = Number(t.price);
-    return (filter?.minPrice == null || price >= filter.minPrice)
-      && (filter?.maxPrice == null || price <= filter.maxPrice)
-      && (!checks.bands?.length || checks.bands.some(([lo, hi]) => price >= lo && (hi == null || price <= hi)));
-  };
+  // Compares the amount on the card, so a limit never contradicts what is shown.
+  const inCents = (limit: number) => Math.round(limit * 1e6) / 1e4;
+  const within = (cents: number, low?: number | null, high?: number | null) =>
+    (low == null || cents >= inCents(low)) && (high == null || cents <= inCents(high));
+  const priced = (cents: number) => within(cents, filter?.minPrice, filter?.maxPrice)
+    && (!checks.bands?.length || checks.bands.some(([low, high]) => within(cents, low, high)));
 
   const priceFiltered = filter?.minPrice != null || filter?.maxPrice != null || Boolean(checks.bands?.length);
 
@@ -230,15 +239,16 @@ export async function fetchTicketPageViaGraphQL(after: string | null, filter?: T
           }
           pending.push(lookup(ticket, ticket.seatingPlanId));
         } else {
-          pending.push(ticket);
+          pending.push(toCents(ticket.price) === null ? { ...ticket, price: null } : ticket);
         }
       }
       const checked = await Promise.all(pending);
       for (const ticket of checked) {
+        const cents = toCents(ticket?.price);
         // Without a price nobody can say that the event matches the filter.
-        if (ticket?.price === null && priceFiltered) {
+        if (ticket && cents === null && priceFiltered) {
           unchecked = true;
-        } else if (ticket && (ticket.price === null || priced(ticket))) {
+        } else if (ticket && (cents === null || priced(cents))) {
           if (tickets.length === PAGE_SIZE) return continuation(true);
           tickets.push(ticket);
         }

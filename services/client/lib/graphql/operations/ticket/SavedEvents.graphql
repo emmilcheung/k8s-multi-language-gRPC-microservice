@@ -6,6 +6,7 @@ query SavedEvents($first: Int, $after: String) {
         id
         title
         priceDecimal
+        available
         savedByMe
         seatingPlan {
           id

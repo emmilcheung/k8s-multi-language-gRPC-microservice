@@ -2,6 +2,8 @@
 
 import { Badge } from "@/components/ui/badge";
 import { CalendarDays, MapPin } from "lucide-react";
+import { saleState } from "@/lib/listing-price";
+import { formatPrice } from "@/lib/money";
 import type { EventTicket } from "@/lib/types";
 
 interface QuickFactsProps {
@@ -22,7 +24,9 @@ export function QuickFacts({ ticket, gaRemaining, startingPrice, paused }: Quick
     : "—";
 
   const venueStr = ticket.event?.venueName ?? "TBA";
-  const unread = ticket.price === null && ticket.available === undefined;
+  const price = formatPrice(ticket.price);
+  const status = saleState(ticket.available, paused);
+  const onSale = status === "On sale";
 
   return (
     <div className="border-y border-line py-4 grid grid-cols-2 sm:grid-cols-4 gap-4">
@@ -51,13 +55,16 @@ export function QuickFacts({ ticket, gaRemaining, startingPrice, paused }: Quick
       {/* Price */}
       <div className="flex flex-col gap-2">
         <div className="text-xs text-mute uppercase tracking-wider font-medium">
-          {startingPrice && ticket.price !== null ? "From" : "Price"}
+          {startingPrice && price !== null ? "From" : "Price"}
         </div>
-        {ticket.price === null ? (
-          <span className="text-sm text-mute">{unread ? "Price unavailable right now" : "—"}</span>
+        {price === null ? (
+          <span className="text-sm text-mute">
+            {/* Without a sale there may be no price to tell, which is no fault. */}
+            {status === null || onSale ? "Price unavailable right now" : "—"}
+          </span>
         ) : (
           <span className="text-sm font-semibold text-ink font-mono tabular-nums">
-            ${parseFloat(ticket.price).toFixed(2)}
+            {price}
           </span>
         )}
       </div>
@@ -67,16 +74,14 @@ export function QuickFacts({ ticket, gaRemaining, startingPrice, paused }: Quick
         <div className="text-xs text-mute uppercase tracking-wider font-medium">
           Status
         </div>
-        {unread ? (
+        {status === null ? (
           <span className="text-sm text-mute">See the seat map</span>
         ) : gaRemaining != null ? (
           <span className="text-sm font-semibold text-ink font-mono tabular-nums">
             {gaRemaining} left
           </span>
         ) : (
-          <Badge tone={(ticket.available ?? 0) > 0 ? "ok" : "bad"}>
-            {paused ? "Sales paused" : (ticket.available ?? 0) > 0 ? "On sale" : "Sold out"}
-          </Badge>
+          <Badge tone={onSale ? "ok" : "bad"}>{status}</Badge>
         )}
       </div>
     </div>

@@ -137,7 +137,29 @@ it.each([
   }
 });
 
+// Bodies that say nothing about the plan, whichever read they answer.
+const noAnswer: Record<string, () => unknown> = {
+  "null": () => Response.json(null),
+  "an empty object": () => Response.json({}),
+  "a list": () => Response.json([]),
+  "no body": () => new Response(""),
+  "a page of HTML": () => new Response("<html></html>"),
+  "a gateway without the route": () => Response.json({ message: "no Route matched with those values" }, { status: 404 }),
+  "a 404 without a body": () => new Response("", { status: 404 }),
+  "a 404 with null": () => Response.json(null, { status: 404 }),
+  "another service's 404": () => Response.json({ error: "not found" }, { status: 404 }),
+  "a refusal": () => Response.json({ error: "seating plan not found" }, { status: 403 }),
+};
+
 const failures: Record<string, [plan: string, read: string, answer: () => unknown]> = {
+  ...Object.fromEntries(Object.entries(noAnswer).flatMap(([name, answer]) => [
+    [`plan read with ${name}`, ["seated", "plan", answer]],
+    [`seat count with ${name}`, ["seated", "availability", answer]],
+  ])),
+  "zone answer of null": ["zoned", "balances", () => null],
+  "plan without zones": ["zoned", "balances", () => ({ seatingPlan: { status: "ACTIVE", sections: [] } })],
+  "plan with zones of null": ["zoned", "balances", () => ({ seatingPlan: { status: "ACTIVE", sections: null } })],
+  "empty plan": ["zoned", "balances", () => ({ seatingPlan: {} })],
   "refused connection": ["seated", "plan", () => Promise.reject(new TypeError("fetch failed"))],
   "server error": ["seated", "plan", () => new Response("", { status: 500 })],
   "rate limit": ["seated", "plan", () => new Response("", { status: 429 })],
@@ -173,7 +195,7 @@ const refusals: Record<string, [plan: string, read: string, answer: () => unknow
   "a plan paused between the two reads": ["zoned", "balances", () => ({ seatingPlan: { status: "ARCHIVED", sections: [{ availableSeats: 3, price: "15.00" }] } })],
   "no such plan": ["seated", "plan", () => Response.json({ error: "seating plan not found" }, { status: 404 })],
   "a plan removed between the two reads": ["zoned", "balances", () => ({ seatingPlan: null })],
-  "a plan removed before its seats were counted": ["seated", "availability", () => new Response("", { status: 404 })],
+  "a plan removed before its seats were counted": ["seated", "availability", () => Response.json({ error: "seating plan not found" }, { status: 404 })],
 };
 
 it.each(Object.keys(refusals))("hides an event after a clear answer: %s", async name => {

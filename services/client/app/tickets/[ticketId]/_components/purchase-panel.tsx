@@ -9,6 +9,8 @@ import { MobileActionBar } from "@/components/mobile-action-bar";
 import { PurchaseButton } from "@/components/purchase-button";
 import { EventCountdown } from "./event-countdown";
 import { Check, MapPin } from "lucide-react";
+import { saleState } from "@/lib/listing-price";
+import { formatPrice } from "@/lib/money";
 import type { EventTicket } from "@/lib/types";
 
 interface PurchasePanelProps {
@@ -34,10 +36,9 @@ export function PurchasePanel({
   purchaseGate,
 }: PurchasePanelProps) {
 
-  const price = ticket.price === null ? null : `$${parseFloat(ticket.price).toFixed(2)}`;
-  const unread = price === null && ticket.available === undefined;
-  const status = paused ? "Sales paused" : (ticket.available ?? 0) > 0 ? "On sale" : "Sold out";
-  const noPrice = unread ? "Price unavailable right now" : status;
+  const price = formatPrice(ticket.price);
+  const status = saleState(ticket.available, paused);
+  const noPrice = status === null || status === "On sale" ? "Price unavailable right now" : status;
   const renderPrimaryAction = (compact = false) => {
     if (purchaseGate) {
       if (purchaseGate.label === "Already Reserved") {
@@ -100,7 +101,7 @@ export function PurchasePanel({
           {/* Ticket type badges */}
           <div className="flex flex-wrap gap-2">
             <Badge tone="accent">{ticket.ticketType ?? "General"}</Badge>
-            {!unread && <Badge tone="neutral" dot>{status}</Badge>}
+            {status && <Badge tone="neutral" dot>{status}</Badge>}
             {isSeated && !zoned && (
               <Badge tone="accent">
                 <MapPin className="mr-1 h-3 w-3" />

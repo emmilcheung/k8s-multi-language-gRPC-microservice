@@ -2,7 +2,7 @@ import { cookies } from "next/headers";
 import { redirect } from "next/navigation";
 import { OrdersPageDocument, TicketDetailDocument, SavedEventsDocument, ZoneBalancesDocument } from "@/lib/graphql/generated";
 import { executeQuery } from "@/lib/graphql/execute";
-import { eventOffer } from "@/lib/listing-price";
+import { eventOffer, saleState } from "@/lib/listing-price";
 import { coerceOrderStatus } from "@/lib/order-status";
 import { withTimeLimit } from "@/lib/time-limit";
 import { OrdersOverview, type OrdersOverviewOrder, type SavedEventItem } from "@/components/orders/orders-overview";
@@ -41,6 +41,7 @@ async function getOrders(cookieHeader: string): Promise<OrdersOverviewOrder[]> {
         },
         // What the seats cost. The price above is only a placeholder when they have their own.
         seats: order.seats,
+        total: order.total,
         event: ticketDetail?.event
           ? {
               title: ticketDetail.event.title,
@@ -60,16 +61,16 @@ async function getOrders(cookieHeader: string): Promise<OrdersOverviewOrder[]> {
 
 const PLAN_LOOKUP_MS = 2_500;
 
-/** The price as on the event's page, or null when there is none to show or it could not be read. */
-async function savedPrice(cookie: string, storedPrice: string, planId?: string) {
-  if (!planId) return { priceDecimal: storedPrice };
+/** Price and state as on the event's page. Either is null when it could not be read. */
+async function savedOffer(cookie: string, storedPrice: string, stock?: number, planId?: string) {
+  if (!planId) return { priceDecimal: storedPrice, status: saleState(stock) };
   try {
     const { seatingPlan } = await withTimeLimit(PLAN_LOOKUP_MS, signal =>
       executeQuery(ZoneBalancesDocument, { id: planId }, { cookie, signal }));
-    const { price, varies } = eventOffer(seatingPlan, storedPrice);
-    return { priceDecimal: price, startingPrice: varies };
+    const { price, varies, available, paused } = eventOffer(seatingPlan, storedPrice);
+    return { priceDecimal: price, startingPrice: varies, status: saleState(available, paused) };
   } catch {
-    return { priceDecimal: null };
+    return { priceDecimal: null, status: null };
   }
 }
 
@@ -79,7 +80,7 @@ async function getSavedEvents(cookieHeader: string): Promise<SavedEventItem[]> {
     return await Promise.all(data.savedEvents.edges.map(async (edge) => ({
       id: edge.node.id,
       title: edge.node.event?.title || edge.node.title,
-      ...(await savedPrice(cookieHeader, edge.node.priceDecimal, edge.node.seatingPlan?.id)),
+      ...(await savedOffer(cookieHeader, edge.node.priceDecimal, edge.node.available, edge.node.seatingPlan?.id)),
       startsAt: edge.node.event?.startsAt,
       imageUrl: edge.node.event?.imageUrl ?? undefined,
       venueName: edge.node.event?.venueName ?? undefined,

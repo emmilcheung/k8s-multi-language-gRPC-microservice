@@ -14,14 +14,14 @@ export async function generateStaticParams(): Promise<{ ticketId: string }[]> {
 
 import { notFound } from "next/navigation";
 import Link from "next/link";
-import { ApiError } from "@/lib/api-error";
 import { executePublicQuery } from "@/lib/graphql/execute-public";
 import {
   TicketDetailPublicDocument,
   ZoneBalancesDocument,
   TicketsBrowseDocument,
 } from "@/lib/graphql/generated";
-import { eventOffer, listingOffer } from "@/lib/listing-price";
+import { eventOffer, listingOffer, zoneCents } from "@/lib/listing-price";
+import { formatCents, formatPrice, toCents } from "@/lib/money";
 import { withTimeLimit } from "@/lib/time-limit";
 import type { EventTicket, Ticket } from "@/lib/types";
 import { buttonVariants } from "@/components/ui/button-variants";
@@ -54,9 +54,10 @@ function coarseAvailability(remaining: number | null): Availability {
 async function getTicket(ticketId: string): Promise<Ticket> {
   const data = await executePublicQuery(TicketDetailPublicDocument, { id: ticketId });
 
-  if (!data.ticket) {
-    notFound();
-  }
+  // Only an explicit null says that there is no such event. Everything else that
+  // is not an event must not turn a page that exists into "not found".
+  if (data.ticket === null) notFound();
+  if (!data.ticket) throw new Error("Missing event answer");
 
   const gql = data.ticket;
 
@@ -93,7 +94,8 @@ const LOOKUP_MS = 2_500;
 const RELATED_MS = 5_000;
 const RELATED_EVENTS = 3;
 const RELATED_CANDIDATES = 20;
-const RELATED_CONCURRENCY = 5;
+/** Lookups at the same time. Two rounds cover all candidates also when none answers. */
+const RELATED_CONCURRENCY = 10;
 
 /**
  * Null means that there is no such plan. Throws when there is no answer in
@@ -106,7 +108,10 @@ async function getPlan(id: string, ms = LOOKUP_MS) {
   return seatingPlan;
 }
 
-/** Up to three other events that can be bought. The price is null when it could not be read. */
+/**
+ * Up to three other events that can be bought. The ones that could not be read
+ * only fill places left over. The price is null when there is none to show.
+ */
 async function getRelatedEvents(ticketId: string) {
   const deadline = Date.now() + RELATED_MS;
   const data = await withTimeLimit(RELATED_MS, () =>
@@ -117,23 +122,25 @@ async function getRelatedEvents(ticketId: string) {
     .slice(0, RELATED_CANDIDATES);
 
   type Related = Pick<(typeof candidates)[number], "id" | "title" | "event"> & { price: string | null };
-  const related: Related[] = [];
-  for (let i = 0; i < candidates.length && related.length < RELATED_EVENTS; i += RELATED_CONCURRENCY) {
-    const offers = await Promise.all(candidates.slice(i, i + RELATED_CONCURRENCY).map(
-      async ({ id, title, event, seatingPlan, priceDecimal }): Promise<Related | null> => {
-        if (!seatingPlan) return { id, title, event, price: priceDecimal };
+  const onSale: Related[] = [];
+  const unread: Related[] = [];
+  for (let i = 0; i < candidates.length && onSale.length < RELATED_EVENTS; i += RELATED_CONCURRENCY) {
+    const rounds = Math.ceil((candidates.length - i) / RELATED_CONCURRENCY);
+    const ms = Math.min(LOOKUP_MS, (deadline - Date.now()) / rounds);
+    const answers = await Promise.all(candidates.slice(i, i + RELATED_CONCURRENCY).map(
+      async ({ id, title, event, available, seatingPlan, priceDecimal }) => {
+        const item: Related = { id, title, event, price: null };
+        if (!seatingPlan) return { list: available > 0 ? onSale : unread, item: { ...item, price: priceDecimal } };
         try {
-          const left = Math.min(LOOKUP_MS, deadline - Date.now());
-          if (left <= 0) return { id, title, event, price: null };
-          const offer = listingOffer(await getPlan(seatingPlan.id, left), priceDecimal);
-          return offer && { id, title, event, price: offer.price };
+          const offer = listingOffer(await getPlan(seatingPlan.id, ms), priceDecimal);
+          return offer && { list: onSale, item: { ...item, price: offer.price } };
         } catch {
-          return { id, title, event, price: null };
+          return { list: unread, item };
         }
       }));
-    related.push(...offers.filter(item => item !== null));
+    for (const answer of answers) answer?.list.push(answer.item);
   }
-  return related.slice(0, RELATED_EVENTS);
+  return [...onSale, ...unread].slice(0, RELATED_EVENTS);
 }
 
 export async function generateMetadata() {
@@ -143,26 +150,21 @@ export async function generateMetadata() {
 export default async function TicketDetailPage({ params }: Props) {
   const { ticketId } = await params;
 
-  let stored: Ticket;
-  try {
-    stored = await getTicket(ticketId);
-  } catch (error) {
-    if (!(error instanceof ApiError) || error.status !== 404) {
-      throw error;
-    }
-    notFound();
-  }
+  const stored = await getTicket(ticketId);
+  // Both at the same time, so that one does not add to the wait for the other.
+  const ownPlan = stored.seatingPlanId ? getPlan(stored.seatingPlanId) : null;
+  const related = getRelatedEvents(stored.id).catch(() => []);
 
-  let ticket: EventTicket = stored;
+  let ticket: EventTicket = toCents(stored.price) === null ? { ...stored, price: null } : stored;
   const isSeated = Boolean(stored.seatingPlanId);
   // Events with a plan store zero quota and may have a zero base price. Only
   // the plan knows the actual supply and the prices shown at checkout.
   const basePrice = stored.price;
   let offer: ReturnType<typeof eventOffer> | null = null;
   let zones: NonNullable<Awaited<ReturnType<typeof getPlan>>>["sections"] | null = null;
-  if (stored.seatingPlanId) {
+  if (ownPlan) {
     try {
-      const plan = await getPlan(stored.seatingPlanId);
+      const plan = await ownPlan;
       offer = eventOffer(plan, basePrice);
       if (plan?.assignmentMode === "AUTO" && plan.sections.some(s => s.type === "GA")) zones = plan.sections;
     } catch {
@@ -185,7 +187,7 @@ export default async function TicketDetailPage({ params }: Props) {
     ? Math.min(ticket.maxPerUser ?? ticket.quota, Math.min(ticket.quota, 10))
     : 1;
 
-  const relatedEvents = await getRelatedEvents(ticket.id).catch(() => []);
+  const relatedEvents = await related;
 
   // GA availability: compute coarse bucket from quota counters. A plan without
   // GA zones is on sale or sold out; its seats page handles the rest.
@@ -209,6 +211,13 @@ export default async function TicketDetailPage({ params }: Props) {
           message: "This ticket is sold out.",
         }
       : null;
+
+  // A zone that sells nothing may still have the zero stored for events priced in the plan.
+  const zonePrice = (zone: NonNullable<typeof zones>[number]) => {
+    const cents = zoneCents(zone.price, basePrice);
+    const selling = !paused && zone.availableSeats > 0;
+    return formatCents(cents === 0 && !selling ? null : cents) ?? "—";
+  };
 
   const availabilityLabel = paused ? "Sales paused" :
     availability === "sold_out"
@@ -327,7 +336,7 @@ export default async function TicketDetailPage({ params }: Props) {
                 {zones.map(zone => (
                   <div key={zone.id} className="flex items-center justify-between gap-3 border-b border-line pb-3">
                     <span className="min-w-0 break-words">{zone.name} · {zone.type === "GA" ? "GA" : "Seated"}</span>
-                    <span className="shrink-0 font-mono">${Number(zone.price ?? basePrice).toFixed(2)}</span>
+                    <span className="shrink-0 font-mono">{zonePrice(zone)}</span>
                   </div>
                 ))}
                 <Link href={`/tickets/${ticketId}/seats`} className={buttonVariants()}>Choose a zone</Link>
@@ -370,7 +379,7 @@ export default async function TicketDetailPage({ params }: Props) {
                       {ticket.ticketType ?? "General Admission"}
                     </span>
                     <span className="text-sm font-semibold font-mono tabular-nums text-ink">
-                      ${Number(ticket.price).toFixed(2)}
+                      {formatPrice(ticket.price) ?? "—"}
                     </span>
                   </div>
                   <div className="flex items-center justify-between">
@@ -417,7 +426,7 @@ export default async function TicketDetailPage({ params }: Props) {
                       title={item.event?.title || item.title}
                       venue={item.event?.venueName || "Venue TBA"}
                       date={date}
-                      priceFromCents={item.price === null ? null : Math.round(Number(item.price) * 100)}
+                      priceFromCents={toCents(item.price)}
                       href={`/tickets/${item.id}`}
                     />
                   );

@@ -25,6 +25,7 @@ import {
   X,
   RefreshCw,
 } from "lucide-react";
+import { formatCents, toCents } from "@/lib/money";
 import { cn } from "@/lib/utils";
 import type { SeatingPlan, SeatStatus, Section, PriceTier } from "@/lib/types";
 import {
@@ -264,33 +265,31 @@ export function SeatMapClient({ ticketId, planId, plan, basePrice, priceTiers = 
     return seat ? seatName(seat.label, seat.sectionName) : "Seat unavailable";
   };
 
-  // Build sectionId → price string map from price tiers.
-  const sectionPriceMap = useMemo<Record<string, string>>(() => {
-    const map: Record<string, string> = {};
+  // Each section's own price in cents, from the section or its price tier. Null
+  // when it has one that cannot be shown: the event price would be wrong then.
+  const sectionCents = useMemo(() => {
+    const map = new Map<string | undefined, number | null>();
     for (const section of sections) {
-      if (section.price != null) map[section.id] = section.price;
+      if (section.price != null) map.set(section.id, toCents(section.price));
       else if (section.priceTierId) {
-        const tier = priceTiers.find((t) => t.id === section.priceTierId);
-        if (tier) map[section.id] = tier.price;
+        map.set(section.id, toCents(priceTiers.find((t) => t.id === section.priceTierId)?.price));
       }
     }
     return map;
   }, [sections, priceTiers]);
 
-  /** Price for a single seat in the active section (falls back to basePrice). */
-  const activeSectionPrice = activeSection
-    ? parseFloat(sectionPriceMap[activeSection.id] ?? basePrice)
-    : parseFloat(basePrice);
+  /** Price of one seat in a section; sections without their own sell at the event price. */
+  const seatCents = (sectionId?: string) =>
+    sectionCents.has(sectionId) ? sectionCents.get(sectionId)! : toCents(basePrice);
+  const activeCents = seatCents(activeSection?.id);
+  const autoTotal = formatCents(activeCents === null ? null : autoQuantity * activeCents) ?? "—";
 
   const selectedArray = [...selectedIds];
-  // Total price: per-seat price from its section (look up sectionId via seat map).
-  const totalPrice = selectedArray.reduce((sum, seatId) => {
-    const sectionId = seatMap[seatId]?.sectionId;
-    const price = sectionId
-      ? parseFloat(sectionPriceMap[sectionId] ?? basePrice)
-      : parseFloat(basePrice);
-    return sum + price;
-  }, 0);
+  // Per-seat price from its section (look up sectionId via seat map).
+  const seatTotal = formatCents(selectedArray.reduce<number | null>((sum, seatId) => {
+    const cents = seatCents(seatMap[seatId]?.sectionId);
+    return sum === null || cents === null ? null : sum + cents;
+  }, 0)) ?? "—";
 
   // The sidebar's error is off screen on small screens, so the bar repeats it.
   const barError = isAutoAssignMode ? autoState?.error : manualState?.error;
@@ -304,8 +303,8 @@ export function SeatMapClient({ ticketId, planId, plan, basePrice, priceTiers = 
         <div className="flex gap-2 flex-wrap">
           {sections.map((sec, idx) => {
             const isActive = idx === activeSectionIdx;
-            const price = sectionPriceMap[sec.id];
-            const label = `${sec.name} • ${sec.type.toUpperCase()}${price ? ` • $${parseFloat(price).toFixed(2)}` : ""}`;
+            const price = formatCents(sectionCents.get(sec.id) ?? null);
+            const label = `${sec.name} • ${sec.type.toUpperCase()}${price ? ` • ${price}` : ""}`;
             return (
               <button
                 key={sec.id}
@@ -517,7 +516,7 @@ export function SeatMapClient({ ticketId, planId, plan, basePrice, priceTiers = 
                     <div className="flex justify-between text-sm">
                       <span className="text-mute">Estimated total</span>
                       <span className="font-mono tabular-nums font-semibold text-ink">
-                        ${(autoQuantity * activeSectionPrice).toFixed(2)}
+                        {autoTotal}
                       </span>
                     </div>
 
@@ -624,7 +623,7 @@ export function SeatMapClient({ ticketId, planId, plan, basePrice, priceTiers = 
                       <div className="flex justify-between text-sm">
                         <span className="text-mute">Total</span>
                         <span className="font-mono tabular-nums font-semibold text-ink">
-                          ${totalPrice.toFixed(2)}
+                          {seatTotal}
                         </span>
                       </div>
                     </>
@@ -733,7 +732,7 @@ export function SeatMapClient({ ticketId, planId, plan, basePrice, priceTiers = 
               <div className="min-w-0 flex-1">
                 <p className="text-[11px] uppercase tracking-wider text-mute">Auto-assign</p>
                 <p className="text-sm text-ink">
-                  {autoQuantity} seat{autoQuantity > 1 ? "s" : ""} · ${(autoQuantity * activeSectionPrice).toFixed(2)}
+                  {autoQuantity} seat{autoQuantity > 1 ? "s" : ""} · {autoTotal}
                 </p>
               </div>
               <form action={autoFormAction}>
@@ -749,7 +748,7 @@ export function SeatMapClient({ ticketId, planId, plan, basePrice, priceTiers = 
               <div className="min-w-0 flex-1">
                 <p className="text-[11px] uppercase tracking-wider text-mute">Selected</p>
                 <p className="text-sm text-ink">
-                  {selectedArray.length} seat{selectedArray.length === 1 ? "" : "s"} · ${totalPrice.toFixed(2)}
+                  {selectedArray.length} seat{selectedArray.length === 1 ? "" : "s"} · {seatTotal}
                 </p>
               </div>
               <form action={manualFormAction}>
