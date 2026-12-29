@@ -13,6 +13,8 @@ import com.ticketing.orders.entity.OrderType;
 import com.ticketing.orders.entity.OutboxMessage;
 import com.ticketing.orders.event.OrderCancelledEvent;
 import com.ticketing.orders.event.OrderCompletedEvent;
+import com.ticketing.orders.event.OrderRefundedEvent;
+import com.ticketing.orders.event.RefundCompleted;
 import com.ticketing.orders.event.OrderUnfulfillableEvent;
 import com.ticketing.orders.exception.BadRequestException;
 import com.ticketing.orders.exception.ConflictException;
@@ -594,7 +596,7 @@ public class OrderService {
         if (!order.getUserId().equals(userId)) {
             return new RefundEligibilityResponse(order.getId(), false, "NOT_OWNER", 0, null);
         }
-        if (order.getStatus() != OrderStatus.COMPLETE) {
+        if (order.getStatus() != OrderStatus.COMPLETE || order.getRefundedAt() != null) {
             return new RefundEligibilityResponse(order.getId(), false, "WRONG_STATE", 0, null);
         }
 
@@ -663,6 +665,37 @@ public class OrderService {
                 log.info("Order moved to AWAITING_PAYMENT orderId={}", orderId);
             }
         });
+    }
+
+    /**
+     * Serialize with capture and expiry. A full refund proves capture even when its
+     * notification overtakes capture on Kafka. Settle any still-held reservation
+     * without issuing passes. A released reservation needs no further action here.
+     */
+    @Transactional
+    public void markRefunded(RefundCompleted refund) {
+        Order order = orderRepository.findByIdWithTicketForUpdate(refund.orderId())
+                .orElseThrow(() -> new IllegalArgumentException("Unknown refund order"));
+        if (!order.getUserId().equals(refund.userId())) {
+            throw new IllegalArgumentException("Refund owner mismatch");
+        }
+        if (order.getStatus() == OrderStatus.CANCELLED || order.getRefundedAt() != null) {
+            return;
+        }
+        if (order.getCapturedAmount() != null && order.getCapturedAmount() != refund.amount()) {
+            throw new IllegalArgumentException("Full refund amount mismatch");
+        }
+        if (order.isAwaitingPayment()) {
+            finalizeReservation(order);
+            order.setStatus(OrderStatus.COMPLETE);
+        }
+        order.setCapturedAmount(refund.amount());
+        order.setRefundedAt(refund.time());
+        orderRepository.save(order);
+
+        List<OrderSeat> seats = orderSeatRepository.findAllByOrderId(order.getId());
+        writeOutbox(OrderRefundedEvent.TOPIC, order.getId().toString(),
+                OrderRefundedEvent.from(order, seats, refund));
     }
 
     /**

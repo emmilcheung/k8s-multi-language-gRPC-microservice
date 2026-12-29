@@ -2,6 +2,7 @@ package com.ticketing.orders.kafka;
 
 import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.ObjectMapper;
+import com.ticketing.orders.event.RefundCompleted;
 import com.ticketing.orders.service.OrderService;
 import org.apache.kafka.clients.consumer.ConsumerRecord;
 import org.slf4j.Logger;
@@ -13,7 +14,7 @@ import org.springframework.stereotype.Component;
 import java.util.UUID;
 
 /**
- * Consumes payment-captured events from payment-service.
+ * Consumes capture and completed refund events from payment-service.
  *
  * When {@code payments.payment.captured} arrives this consumer marks the
  * corresponding order as COMPLETE via OrderService#markComplete.
@@ -34,6 +35,12 @@ public class PaymentEventConsumer {
     public PaymentEventConsumer(OrderService orderService, ObjectMapper objectMapper) {
         this.orderService = orderService;
         this.objectMapper = objectMapper;
+    }
+
+    @KafkaListener(topics = RefundCompleted.TOPIC, groupId = "order-service")
+    public void onRefundCompleted(ConsumerRecord<String, String> record, Acknowledgment ack) {
+        orderService.markRefunded(RefundCompleted.parse(objectMapper, record.value()));
+        ack.acknowledge();
     }
 
     @KafkaListener(

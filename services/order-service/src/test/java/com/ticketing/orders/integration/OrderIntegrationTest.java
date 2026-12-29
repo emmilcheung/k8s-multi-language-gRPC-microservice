@@ -4,6 +4,7 @@ import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.ObjectMapper;
 import com.ticketing.orders.entity.OrderStatus;
 import com.ticketing.orders.entity.OrderTicket;
+import com.ticketing.orders.event.RefundCompleted;
 import com.ticketing.orders.grpc.FinalizeReservationRequest;
 import com.ticketing.orders.grpc.FinalizeReservationResponse;
 import com.ticketing.orders.grpc.ReleaseReservationRequest;
@@ -630,6 +631,32 @@ class OrderIntegrationTest {
     // ── Kafka consumer integration ────────────────────────────────────────────
 
     @Test
+    void refundBeforeCaptureSurvivesAnOldWriterAndRedelivery() throws Exception {
+        UUID id = createOrderAndReturnId(ticketId, userId);
+        String event = """
+                {"type":"payments.refund.completed","source":"payment-service","time":"2026-01-02T00:00:00Z",
+                 "data":{"orderId":"%s","userId":"%s","paymentId":"%s","refundId":"%s","amount":2345}}
+                """.formatted(id, userId, UUID.randomUUID(), UUID.randomUUID());
+        String poison = event.replace(id.toString(), "invalid-" + id);
+        kafkaTemplate.send(RefundCompleted.TOPIC, 0, id.toString(), poison).get(10, TimeUnit.SECONDS);
+        kafkaTemplate.send(RefundCompleted.TOPIC, 0, id.toString(), event).get(10, TimeUnit.SECONDS);
+        assertDeadLettered(RefundCompleted.TOPIC, poison);
+        awaitCondition(() -> orderRepository.findById(id).orElseThrow().getRefundedAt() != null);
+
+        // V14 readers understand the status and their writes omit the new column.
+        assertThat(jdbcTemplate.queryForObject("SELECT status FROM orders WHERE id = ?", String.class, id))
+                .isEqualTo("COMPLETE");
+        jdbcTemplate.update("UPDATE orders SET status = 'COMPLETE', version = version + 1 WHERE id = ?", id);
+        orderService.markComplete(id, 2345);
+        orderService.markRefunded(RefundCompleted.parse(objectMapper, event));
+        assertThat(orderService.getOrder(id, userId).getStatus()).isEqualTo(OrderStatus.REFUNDED);
+        assertThat(orderService.getOrder(id, userId).getTotal()).isEqualTo("23.45");
+        assertThat(jdbcTemplate.queryForList(
+                "SELECT topic FROM outbox WHERE partition_key = ? AND topic <> 'orders.order.created'",
+                String.class, id.toString())).containsExactly("orders.order.refunded");
+    }
+
+    @Test
     void paymentCapturedEvent_marks_order_complete() throws Exception {
         UUID orderId = createOrderAndReturnId(ticketId, userId);
         orderService.markAwaitingPayment(orderId);
@@ -762,6 +789,14 @@ class OrderIntegrationTest {
         String topic = "expiration.order.expiration_complete";
         String poison = "{not-json " + UUID.randomUUID();
 
+        long start = System.currentTimeMillis();
+        publish(topic, poison);
+        assertDeadLettered(topic, poison);
+        // Exponential back-off (1s, 2s, 4s) means the record cannot be dead-lettered before the retries ran.
+        assertThat(System.currentTimeMillis() - start).isGreaterThanOrEqualTo(6_500L);
+    }
+
+    private void assertDeadLettered(String topic, String poison) throws Exception {
         java.util.Properties props = new java.util.Properties();
         props.put(org.apache.kafka.clients.consumer.ConsumerConfig.BOOTSTRAP_SERVERS_CONFIG,
                 kafka.getBootstrapServers());
@@ -772,8 +807,6 @@ class OrderIntegrationTest {
         props.put(org.apache.kafka.clients.consumer.ConsumerConfig.VALUE_DESERIALIZER_CLASS_CONFIG,
                 org.apache.kafka.common.serialization.StringDeserializer.class.getName());
 
-        long start = System.currentTimeMillis();
-        publish(topic, poison);
         // The .dlq topic is auto-created by this test broker when the first record is
         // dead-lettered, after the back-off (1s + 2s + 4s). Subscribing earlier races topic
         // creation. (Managed Kafka does not auto-create; DeadLetterRoutingIntegrationTest
@@ -796,8 +829,6 @@ class OrderIntegrationTest {
             assertThat(dead.headers().lastHeader("kafka_dlt-original-topic")).isNotNull();
             assertThat(dead.headers().lastHeader("kafka_dlt-exception-fqcn")).isNotNull();
         }
-        // Exponential back-off (1s, 2s, 4s) means the record cannot be dead-lettered before the retries ran.
-        assertThat(System.currentTimeMillis() - start).isGreaterThanOrEqualTo(6_500L);
     }
 
     // ── Helpers ───────────────────────────────────────────────────────────────

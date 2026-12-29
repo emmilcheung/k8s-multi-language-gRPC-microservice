@@ -11,6 +11,7 @@ import com.ticketing.orders.entity.OrderStatus;
 import com.ticketing.orders.entity.OrderTicket;
 import com.ticketing.orders.entity.OrderType;
 import com.ticketing.orders.entity.OutboxMessage;
+import com.ticketing.orders.event.RefundCompleted;
 import com.ticketing.orders.exception.BadRequestException;
 import com.ticketing.orders.exception.ConflictException;
 import com.ticketing.orders.exception.ForbiddenException;
@@ -618,6 +619,79 @@ class OrderServiceTest {
         ArgumentCaptor<OutboxMessage> captor = ArgumentCaptor.forClass(OutboxMessage.class);
         verify(outboxRepository, atLeastOnce()).save(captor.capture());
         return captor.getAllValues().stream().map(OutboxMessage::getTopic).toList();
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void fullRefundWinsInEitherOrderAndReplayDoesNotIssuePasses(boolean captureFirst) {
+        Order order = gaOrder(OrderStatus.CREATED);
+        lockReturns(order);
+        when(ticketServiceClient.finalizeReservation(eq(order.getReservationId()), anyString())).thenReturn(true);
+        when(orderRepository.findByIdWithTicket(orderId)).thenReturn(Optional.of(order));
+        RefundCompleted refund = new RefundCompleted(orderId, userId, UUID.randomUUID(),
+                UUID.randomUUID(), 2345, OffsetDateTime.now());
+        if (captureFirst) {
+            orderService.markComplete(orderId, 2345);
+        }
+        orderService.markRefunded(refund);
+        orderService.markComplete(orderId, 2345);
+        orderService.markRefunded(refund);
+        orderService.markRefunded(new RefundCompleted(orderId, userId, refund.paymentId(),
+                refund.refundId(), 2345, refund.time().plusDays(1)));
+
+        assertThat(order.getStatus()).isEqualTo(OrderStatus.COMPLETE);
+        assertThat(order.getRefundedAt()).isEqualTo(refund.time());
+        assertThat(order.isAwaitingPayment()).isFalse();
+        assertThat(OrderResponse.from(order).getStatus()).isEqualTo(OrderStatus.REFUNDED);
+        assertThat(OrderResponse.from(order).getTotal()).isEqualTo("23.45");
+        assertThat(orderService.refundEligibility(orderId, userId).eligible()).isFalse();
+        verify(ticketServiceClient).finalizeReservation(eq(order.getReservationId()), anyString());
+        if (captureFirst) {
+            assertThat(outboxTopics()).containsExactly("orders.order.completed", "orders.order.refunded");
+        } else {
+            assertThat(outboxTopics()).containsExactly("orders.order.refunded");
+        }
+    }
+
+    @Test
+    void refundIncludesTheReservationAndSeatsEvenWhenCaptureAmountWasMissing() {
+        Order order = seatedOrder(OrderStatus.COMPLETE);
+        lockReturns(order);
+        UUID seat = UUID.randomUUID();
+        when(orderSeatRepository.findAllByOrderId(order.getId())).thenReturn(List.of(
+                new OrderSeat(order.getId(), seat, UUID.randomUUID(), "A1", BigDecimal.TEN)));
+        orderService.markRefunded(new RefundCompleted(orderId, userId, UUID.randomUUID(),
+                UUID.randomUUID(), 2345, OffsetDateTime.now()));
+
+        ArgumentCaptor<OutboxMessage> captor = ArgumentCaptor.forClass(OutboxMessage.class);
+        verify(outboxRepository).save(captor.capture());
+        OutboxMessage message = captor.getValue();
+        assertThat(message.getPartitionKey()).isEqualTo(order.getId().toString());
+        var event = new ObjectMapper().readTree(message.getPayload());
+        assertThat(event.path("type").asText()).isEqualTo("orders.order.refunded");
+        var data = event.path("data");
+        assertThat(data.path("orderId").asText()).isEqualTo(order.getId().toString());
+        assertThat(data.path("ticketId").asText()).isEqualTo(ticketId.toString());
+        assertThat(data.path("reservationId").asText()).isEqualTo(order.getReservationId().toString());
+        assertThat(data.path("planId").asText()).isEqualTo(order.getPlanId().toString());
+        assertThat(data.path("seatIds").get(0).asText()).isEqualTo(seat.toString());
+        assertThat(data.path("quantity").asInt()).isEqualTo(2);
+        assertThat(order.getCapturedAmount()).isEqualTo(2345);
+    }
+
+    @Test
+    void cancelledOrdersKeepTheirReasonAndNeverAnnounceARefund() {
+        for (CancelReason reason : CancelReason.values()) {
+            Order order = gaOrder(OrderStatus.CANCELLED);
+            order.setCancelReason(reason);
+            lockReturns(order);
+            orderService.markRefunded(new RefundCompleted(orderId, userId, UUID.randomUUID(),
+                    UUID.randomUUID(), 2345, OffsetDateTime.now()));
+            assertThat(order.getStatus()).isEqualTo(OrderStatus.CANCELLED);
+            assertThat(order.getCancelReason()).isEqualTo(reason);
+            assertThat(order.getRefundedAt()).isNull();
+        }
+        verify(outboxRepository, never()).save(any());
     }
 
     @Test

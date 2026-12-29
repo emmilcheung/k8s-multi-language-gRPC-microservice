@@ -96,6 +96,12 @@ public class Order {
     @Column(name = "captured_amount")
     private Integer capturedAmount;
 
+    @Column(name = "refunded_at")
+    private OffsetDateTime refundedAt;
+
+    public OffsetDateTime getRefundedAt() { return refundedAt; }
+    public void setRefundedAt(OffsetDateTime refundedAt) { this.refundedAt = refundedAt; }
+
     @Version
     @Column(nullable = false)
     private int version;

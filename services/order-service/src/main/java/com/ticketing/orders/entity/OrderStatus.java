@@ -4,7 +4,7 @@ import com.fasterxml.jackson.annotation.JsonValue;
 
 /**
  * Valid status values for an order.
- * Maps 1-to-1 with the state machine states.
+ * REFUNDED is a response-only projection of COMPLETE with refunded_at set.
  *
  * <p>{@link JsonValue} serializes the enum as lowercase JSON strings
  * (e.g. {@code "created"}) so the client-side TypeScript types match.</p>
@@ -13,7 +13,8 @@ public enum OrderStatus {
     CREATED,
     AWAITING_PAYMENT,
     COMPLETE,
-    CANCELLED;
+    CANCELLED,
+    REFUNDED;
 
     /**
      * Serialise as lowercase snake_case for the REST API.

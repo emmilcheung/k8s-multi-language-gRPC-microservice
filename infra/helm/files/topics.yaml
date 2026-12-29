@@ -54,6 +54,13 @@ topics:
     retentionMs: 1209600000
     cleanupPolicy: delete
 
+  # Only completed refunds change the order. Keep refund events separate
+  # from cancellations, which release inventory immediately.
+  - name: orders.order.refunded
+    partitions: 6
+    retentionMs: 604800000
+    cleanupPolicy: delete
+
   # Read by ticket-service (6) to release held inventory.
   - name: orders.order.cancelled
     partitions: 6
@@ -104,9 +111,7 @@ topics:
     retentionMs: 1209600000
     cleanupPolicy: delete
 
-  # Produced by payment-service's outbox as a refund is requested and then
-  # completes or fails. No consumer group reads them yet, so they are sized low
-  # deliberately rather than speculatively.
+  # Only completed refunds are consumed by order-service.
   - name: payments.refund.requested
     partitions: 3
     retentionMs: 604800000
@@ -114,6 +119,10 @@ topics:
   - name: payments.refund.completed
     partitions: 3
     retentionMs: 604800000
+    cleanupPolicy: delete
+  - name: payments.refund.completed.dlq
+    partitions: 1
+    retentionMs: 1209600000
     cleanupPolicy: delete
   - name: payments.refund.failed
     partitions: 3
