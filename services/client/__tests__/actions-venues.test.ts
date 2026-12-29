@@ -30,6 +30,7 @@ import {
   deactivatePlan,
   saveLayout,
   createPriceTier,
+  fetchPriceTiers,
 } from "@/app/actions/venues";
 
 function venueForm(name: string, capacity: string, timezone: string): FormData {
@@ -231,4 +232,16 @@ describe("venue server actions", () => {
       expect(redirectMock).toHaveBeenCalledWith("/venues/venue-2/plans/plan-2");
     });
   });
+});
+
+describe("fetchPriceTiers", () => {
+  it.each([[{}], [{ priceTiers: null }], [{ priceTiers: "vip" }], [{ priceTiers: { id: "vip" } }], [null]])(
+    "gives no tiers for a reply of %j", async (reply) => {
+      vi.stubGlobal("fetch", vi.fn(async () => Response.json(reply)));
+      try {
+        await expect(fetchPriceTiers("plan")).resolves.toEqual([]);
+      } finally {
+        vi.unstubAllGlobals();
+      }
+    });
 });
