@@ -81,7 +81,8 @@ export function SeatMapClient({ ticketId, planId, plan, basePrice, priceTiers = 
     requestPolicy: "network-only",
   });
   const seatPlan = useMemo(() => seatChoice.safeParse(availData?.seatingPlan).data, [availData]);
-  const loadError = availError || (availData && !seatPlan) ? "Could not load seat availability. Please refresh." : null;
+  // `data: null` is an answer too; only `undefined` means that none has come.
+  const loadError = availError || (availData !== undefined && !seatPlan) ? "Could not load seat availability. Please refresh." : null;
 
   // Keep every section's labels so switching tabs never changes a selection.
   const seatMap = useMemo(() => {
@@ -166,6 +167,38 @@ export function SeatMapClient({ ticketId, planId, plan, basePrice, priceTiers = 
     return () => clearInterval(timer);
   }, [holdExpiresAt]);
 
+  // ── after a refused order ────────────────────────────────────────────────
+
+  const prevSelectedRef = useRef<Set<string>>(new Set());
+  // Held seats that a refused or unanswered order may have freed. The error
+  // does not say which, so later answers on availability decide.
+  const doubtRef = useRef<{ ids: Set<string>; since: unknown } | null>(null);
+
+  useEffect(() => {
+    if (!manualState.error) return;
+    doubtRef.current = { ids: new Set(heldIds), since: availData };
+    reexecute({ requestPolicy: "network-only" });
+    // Once for each refusal.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [manualState]);
+
+  useEffect(() => {
+    const doubt = doubtRef.current;
+    if (!doubt || availData === doubt.since) return;
+    // A seat that is held or reserved, or that the answer lacks, may still be the buyer's.
+    const freed = new Set([...doubt.ids].filter((id) =>
+      ["available", "sold", "blocked"].includes(seatMap[id]?.status ?? "")));
+    if (freed.size === 0) return;
+    const rest = (ids: Set<string>) => new Set([...ids].filter((id) => !freed.has(id)));
+    doubt.ids = rest(doubt.ids);
+    // Forgotten here too, so that no release is sent for them.
+    prevSelectedRef.current = rest(prevSelectedRef.current);
+    setSelectedIds(rest);
+    setHeldIds(rest);
+    if (rest(heldIds).size === 0) setHoldExpiresAt(null);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [availData, seatMap]);
+
   // ── seat selection helpers ────────────────────────────────────────────────
 
   const seatStatus = (seatId: string): SeatStatus => {
@@ -198,8 +231,6 @@ export function SeatMapClient({ ticketId, planId, plan, basePrice, priceTiers = 
   };
 
   // ── hold on selection change ──────────────────────────────────────────────
-
-  const prevSelectedRef = useRef<Set<string>>(new Set());
 
   useEffect(() => {
     if (holdExpiresAt && holdSecondsLeft === 0) {
@@ -234,6 +265,8 @@ export function SeatMapClient({ ticketId, planId, plan, basePrice, priceTiers = 
             return next;
           });
         } else {
+          // A new hold is not in doubt.
+          (holdData?.holdSeats.held ?? []).forEach((id) => doubtRef.current?.ids.delete(id));
           setHeldIds((prev) => {
             const next = new Set(prev);
             (holdData?.holdSeats.held ?? []).forEach((id) => next.add(id));

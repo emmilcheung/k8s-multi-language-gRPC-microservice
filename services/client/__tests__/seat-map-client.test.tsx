@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { spoil, spoiled } from "./spoil";
 import SeatsPage from "@/app/tickets/[ticketId]/seats/page";
 import { HoldSeatsDocument } from "@/lib/graphql/generated";
@@ -30,13 +30,29 @@ const basePrice = vi.hoisted(() => ({ value: "20" }));
 const tiers = vi.hoisted(() => ({ value: [] as { id: string; price: string }[] }));
 const readPlan = vi.hoisted(() => vi.fn());
 const reply = vi.hoisted(() => ({ value: null as unknown }));
+/** The answer `data: null`. */
+const NO_DATA = vi.hoisted(() => Symbol("null data"));
+// What the server answers to the next request for availability.
+const upcoming = vi.hoisted(() => ({ value: undefined as unknown }));
 vi.mock("@/lib/api", async () => ({ ...(await vi.importActual<object>("@/lib/api")), serverApi: readPlan }));
 vi.mock("@/app/actions/venues", () => ({ fetchPriceTiers: async () => tiers.value }));
 vi.mock("@/app/_lib/urql-client", () => ({ UrqlProvider: ({ children }: React.PropsWithChildren) => children }));
-vi.mock("urql", () => ({
-  useQuery: () => [{ data: reply.value ?? data }, vi.fn()],
-  useMutation: (doc: unknown) => [{}, doc === HoldSeatsDocument ? hold : release],
-}));
+vi.mock("urql", async () => {
+  const { useState } = await vi.importActual<typeof import("react")>("react");
+  return {
+    useQuery: () => {
+      const [, redraw] = useState(0);
+      const refetch = () => {
+        if (upcoming.value === undefined) return;
+        reply.value = upcoming.value;
+        upcoming.value = undefined;
+        redraw(n => n + 1);
+      };
+      return [{ data: reply.value === null ? data : reply.value === NO_DATA ? null : reply.value }, refetch];
+    },
+    useMutation: (doc: unknown) => [{}, doc === HoldSeatsDocument ? hold : release],
+  };
+});
 vi.mock("@/app/actions/orders", () => ({
   createManualSeatedOrder: (...args: unknown[]) => manual(...args),
   createAutoAssignSeatedOrder: (...args: unknown[]) => auto(...args),
@@ -53,6 +69,7 @@ beforeEach(() => {
   basePrice.value = "20";
   tiers.value = [];
   reply.value = null;
+  upcoming.value = undefined;
   hold.mockImplementation(async ({ seatIds }) => ({ data: { holdSeats: { held: seatIds } } }));
   manual.mockResolvedValue({});
   auto.mockResolvedValue({});
@@ -258,4 +275,113 @@ it.each(["manual", "auto"])("shows why an order was refused when its total is to
   }
   fireEvent.click(screen.getByRole("button", { name: mode === "manual" ? "Reserve 1 Seat" : "Find Best Seats" }));
   await waitFor(() => expect(screen.getAllByText(error)).not.toHaveLength(0));
+});
+
+const answerWith = (...statuses: [id: string, status: string][]) => {
+  const answer = structuredClone(data);
+  for (const [id, status] of statuses) answer.seatingPlan.sections[0].seats.find(s => s.id === id)!.status = status;
+  return answer;
+};
+const FIRST = "id-1-1";
+const SECOND = "id-1-2";
+
+/** Holds the first two seats and has the order for them refused. */
+async function refusedOrder(answer: unknown, error = "[GraphQL] The total is too high for one order. Choose fewer tickets.") {
+  hold.mockImplementation(async ({ seatIds }) => ({ data: { holdSeats: {
+    held: seatIds, expiresAt: new Date(Date.now() + 600_000).toISOString(),
+  } } }));
+  manual.mockImplementation(async () => {
+    upcoming.value = answer;
+    return { error };
+  });
+  await openMap();
+  fireEvent.click(buttons()[0]);
+  await waitFor(() => expect(hold).toHaveBeenCalledTimes(1));
+  fireEvent.click(buttons()[1]);
+  await waitFor(() => expect(hold).toHaveBeenCalledTimes(2));
+  await screen.findByText("Holding seats");
+  fireEvent.click(screen.getByRole("button", { name: "Reserve 2 Seats" }));
+  await waitFor(() => expect(screen.getAllByText(error)).not.toHaveLength(0));
+}
+const ribbon = () => screen.queryByText("Holding seats")?.parentElement;
+
+it("ends the countdown once a refused order has freed the seats, and lets the buyer choose again", async () => {
+  await refusedOrder(answerWith());
+  await waitFor(() => expect(ribbon()).toBeUndefined());
+  expect(screen.getByText("No seats selected")).toBeInTheDocument();
+  expect(screen.getAllByText(/total is too high/)).not.toHaveLength(0);
+  expect(release).not.toHaveBeenCalled();
+  fireEvent.click(buttons()[0]);
+  await waitFor(() => expect(hold).toHaveBeenCalledTimes(3));
+  expect(await screen.findByText("Holding seats")).toBeInTheDocument();
+  expect(screen.getByText("1 seat selected")).toBeInTheDocument();
+});
+
+it.each([
+  ["still held", "HELD"],
+  // A lost answer: the order may exist.
+  ["reserved", "RESERVED"],
+])("keeps the countdown and the selection when seats are %s after a refusal", async (_, status) => {
+  await refusedOrder(answerWith([FIRST, status], [SECOND, status]));
+  await act(async () => {});
+  expect(ribbon()).toHaveTextContent(/10:00|09:5\d/);
+  expect(screen.getByText("2 seats selected")).toBeInTheDocument();
+});
+
+it("keeps the countdown for the seat that is still held when another one was freed", async () => {
+  await refusedOrder(answerWith([FIRST, "HELD"]));
+  expect(await screen.findByText("1 seat selected")).toBeInTheDocument();
+  expect(screen.getByRole("listitem")).toHaveTextContent("Seat R1S1");
+  expect(ribbon()).toHaveTextContent(/10:00|09:5\d/);
+});
+
+it.each([["no new answer", undefined], ["an unreadable answer", { seatingPlan: null }]])(
+  "does not say that nothing is held after %s", async (_, answer) => {
+    await refusedOrder(answer);
+    expect(ribbon()).toHaveTextContent(/10:00|09:5\d/);
+    expect(screen.getByText("2 seats selected")).toBeInTheDocument();
+  });
+
+it("ends the countdown when a later answer shows the seats as free", async () => {
+  vi.useFakeTimers({ shouldAdvanceTime: true });
+  try {
+    // The request timed out, so the server may still be at work.
+    await refusedOrder(answerWith([FIRST, "RESERVED"], [SECOND, "RESERVED"]), "[Network] operation aborted");
+    await act(async () => {});
+    expect(ribbon()).toBeDefined();
+    upcoming.value = answerWith();
+    await act(() => vi.advanceTimersByTimeAsync(5000));
+    expect(ribbon()).toBeUndefined();
+    expect(screen.getByText("No seats selected")).toBeInTheDocument();
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it("says that availability could not be read when the answer is empty", async () => {
+  reply.value = { seatingPlan: null };
+  await openMap();
+  expect(screen.getByText(/could not load seat availability/i)).toBeInTheDocument();
+});
+
+it.each(["manual", "auto"])("offers a retry and no spinner when the whole answer is null (%s)", async (mode) => {
+  plan.assignmentMode = mode;
+  reply.value = NO_DATA;
+  await openMap();
+  expect(screen.getByText(/could not load seat availability/i)).toBeInTheDocument();
+  expect(screen.getByRole("button", { name: "Retry" })).toBeInTheDocument();
+  expect(document.querySelector(".animate-spin")).toBeNull();
+  expect(document.body).not.toHaveTextContent(/sold out/i);
+});
+
+it("shows no total once the last answer lacks a selected seat", async () => {
+  await openMap();
+  fireEvent.click(buttons()[0]);
+  fireEvent.click(buttons()[1]);
+  const answer = structuredClone(data);
+  answer.seatingPlan.sections[0].seats = answer.seatingPlan.sections[0].seats.filter(s => s.id !== SECOND);
+  reply.value = answer;
+  fireEvent.click(screen.getByRole("button", { name: /Box/ }));
+  expect(screen.getByText("Total").parentElement).toHaveTextContent("—");
+  for (const button of screen.getAllByRole("button", { name: /^reserve/i })) expect(button).toBeDisabled();
 });
