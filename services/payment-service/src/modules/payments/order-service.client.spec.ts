@@ -54,6 +54,7 @@ function makeOrderResponse(status = 200): Response {
       quantity: 2,
       ticket: { price: '12.50' },
       seats: [],
+      total: '25.00',
     }),
     {
       status,
@@ -183,6 +184,45 @@ describe('OrderServiceClient', () => {
     );
 
     expect(snapshot.amount).toBe(11298);
+  });
+
+  it.each([
+    ['missing', undefined],
+    ['null', null],
+    ['a number', 57.47],
+    ['an object', { amount: '57.47' }],
+    ['empty', ''],
+    ['text', 'free'],
+    ['negative', '-57.47'],
+    ['zero', '0.00'],
+    ['in thousands separators', '1,057.47'],
+    ['with a fraction of a cent', '57.475'],
+    ['in exponent form', '5.7E+1'],
+  ])('should refuse the order and state no amount when its total is %s', async (_, total) => {
+    const fetchMock = vi.fn().mockResolvedValue(
+      new Response(
+        JSON.stringify({
+          id: '11111111-1111-4111-8111-111111111111',
+          userId: '22222222-2222-4222-8222-222222222222',
+          status: 'created',
+          quantity: 2,
+          ticket: { price: '24.76' },
+          seats: [{ price: '24.76' }, { price: '24.76' }],
+          total,
+        }),
+        { status: 200, headers: { 'content-type': 'application/json' } },
+      ),
+    );
+    vi.stubGlobal('fetch', fetchMock);
+
+    const { client } = makeClient();
+    const lookup = client.getOrderSnapshot('11111111-1111-4111-8111-111111111111', 'user-1');
+
+    await expect(lookup).rejects.toMatchObject({
+      status: 503,
+      response: { error: { code: 'ORDER_LOOKUP_FAILED' } },
+    });
+    expect(fetchMock).toHaveBeenCalledTimes(1);
   });
 
   it('accepts a null ticket.startsAt without failing order verification', async () => {
