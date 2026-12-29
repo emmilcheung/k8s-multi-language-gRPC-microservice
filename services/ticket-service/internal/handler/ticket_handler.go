@@ -19,9 +19,9 @@ import (
 	"go.uber.org/zap"
 )
 
-// uuidRE matches a canonical UUID v4 string (case-insensitive).
 var categories = []string{"CONCERT", "SPORTS", "COMEDY", "THEATRE", "FESTIVAL", "OTHER"}
 
+// uuidRE matches a canonical UUID v4 string (case-insensitive).
 var uuidRE = regexp.MustCompile(`(?i)^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
 
 // TicketHandler handles HTTP requests for ticket operations.
