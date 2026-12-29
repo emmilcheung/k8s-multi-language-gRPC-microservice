@@ -70,6 +70,8 @@ export interface Ticket {
   seatingPlanId?: string | null;
   /** WS3: Ticket type: "GA", "SEATED_MANUAL", or "SEATED_AUTO" */
   ticketType?: string;
+  /** Event category, e.g. "CONCERT". */
+  category?: string;
   /** WS8: Optional event metadata including start date */
   event?: {
     title: string;

@@ -109,7 +109,14 @@ type Batch = { rows: Array<{ ticket: Ticket; cursor: string; unlinked?: boolean 
 
 async function graphqlBatch(first: number, after: string | null, filter: TicketFilter | undefined, signal: AbortSignal): Promise<Batch> {
   const cookieHeader = (await cookies()).toString();
-  const data = await executeQuery(TicketsBrowseDocument, { first, after: after || undefined, filter }, { cookie: cookieHeader, signal });
+  const run = (sent: TicketFilter | undefined) =>
+    executeQuery(TicketsBrowseDocument, { first, after: after || undefined, filter: sent }, { cookie: cookieHeader, signal });
+  const data = await run(filter).catch(error => {
+    // A router or ticket-service from before `categories` refuses the whole
+    // query. The rows are checked here as well, so ask again without it.
+    if (!filter?.categories || !(error instanceof ApiError && error.body?.graphQLErrors?.length)) throw error;
+    return run({ ...filter, categories: undefined });
+  });
   if (!data.ticketsConnection) throw new Error("Missing catalog page");
   const { endCursor, hasNextPage } = data.ticketsConnection.pageInfo;
   const ordering = after ? cursorKind(after, filter?.sort) : null;
@@ -135,20 +142,30 @@ async function graphqlBatch(first: number, after: string | null, filter: TicketF
       }
       return { cursor, unlinked, ticket: {
         id: node.id, title: node.title, price: node.priceDecimal, available: node.available,
-        ticketType: node.ticketType, seatingPlanId,
+        ticketType: node.ticketType, category: node.category, seatingPlanId,
         event: node.event ? { title: node.event.title, startsAt: node.event.startsAt, venueName: node.event.venueName } : undefined,
       } as unknown as Ticket };
     }),
   };
 }
 
+function wantedCategories(filter?: TicketFilter): readonly string[] {
+  return filter?.categories ?? (filter?.category ? [filter.category] : []);
+}
+
 async function restBatch(first: number, after: string | null, filter?: TicketFilter): Promise<Batch> {
-  const params = new URLSearchParams({ limit: String(first), available: "true" });
+  const params = new URLSearchParams({ limit: String(first) });
+  if (!filter || filter.availableOnly) params.set("available", "true");
+  const categories = wantedCategories(filter);
+  if (categories.length) params.set("category", categories.join(","));
   if (after) params.set("after", after);
   if (filter?.search) params.set("search", filter.search);
   if (filter?.sort) params.set("sort", filter.sort.toLowerCase());
   if (filter?.upcomingOnly) params.set("upcoming", "true");
   const tickets = await serverApi<Array<Ticket & { cursor?: string }>>(`/api/tickets?${params.toString()}`);
+  // An older ticket-service ignores `category` and does not say what each event
+  // is, so its list cannot be filtered at all.
+  if (categories.length && tickets.some(ticket => !ticket.category)) throw new Error("REST list has no categories");
   const rows = tickets.map(ticket => ({
     ticket,
     // This route leaves the id out when there is no plan, so only a wrong type is unclear.
@@ -185,6 +202,7 @@ export async function fetchTicketPageViaGraphQL(after: string | null, filter?: T
   const started = Date.now();
   let unchecked = false;
   let scanned = after;
+  const categories = wantedCategories(filter);
   let remainingPlans = MAX_PLAN_CHECKS;
   let lookupsEnd: number | undefined;
   let source: typeof graphqlBatch = graphqlBatch;
@@ -232,7 +250,8 @@ export async function fetchTicketPageViaGraphQL(after: string | null, filter?: T
       const chunk = batch.rows.slice(i, i + PLAN_CONCURRENCY);
       const pending: Array<Promise<ListedTicket | null> | ListedTicket | null> = [];
       for (const { ticket, unlinked } of chunk) {
-        if (!matchesDate(ticket, checks.date, now)) {
+        if (!matchesDate(ticket, checks.date, now) ||
+            (categories.length && !categories.includes(ticket.category ?? ""))) {
           pending.push(null);
         } else if (unlinked) {
           pending.push(withoutPrice({ ...ticket, seatingPlanId: undefined }));

@@ -3,6 +3,8 @@
 import { useRouter, useSearchParams } from "next/navigation";
 import { useState } from "react";
 import { cn } from "@/lib/utils";
+import { CATEGORY_SLUGS, parseCategories } from "@/lib/categories";
+import type { TicketCategory } from "@/lib/graphql/generated";
 
 const DATE_OPTIONS = [
   { label: "Tonight", value: "tonight" },
@@ -18,12 +20,12 @@ const PRICE_OPTIONS = [
   { label: "$100+", value: "100+" },
 ];
 
-const CATEGORY_OPTIONS = [
-  { label: "Concerts", value: "concerts" },
-  { label: "Sports", value: "sports" },
-  { label: "Comedy", value: "comedy" },
-  { label: "Theatre", value: "theatre" },
-  { label: "Festivals", value: "festivals" },
+const CATEGORY_OPTIONS: { label: string; value: TicketCategory }[] = [
+  { label: "Concerts", value: "CONCERT" },
+  { label: "Sports", value: "SPORTS" },
+  { label: "Comedy", value: "COMEDY" },
+  { label: "Theatre", value: "THEATRE" },
+  { label: "Festivals", value: "FESTIVAL" },
 ];
 
 const AVAILABILITY_OPTIONS = [
@@ -32,81 +34,56 @@ const AVAILABILITY_OPTIONS = [
   { label: "Resale only", value: "resale-only" },
 ];
 
+/** Everything that narrows or orders the list. Reset clears all of it. */
+const FILTER_KEYS = ["q", "price", "maxPrice", "date", "availability", "category", "sort"];
+
 export default function BrowseFiltersClient() {
   const router = useRouter();
-  const searchParams = useSearchParams();
+  const current = useSearchParams().toString();
 
-  const [dateSelected, setDateSelected] = useState(searchParams.get("date") || "");
-  const [priceSelected, setPriceSelected] = useState<string[]>(
-    searchParams.get("price")?.split(",") || []
-  );
-  const [categorySelected, setCategorySelected] = useState<string[]>(
-    searchParams.get("category")?.split(",") || []
-  );
-  const [availabilitySelected, setAvailabilitySelected] = useState(
-    searchParams.get("availability") || ""
-  );
+  // The address changes only once the new page has loaded. Until then the next
+  // click builds on what was last asked for.
+  const [asked, setAsked] = useState({ from: current, query: current });
+  if (asked.from !== current) setAsked({ from: current, query: current });
+  const params = new URLSearchParams(asked.from === current ? asked.query : current);
 
-  const handleDateChange = (value: string) => {
-    setDateSelected(value);
-    const params = new URLSearchParams();
-    if (value) params.set("date", value);
-    if (priceSelected.length > 0) params.set("price", priceSelected.join(","));
-    if (categorySelected.length > 0) params.set("category", categorySelected.join(","));
-    if (availabilitySelected) params.set("availability", availabilitySelected);
-    router.push(`${window.location.pathname}${params.toString() ? `?${params.toString()}` : ""}`);
+  const dateSelected = params.get("date") || "";
+  const priceSelected = params.get("price")?.split(",") || [];
+  const categorySelected = parseCategories(params.get("category")).categories;
+  const availabilitySelected = params.get("availability") || "";
+
+  const go = (query: string) => {
+    setAsked({ from: current, query });
+    router.push(`${window.location.pathname}${query ? `?${query}` : ""}`);
   };
 
-  const handlePriceChange = (value: string) => {
-    const updated = priceSelected.includes(value)
-      ? priceSelected.filter((p) => p !== value)
-      : [...priceSelected, value];
-    setPriceSelected(updated);
-    const params = new URLSearchParams(searchParams.toString());
-    params.delete("after");
-    params.delete("maxPrice");
-    if (updated.length > 0) params.set("price", updated.join(","));
-    else params.delete("price");
-    router.push(`${window.location.pathname}${params.toString() ? `?${params.toString()}` : ""}`);
+  /** Changes one filter, keeps the others and starts from the first page. */
+  const change = (key: string, value: string) => {
+    const next = new URLSearchParams(params);
+    next.delete("after");
+    if (value) next.set(key, value);
+    else next.delete(key);
+    // A price range and the "Under $50" chip are the same filter.
+    if (key === "price") next.delete("maxPrice");
+    go(next.toString());
   };
 
-  const handleCategoryChange = (value: string) => {
-    const updated = categorySelected.includes(value)
-      ? categorySelected.filter((c) => c !== value)
-      : [...categorySelected, value];
-    setCategorySelected(updated);
-    const params = new URLSearchParams();
-    if (dateSelected) params.set("date", dateSelected);
-    if (priceSelected.length > 0) params.set("price", priceSelected.join(","));
-    if (updated.length > 0) params.set("category", updated.join(","));
-    if (availabilitySelected) params.set("availability", availabilitySelected);
-    router.push(`${window.location.pathname}${params.toString() ? `?${params.toString()}` : ""}`);
-  };
+  const toggled = <T,>(list: T[], value: T) =>
+    list.includes(value) ? list.filter((item) => item !== value) : [...list, value];
 
-  const handleAvailabilityChange = (value: string) => {
-    setAvailabilitySelected(value);
-    const params = new URLSearchParams();
-    if (dateSelected) params.set("date", dateSelected);
-    if (priceSelected.length > 0) params.set("price", priceSelected.join(","));
-    if (categorySelected.length > 0) params.set("category", categorySelected.join(","));
-    if (value) params.set("availability", value);
-    router.push(`${window.location.pathname}${params.toString() ? `?${params.toString()}` : ""}`);
-  };
-
-  const handleReset = () => {
-    setDateSelected("");
-    setPriceSelected([]);
-    setCategorySelected([]);
-    setAvailabilitySelected("");
-    router.push(window.location.pathname);
-  };
+  const handleDateChange = (value: string) => change("date", value);
+  const handlePriceChange = (value: string) => change("price", toggled(priceSelected, value).join(","));
+  const handleCategoryChange = (value: TicketCategory) =>
+    change("category", toggled(categorySelected, value).map((c) => CATEGORY_SLUGS[c]).join(","));
+  const handleAvailabilityChange = (value: string) => change("availability", value);
+  const handleReset = () => go("");
 
   return (
     <div className="flex flex-col gap-8">
       {/* Filters header */}
       <div className="flex items-center justify-between">
         <h3 className="text-sm font-semibold text-ink">Filters</h3>
-        {(dateSelected || priceSelected.length > 0 || categorySelected.length > 0 || availabilitySelected) && (
+        {FILTER_KEYS.some((key) => params.get(key)) && (
           <button
             onClick={handleReset}
             className="text-xs text-accent font-medium hover:text-accent/80 transition-colors"
