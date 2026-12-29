@@ -8,6 +8,7 @@ import {
   SavedEventsDocument, TicketDetailPublicDocument, TicketsBrowseDocument, ZoneBalancesDocument,
 } from "@/lib/graphql/generated";
 import type { SeatingPlan } from "@/lib/types";
+import { MISSING, spoil, spoiled } from "./spoil";
 
 const gateway = vi.hoisted(() => ({ query: vi.fn(), balances: vi.fn() }));
 vi.mock("next/cache", () => ({ revalidatePath: vi.fn() }));
@@ -28,7 +29,12 @@ vi.mock("@/app/tickets/[ticketId]/_components/save-event-button", () => ({ SaveE
 
 type Section = [price: string | null, availableSeats: number, type?: "GA" | "SEATED"];
 type Plan = { status: string; mode: "AUTO" | "MANUAL"; pricing: "single" | "section" | "seat"; sections: Section[] };
-type Offer = { plan: Plan | "missing" | "unreadable" | null; price: string; stock?: number };
+type Reply = "balances" | "plan" | "seats" | "event";
+type Offer = {
+  plan: Plan | "missing" | "unreadable" | null; price: string; stock?: number;
+  /** One reply with one field changed. */
+  spoiled?: [reply: Reply, path: string, value: unknown];
+};
 
 const plan = (pricing: Plan["pricing"], sections: Section[], status = "ACTIVE"): Plan => ({ status, mode: "MANUAL", pricing, sections });
 const zones = (sections: Section[], status = "ACTIVE"): Plan => ({
@@ -36,6 +42,10 @@ const zones = (sections: Section[], status = "ACTIVE"): Plan => ({
 });
 
 let event: Offer;
+/** Everything the pages of one visit printed. */
+let printed = "";
+const sent = <T,>(reply: Reply, body: T) =>
+  event.spoiled?.[0] === reply ? spoil(body, event.spoiled[1], event.spoiled[2]) : body;
 
 const balancesOf = ({ status, mode, sections }: Plan) => ({ seatingPlan: {
   status, assignmentMode: mode,
@@ -48,32 +58,33 @@ function venueRest(url: string) {
   if (event.plan === "unreadable" || !event.plan) return Response.json(null);
   const { status, mode, pricing, sections } = event.plan;
   if (url.endsWith("/availability")) {
-    return Response.json({ counts: { available: sections.reduce((sum, [, left]) => sum + left, 0) } });
+    return Response.json(sent("seats", { counts: { available: sections.reduce((sum, [, left]) => sum + left, 0) } }));
   }
-  return Response.json({
+  return Response.json(sent("plan", {
     status: status === "ARCHIVED" ? "inactive" : status.toLowerCase(), assignmentMode: mode.toLowerCase(), pricingMode: pricing,
     sections: sections.map(([price, , type = "SEATED"]) => ({ type: type.toLowerCase(), price })),
-  });
+  }));
 }
 
 beforeEach(() => {
   vi.resetAllMocks();
+  printed = "";
   vi.stubGlobal("fetch", vi.fn(async (url: string) => venueRest(url)));
   gateway.query.mockImplementation(async (document, { id, filter }) => {
     const stock = event.stock ?? 0;
-    const node = {
+    const node = sent("event", {
       id: "show", title: "The show", priceDecimal: event.price, userId: "o", ticketType: "GA",
       quota: 100, reserved: 0, sold: 100 - stock, available: stock, seatingPlan: event.plan && { id: "plan" },
       event: { title: "The show", startsAt: "2099-01-01T00:00:00Z", venueName: "Hall" },
-    };
+    });
     const cursor = filter?.sort === "DATE" ? "d1:m:1:show" : filter?.sort === "PRICE" ? "p1:m:1:show" : "1700000000000:show";
     const page = (nodes: unknown[]) => ({ edges: nodes.map(node => ({ node, cursor })), pageInfo: { endCursor: cursor, hasNextPage: false } });
     if (document === ZoneBalancesDocument) {
       if (event.plan === "missing") return { seatingPlan: null };
       if (event.plan === "unreadable") return { seatingPlan: {} };
-      return balancesOf(event.plan!);
+      return sent("balances", balancesOf(event.plan!));
     }
-    if (document === TicketDetailPublicDocument) return { ticket: id === "show" ? node : { ...node, id, seatingPlan: null } };
+    if (document === TicketDetailPublicDocument) return { ticket: id === "show" ? node : { ...node, id, seatingPlan: null, priceDecimal: "1.00" } };
     if (document === SavedEventsDocument) return { savedEvents: page([node]) };
     // ticket-service leaves out plain events without stock itself.
     if (document === TicketsBrowseDocument) return { ticketsConnection: page(filter?.availableOnly && !event.plan && !stock ? [] : [node]) };
@@ -97,6 +108,7 @@ const stateIn = (text?: string | null) => /on sale|sold out|sales paused/i.exec(
 async function card(page: Promise<React.ReactElement>) {
   const { container, unmount } = render(await page);
   const text = container.querySelector('a[href="/tickets/show"]')?.textContent;
+  printed += container.innerHTML;
   unmount();
   return priceIn(text);
 }
@@ -118,11 +130,13 @@ async function visitAll() {
   const panels = [panel, panel.nextElementSibling!].map(node => priceIn(node.textContent));
   const panelState = stateIn(panel.textContent);
   const zoneList = [...page.container.querySelectorAll(".break-words + .font-mono")].map(node => node.textContent!);
+  printed += page.container.innerHTML;
   page.unmount();
 
   const orders = render(await OrdersPage());
   fireEvent.click(screen.getByRole("tab", { name: /saved/i }));
   const row = orders.container.querySelector('a[href="/tickets/show"]')!.parentElement!.textContent;
+  printed += orders.container.innerHTML;
   orders.unmount();
 
   return { home, search, byPrice, related, eventPage, panels, panelState, zoneList, saved: { price: priceIn(row), state: stateIn(row) } };
@@ -225,3 +239,80 @@ it.each([["24.995", "$25.00"], ["24.994", HIDDEN], ["50.004", "$50.00"], ["50.00
     event = { plan: plan("section", [[price, 5]]), price: "0" };
     expect(await card(HomePage({ searchParams: Promise.resolve({ q: "show", price: "25-50" }) }))).toBe(expected);
   });
+
+// The stored price of an event with a plan is what no page may fall back to.
+const STORED = "9876.54";
+const withPlan = (sections: Plan, ...change: NonNullable<Offer["spoiled"]>): Offer => ({ plan: sections, price: STORED, spoiled: change });
+const gaZones = zones([["45.00", 30], ["25.00", 40]]);
+const lists = (price: string) => ({ home: price, search: price, byPrice: price, related: price });
+const nowhere = {
+  ...lists(UNKNOWN), eventPage: { price: UNKNOWN, state: "unknown" }, panels: [UNKNOWN, UNKNOWN],
+  panelState: "unknown", zoneList: [], saved: { price: UNKNOWN, state: "unknown" },
+};
+const everywhere = {
+  ...lists("$25.00"), eventPage: { price: "$25.00", state: "on sale" }, panels: ["$25.00", "$25.00"],
+  panelState: "on sale", zoneList: ["$45.00", "$25.00"], saved: { price: "$25.00", state: "on sale" },
+};
+const storedAnywhere = /9,?876/;
+
+it.each(spoiled({
+  "seatingPlan": "plan", "seatingPlan.status": 1, "seatingPlan.sections": "zones",
+  "seatingPlan.sections.1.price": 25, "seatingPlan.sections.1.availableSeats": "40",
+}).filter(([path, , value]) => value !== null || !/^seatingPlan$|price$/.test(path)))(
+  "shows no price on any page when the zone balances have %s %s", async (path, _, value) => {
+    event = withPlan(gaZones, "balances", path, value);
+    expect(await visitAll()).toEqual(nowhere);
+    expect(printed).not.toMatch(storedAnywhere);
+  });
+
+// Only the event page lists the zones, so only it needs these.
+it.each(spoiled({
+  "seatingPlan.assignmentMode": 1, "seatingPlan.sections.1.id": 1, "seatingPlan.sections.1.name": 1, "seatingPlan.sections.1.type": 1,
+}))("lists no zones and no price on the event page when the zone balances have %s %s", async (path, _, value) => {
+  event = withPlan(gaZones, "balances", path, value);
+  const { eventPage, panels, panelState, zoneList } = nowhere;
+  expect(await visitAll()).toEqual({ ...everywhere, eventPage, panels, panelState, zoneList });
+  expect(printed).not.toMatch(storedAnywhere);
+});
+
+it("still takes a zone price of null for the price of the event", async () => {
+  event = withPlan(gaZones, "balances", "seatingPlan.sections.0.price", null);
+  event.price = "20.00";
+  expect(await visitAll()).toMatchObject({ ...lists("$20.00"), zoneList: ["$20.00", "$25.00"], saved: { price: "$20.00" } });
+});
+
+// Home, search and price order read the plan and its seat count from venue-service's REST routes first.
+const listed = { home: UNKNOWN, search: UNKNOWN, byPrice: UNKNOWN };
+it.each(["zones", "seats"].flatMap(kind => spoiled({
+  "status": 1, "assignmentMode": 1, "pricingMode": 1, "sections": "zones", "sections.1.type": 1, "sections.1.price": 25,
+}).filter(([path, , value]) => value !== null || path !== "sections.1.price").map(row => [kind, ...row] as const)))(
+  "lists an event with %s without a price when its plan has %s %s", async (kind, path, _, value) => {
+    event = withPlan(kind === "zones" ? gaZones : plan("single", [[null, 30], [null, 40]]), "plan", path, value);
+    expect(await visitAll()).toMatchObject(listed);
+  });
+
+it.each(spoiled({ "counts": 5, "counts.available": "70" }))(
+  "lists an event with seats without a price when the seat count has %s %s", async (path, _, value) => {
+    event = withPlan(plan("single", [[null, 30], [null, 40]]), "seats", path, value);
+    expect(await visitAll()).toMatchObject(listed);
+  });
+
+it.each(spoiled({ "seatingPlan": "plan", "seatingPlan.id": 1 }).filter(([path, , value]) => value !== null || path !== "seatingPlan"))(
+  "never takes an event for one without a plan when it has %s %s", async (path, _, value) => {
+    event = withPlan(gaZones, "event", path, value);
+    for (const params of [{}, { q: "show" }, { sort: "price" }]) {
+      expect(await card(HomePage({ searchParams: Promise.resolve(params) }))).toBe(UNKNOWN);
+    }
+    expect(await card(TicketDetailPage({ params: Promise.resolve({ ticketId: "other" }) }))).toBe(UNKNOWN);
+    await expect(TicketDetailPage({ params: Promise.resolve({ ticketId: "show" }) })).rejects.toThrow();
+    const { container } = render(await OrdersPage());
+    fireEvent.click(screen.getByRole("tab", { name: /saved/i }));
+    expect(priceIn(container.querySelector('a[href="/tickets/show"]')!.parentElement!.textContent)).toBe(UNKNOWN);
+    expect(printed + container.innerHTML).not.toMatch(storedAnywhere);
+  });
+
+it.each([["missing", MISSING], ["a number", 20], ["null", null]])("says so when the price of a plain event is %s", async (_, value) => {
+  event = { plan: null, price: "20.00", stock: 80, spoiled: ["event", "priceDecimal", value] };
+  expect(await visitAll()).toEqual({ ...nowhere,
+    eventPage: { price: UNKNOWN, state: "on sale" }, panelState: "on sale", saved: { price: UNKNOWN, state: "on sale" } });
+});

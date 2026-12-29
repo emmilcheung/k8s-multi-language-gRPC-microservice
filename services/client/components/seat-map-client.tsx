@@ -25,6 +25,7 @@ import {
   X,
   RefreshCw,
 } from "lucide-react";
+import { seatChoice } from "@/lib/listing-price";
 import { formatCents, toCents } from "@/lib/money";
 import { cn } from "@/lib/utils";
 import type { SeatingPlan, SeatStatus, Section, PriceTier } from "@/lib/types";
@@ -79,19 +80,20 @@ export function SeatMapClient({ ticketId, planId, plan, basePrice, priceTiers = 
     variables: { id: planId },
     requestPolicy: "network-only",
   });
-  const loadError = availError ? "Could not load seat availability. Please refresh." : null;
+  const seatPlan = useMemo(() => seatChoice.safeParse(availData?.seatingPlan).data, [availData]);
+  const loadError = availError || (availData && !seatPlan) ? "Could not load seat availability. Please refresh." : null;
 
   // Keep every section's labels so switching tabs never changes a selection.
   const seatMap = useMemo(() => {
     const map: Record<string, SeatCell> = {};
     const names = new Map(plan.sections?.map((section) => [section.id, section.name]));
-    for (const section of availData?.seatingPlan?.sections ?? []) {
+    for (const section of seatPlan?.sections ?? []) {
       for (const seat of section.seats) {
         const showFullLabel = !seat.label.trim();
         const [labelRow, labelNumber] = seatParts(seat.label);
         map[seat.id] = {
           id: seat.id,
-          label: seatDisplayLabel(seat),
+          label: seatDisplayLabel({ rowLabel: "", columnNumber: 0, ...seat }),
           row: seat.rowLabel?.replace(/^R(\d+)$/i, "$1") || labelRow,
           number: showFullLabel ? String(seat.columnNumber) : labelNumber,
           showFullLabel,
@@ -102,7 +104,7 @@ export function SeatMapClient({ ticketId, planId, plan, basePrice, priceTiers = 
       }
     }
     return map;
-  }, [availData, plan.sections]);
+  }, [seatPlan, plan.sections]);
 
   // Hold/release mutations through Kong /graphql.
   const [, executeHoldSeats] = useMutation(HoldSeatsDocument);
@@ -265,34 +267,39 @@ export function SeatMapClient({ ticketId, planId, plan, basePrice, priceTiers = 
     return seat ? seatName(seat.label, seat.sectionName) : "Seat unavailable";
   };
 
-  // Each section's own price in cents, from the section or its price tier. Null
-  // when it has one that cannot be shown: the event price would be wrong then.
+  // The price of one seat per section in cents: the section's own, that of its
+  // price tier, or the event's. Null when the one that counts cannot be shown.
   const sectionCents = useMemo(() => {
-    const map = new Map<string | undefined, number | null>();
+    const map = new Map<string, number | null>();
     for (const section of sections) {
-      if (section.price != null) map.set(section.id, toCents(section.price));
-      else if (section.priceTierId) {
-        map.set(section.id, toCents(priceTiers.find((t) => t.id === section.priceTierId)?.price));
-      }
+      map.set(section.id, toCents(
+        section.price !== null ? section.price
+          : section.priceTierId ? priceTiers.find((t) => t.id === section.priceTierId)?.price
+          : basePrice));
     }
     return map;
-  }, [sections, priceTiers]);
+  }, [sections, priceTiers, basePrice]);
 
-  /** Price of one seat in a section; sections without their own sell at the event price. */
-  const seatCents = (sectionId?: string) =>
-    sectionCents.has(sectionId) ? sectionCents.get(sectionId)! : toCents(basePrice);
+  /** Null also for a seat that the last answer does not have: nobody knows its section then. */
+  const seatCents = (sectionId?: string) => sectionCents.get(sectionId ?? "") ?? null;
   const activeCents = seatCents(activeSection?.id);
   const autoTotal = formatCents(activeCents === null ? null : autoQuantity * activeCents) ?? "—";
 
   const selectedArray = [...selectedIds];
   // Per-seat price from its section (look up sectionId via seat map).
-  const seatTotal = formatCents(selectedArray.reduce<number | null>((sum, seatId) => {
+  const seatTotalCents = selectedArray.reduce<number | null>((sum, seatId) => {
     const cents = seatCents(seatMap[seatId]?.sectionId);
     return sum === null || cents === null ? null : sum + cents;
-  }, 0)) ?? "—";
+  }, 0);
+  const seatTotal = formatCents(seatTotalCents) ?? "—";
+
+  // Nothing is sold at a price that the buyer cannot see.
+  const noPrice = isAutoAssignMode ? Boolean(activeSection) && activeCents === null : seatTotalCents === null;
+  const priceNote = noPrice && !loadError
+    ? "The price can’t be shown right now, so these seats can’t be reserved. Please try again later." : null;
 
   // The sidebar's error is off screen on small screens, so the bar repeats it.
-  const barError = isAutoAssignMode ? autoState?.error : manualState?.error;
+  const barError = priceNote ?? (isAutoAssignMode ? autoState?.error : manualState?.error);
 
   // ── render ────────────────────────────────────────────────────────────────
 
@@ -303,7 +310,7 @@ export function SeatMapClient({ ticketId, planId, plan, basePrice, priceTiers = 
         <div className="flex gap-2 flex-wrap">
           {sections.map((sec, idx) => {
             const isActive = idx === activeSectionIdx;
-            const price = formatCents(sectionCents.get(sec.id) ?? null);
+            const price = sec.price === null && !sec.priceTierId ? null : formatCents(seatCents(sec.id));
             const label = `${sec.name} • ${sec.type.toUpperCase()}${price ? ` • ${price}` : ""}`;
             return (
               <button
@@ -411,11 +418,11 @@ export function SeatMapClient({ ticketId, planId, plan, basePrice, priceTiers = 
             </div>
 
             {/* Grid or loading state */}
-            {!availData ? (
+            {!seatPlan && !loadError ? (
               <div className="flex items-center justify-center py-12">
                 <Loader2 className="w-6 h-6 animate-spin text-accent" />
               </div>
-            ) : grid.length === 0 ? (
+            ) : !seatPlan ? null : grid.length === 0 ? (
               <p className="text-center text-sm text-mute py-8">
                 No seats found for this section.
               </p>
@@ -519,12 +526,13 @@ export function SeatMapClient({ ticketId, planId, plan, basePrice, priceTiers = 
                         {autoTotal}
                       </span>
                     </div>
+                    {priceNote && <p role="alert" className="hidden lg:block text-xs text-bad">{priceNote}</p>}
 
                     <Button
                       type="submit"
                       variant="primary"
                       className="w-full gap-2"
-                      disabled={autoPending || !activeSection}
+                      disabled={autoPending || !activeSection || noPrice}
                     >
                       {autoPending ? (
                         <>
@@ -626,6 +634,7 @@ export function SeatMapClient({ ticketId, planId, plan, basePrice, priceTiers = 
                           {seatTotal}
                         </span>
                       </div>
+                      {priceNote && <p role="alert" className="hidden lg:block text-xs text-bad">{priceNote}</p>}
                     </>
                   )}
 
@@ -639,7 +648,7 @@ export function SeatMapClient({ ticketId, planId, plan, basePrice, priceTiers = 
                       type="submit"
                       variant="primary"
                       className="w-full gap-2"
-                      disabled={manualPending || selectedArray.length === 0}
+                      disabled={manualPending || selectedArray.length === 0 || noPrice}
                     >
                       {manualPending ? (
                         <>
@@ -669,7 +678,7 @@ export function SeatMapClient({ ticketId, planId, plan, basePrice, priceTiers = 
                     <span className="text-mute">Max per order</span>
                     <span className="font-mono tabular-nums text-ink">{plan.maxSeatsPerOrder}</span>
                   </div>
-                  {availData && (() => {
+                  {seatPlan && (() => {
                     const counts = { available: 0, held: 0, sold: 0, blocked: 0 };
                     for (const e of Object.values(seatMap)) {
                       if (e.status === "available") counts.available += 1;
@@ -738,7 +747,7 @@ export function SeatMapClient({ ticketId, planId, plan, basePrice, priceTiers = 
               <form action={autoFormAction}>
                 <input type="hidden" name="sectionId" value={activeSection?.id ?? ""} />
                 <input type="hidden" name="quantity" value={String(autoQuantity)} />
-                <Button type="submit" size="sm" disabled={autoPending || !activeSection}>
+                <Button type="submit" size="sm" disabled={autoPending || !activeSection || noPrice}>
                   {autoPending ? "Reserving…" : "Find seats"}
                 </Button>
               </form>
@@ -753,7 +762,7 @@ export function SeatMapClient({ ticketId, planId, plan, basePrice, priceTiers = 
               </div>
               <form action={manualFormAction}>
                 <input type="hidden" name="seatIds" value={JSON.stringify(selectedArray)} />
-                <Button type="submit" size="sm" disabled={manualPending || selectedArray.length === 0}>
+                <Button type="submit" size="sm" disabled={manualPending || selectedArray.length === 0 || noPrice}>
                   {manualPending ? "Reserving…" : "Reserve"}
                 </Button>
               </form>

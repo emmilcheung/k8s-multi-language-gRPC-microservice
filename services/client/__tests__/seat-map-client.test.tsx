@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { spoil, spoiled } from "./spoil";
 import SeatsPage from "@/app/tickets/[ticketId]/seats/page";
 import { HoldSeatsDocument } from "@/lib/graphql/generated";
 
@@ -8,8 +9,8 @@ const manual = vi.fn();
 const auto = vi.fn();
 const release = vi.fn();
 const sections = [
-  { id: "floor", name: "Floor", type: "seated", rowCount: 12, columnCount: 2 },
-  { id: "box", name: "Box", type: "seated", rowCount: 3, columnCount: 1 },
+  { id: "floor", name: "Floor", type: "seated", rowCount: 12, columnCount: 2, price: null },
+  { id: "box", name: "Box", type: "seated", rowCount: 3, columnCount: 1, price: null },
 ];
 const plan = { id: "plan", name: "Hall", status: "active", sections, maxSeatsPerOrder: 4, assignmentMode: "manual" };
 const seat = (label: string, id = label) => ({ id, label, status: "AVAILABLE" });
@@ -28,11 +29,12 @@ vi.mock("@/lib/graphql/execute", () => ({
 const basePrice = vi.hoisted(() => ({ value: "20" }));
 const tiers = vi.hoisted(() => ({ value: [] as { id: string; price: string }[] }));
 const readPlan = vi.hoisted(() => vi.fn());
+const reply = vi.hoisted(() => ({ value: null as unknown }));
 vi.mock("@/lib/api", async () => ({ ...(await vi.importActual<object>("@/lib/api")), serverApi: readPlan }));
 vi.mock("@/app/actions/venues", () => ({ fetchPriceTiers: async () => tiers.value }));
 vi.mock("@/app/_lib/urql-client", () => ({ UrqlProvider: ({ children }: React.PropsWithChildren) => children }));
 vi.mock("urql", () => ({
-  useQuery: () => [{ data }, vi.fn()],
+  useQuery: () => [{ data: reply.value ?? data }, vi.fn()],
   useMutation: (doc: unknown) => [{}, doc === HoldSeatsDocument ? hold : release],
 }));
 vi.mock("@/app/actions/orders", () => ({
@@ -50,6 +52,7 @@ beforeEach(() => {
   readPlan.mockImplementation(async () => plan);
   basePrice.value = "20";
   tiers.value = [];
+  reply.value = null;
   hold.mockImplementation(async ({ seatIds }) => ({ data: { holdSeats: { held: seatIds } } }));
   manual.mockResolvedValue({});
   auto.mockResolvedValue({});
@@ -195,3 +198,50 @@ it.each([[null], [{}], [[]], ["<html>"]])("does not call sales paused on an answ
   expect(screen.getByText("Seating plan unavailable")).toBeInTheDocument();
   expect(document.body).not.toHaveTextContent(/not active|paused/);
 });
+
+const priced = { ...plan, sections: sections.map(section => ({ ...section, price: "30.00", priceTierId: "vip" })) };
+it.each(["manual", "auto", "zones"].flatMap(mode => spoiled({
+  "status": 1, "name": 1, "assignmentMode": 1, "maxSeatsPerOrder": "4", "sections": "floor",
+  "sections.0.id": 1, "sections.0.name": 1, "sections.0.type": 1, "sections.0.price": 30, "sections.0.priceTierId": 1,
+}).filter(([path, sent]) => !(path === "sections.0.price" && sent === "null") && !(path === "sections.0.priceTierId" && sent === "missing"))
+  .map(row => [mode, ...row] as const)))("opens no sale (%s) on a plan that has %s %s", async (mode, path, _, value) => {
+  const sold = mode === "zones" ? { ...priced, assignmentMode: "auto", sections: priced.sections.map(s => ({ ...s, type: "ga" })) }
+    : { ...priced, assignmentMode: mode };
+  readPlan.mockResolvedValue(spoil(sold, path, value));
+  await openMap();
+  expect(screen.getByText("Seating plan unavailable")).toBeInTheDocument();
+  expect(screen.queryByRole("button")).toBeNull();
+  expect(document.body).not.toHaveTextContent("$");
+});
+
+it.each(["manual", "auto"].flatMap(mode => spoiled({
+  "seatingPlan": "plan", "seatingPlan.sections": "floor", "seatingPlan.sections.0.id": 1, "seatingPlan.sections.0.seats": "all",
+  "seatingPlan.sections.0.seats.0.id": 1, "seatingPlan.sections.0.seats.0.label": 1, "seatingPlan.sections.0.seats.0.status": "FREE",
+}).map(row => [mode, ...row] as const)))("shows no seats (%s) when their state has %s %s", async (mode, path, _, value) => {
+  plan.assignmentMode = mode;
+  reply.value = spoil(data, path, value);
+  await openMap();
+  expect(screen.getByText(/could not load seat availability/i)).toBeInTheDocument();
+  expect(screen.queryByRole("grid")).toBeNull();
+  if (mode === "manual") {
+    for (const button of screen.getAllByRole("button", { name: /reserve/i })) expect(button).toBeDisabled();
+  }
+});
+
+it.each([["-5.00", {}], ["20", { price: "free" }], ["20", { price: "10000000000.00" }], ["20", { priceTierId: "gone" }]])(
+  "reserves no seats at a price that cannot be shown (event price %s, section %j)", async (price, own) => {
+    basePrice.value = price;
+    for (const mode of ["manual", "auto"]) {
+      readPlan.mockResolvedValue({ ...plan, assignmentMode: mode, sections: [{ ...sections[0], ...own }] });
+      await openMap();
+      if (mode === "manual") {
+        fireEvent.click(buttons()[0]);
+        await waitFor(() => expect(hold).toHaveBeenCalled());
+      }
+      await waitFor(() => expect(screen.getAllByText(/price can’t be shown right now/i)).not.toHaveLength(0));
+      const submits = screen.getAllByRole("button", { name: mode === "manual" ? /^reserve/i : /find (best )?seats/i });
+      expect(submits).toHaveLength(2);
+      for (const button of submits) expect(button).toBeDisabled();
+      cleanup();
+    }
+  });

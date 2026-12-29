@@ -14,13 +14,14 @@ export async function generateStaticParams(): Promise<{ ticketId: string }[]> {
 
 import { notFound } from "next/navigation";
 import Link from "next/link";
+import type { z } from "zod";
 import { executePublicQuery } from "@/lib/graphql/execute-public";
 import {
   TicketDetailPublicDocument,
   ZoneBalancesDocument,
   TicketsBrowseDocument,
 } from "@/lib/graphql/generated";
-import { eventOffer, listingOffer, zoneCents } from "@/lib/listing-price";
+import { eventOffer, linkedPlanId, listingOffer, zoneCents, zoneOverview } from "@/lib/listing-price";
 import { formatCents, formatPrice, toCents } from "@/lib/money";
 import { withTimeLimit } from "@/lib/time-limit";
 import type { EventTicket, Ticket } from "@/lib/types";
@@ -74,7 +75,8 @@ async function getTicket(ticketId: string): Promise<Ticket> {
     available: gql.available,
     maxPerUser: gql.maxPerUser ?? undefined,
     ticketType: gql.ticketType,
-    seatingPlanId: gql.seatingPlan?.id ?? undefined,
+    // Throws when the answer does not say, so that no stored price is shown for a plan.
+    seatingPlanId: linkedPlanId(gql) ?? undefined,
     event: gql.event
       ? {
           title: gql.event.title,
@@ -118,7 +120,7 @@ async function getRelatedEvents(ticketId: string) {
     executePublicQuery(TicketsBrowseDocument, { first: RELATED_CANDIDATES + 1 }));
   const candidates = (data.ticketsConnection?.edges ?? [])
     .map(edge => edge.node)
-    .filter(node => node.id !== ticketId && (node.seatingPlan || !(node.available <= 0)))
+    .filter(node => node.id !== ticketId && (node.seatingPlan !== null || !(node.available <= 0)))
     .slice(0, RELATED_CANDIDATES);
 
   type Related = Pick<(typeof candidates)[number], "id" | "title" | "event"> & { price: string | null };
@@ -130,9 +132,10 @@ async function getRelatedEvents(ticketId: string) {
     const answers = await Promise.all(candidates.slice(i, i + RELATED_CONCURRENCY).map(
       async ({ id, title, event, available, seatingPlan, priceDecimal }) => {
         const item: Related = { id, title, event, price: null };
-        if (!seatingPlan) return { list: available > 0 ? onSale : unread, item: { ...item, price: priceDecimal } };
         try {
-          const offer = listingOffer(await getPlan(seatingPlan.id, ms), priceDecimal);
+          const planId = linkedPlanId({ seatingPlan });
+          if (!planId) return { list: available > 0 ? onSale : unread, item: { ...item, price: priceDecimal } };
+          const offer = listingOffer(await getPlan(planId, ms), priceDecimal);
           return offer && { list: onSale, item: { ...item, price: offer.price } };
         } catch {
           return { list: unread, item };
@@ -161,12 +164,16 @@ export default async function TicketDetailPage({ params }: Props) {
   // the plan knows the actual supply and the prices shown at checkout.
   const basePrice = stored.price;
   let offer: ReturnType<typeof eventOffer> | null = null;
-  let zones: NonNullable<Awaited<ReturnType<typeof getPlan>>>["sections"] | null = null;
+  let zones: z.infer<typeof zoneOverview>["sections"] | null = null;
   if (ownPlan) {
     try {
       const plan = await ownPlan;
-      offer = eventOffer(plan, basePrice);
-      if (plan?.assignmentMode === "AUTO" && plan.sections.some(s => s.type === "GA")) zones = plan.sections;
+      const read = eventOffer(plan, basePrice);
+      const overview = zoneOverview.safeParse(plan);
+      // A plan that is not for sale is that, whatever else is wrong with the answer.
+      if (!overview.success && !read.paused) throw overview.error;
+      offer = read;
+      if (overview.data?.assignmentMode === "AUTO" && overview.data.sections.some(s => s.type === "GA")) zones = overview.data.sections;
     } catch {
       // The page then states neither price nor availability.
     }

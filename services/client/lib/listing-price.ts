@@ -2,15 +2,81 @@ import { z } from "zod";
 import { centsToPrice, toCents } from "@/lib/money";
 
 const planState = z.object({ status: z.enum(["ACTIVE", "DRAFT", "ARCHIVED"]) });
+
+/**
+ * What venue-service says about the price of a zone. It always sends it, and
+ * null has a meaning: the zone sells at the event's price. So a reply without
+ * it must not be taken for null.
+ */
+const zonePrice = z.string().nullable();
+const zoneFields = {
+  id: z.string().min(1),
+  name: z.string(),
+  price: zonePrice,
+  availableSeats: z.number().int().nonnegative(),
+};
+const graphqlZone = z.object({ ...zoneFields, type: z.enum(["GA", "SEATED"]) });
+
 const balances = z.object({
+  sections: z.array(z.object({ availableSeats: zoneFields.availableSeats, price: zonePrice })).min(1),
+});
+
+/** What the event page needs besides the offer to list the zones. */
+export const zoneOverview = z.object({
+  assignmentMode: z.enum(["AUTO", "MANUAL"]),
+  sections: z.array(graphqlZone).min(1),
+});
+
+/** The live answer behind the zone picker. */
+export const zoneChoice = z.object({ sections: z.array(graphqlZone) });
+
+/** The plan as the REST route sends it, for a list of events to buy. */
+export const listedPlan = z.object({
+  assignmentMode: z.enum(["auto", "manual"]),
+  pricingMode: z.enum(["single", "section", "seat"]),
+  sections: z.array(z.object({ type: z.enum(["ga", "seated"]), price: zonePrice })).min(1),
+});
+
+/** The same plan for the page where places are chosen. */
+export const purchasePlan = z.object({
+  name: z.string(),
+  assignmentMode: z.enum(["auto", "manual"]),
+  maxSeatsPerOrder: z.number().int().positive(),
   sections: z.array(z.object({
-    availableSeats: z.number().int().nonnegative(),
-    price: z.unknown(),
+    id: zoneFields.id,
+    name: zoneFields.name,
+    type: z.enum(["ga", "seated"]),
+    price: zonePrice,
+    priceTierId: z.string().optional(),
   })).min(1),
 });
 
+/** The live answer behind the seat map. Labels may be blank; the rest identifies a seat and says if it is free. */
+export const seatChoice = z.object({
+  sections: z.array(z.object({
+    id: zoneFields.id,
+    seats: z.array(z.object({
+      id: z.string().min(1),
+      label: z.string(),
+      rowLabel: z.string().optional(),
+      columnNumber: z.number().optional(),
+      status: z.enum(["AVAILABLE", "HELD", "RESERVED", "SOLD", "BLOCKED"]),
+    })),
+  })),
+});
+
+const planLink = z.object({ seatingPlan: z.object({ id: z.string().min(1) }).nullable() });
+
+/**
+ * The id of an event's seating plan, or null when it has none. Throws when the
+ * answer does not say: the event's own price and stock are wrong with a plan.
+ */
+export function linkedPlanId(event: unknown): string | null {
+  return planLink.parse(event).seatingPlan?.id ?? null;
+}
+
 /** A zone's own price, or the event's where it has none. In cents, null when unusable. */
-export function zoneCents(price: unknown, eventPrice: unknown): number | null {
+export function zoneCents(price: string | null, eventPrice: unknown): number | null {
   return toCents(price ?? eventPrice);
 }
 
@@ -64,6 +130,6 @@ export function listingOffer(plan: unknown, eventPrice: string) {
 /** The state as text, or null when it could not be read. */
 export function saleState(available?: number | null, paused = false) {
   if (paused) return "Sales paused";
-  if (available == null) return null;
+  if (typeof available !== "number") return null;
   return available > 0 ? "On sale" : "Sold out";
 }

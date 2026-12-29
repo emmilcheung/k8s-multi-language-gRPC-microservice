@@ -182,7 +182,8 @@ describe("ticket server actions", () => {
     } }));
     vi.stubGlobal("fetch", vi.fn(async (url: string) => Response.json(
       url.endsWith("/availability") ? { counts: { available: 2 } } : {
-        status: "active", assignmentMode: "auto", sections: [{ type: url.endsWith("/seats") ? "seated" : "ga" }],
+        status: "active", pricingMode: "single", assignmentMode: "auto",
+        sections: [{ type: url.endsWith("/seats") ? "seated" : "ga", price: null }],
       }
     )));
     try {
@@ -198,7 +199,7 @@ describe("ticket server actions", () => {
 
   it.each(["ga", "seated"])("filters %s zones on their live price on later pages", async type => {
     vi.stubGlobal("fetch", vi.fn(async () => Response.json({
-      status: "active", pricingMode: "section", assignmentMode: "auto", sections: [{ type }],
+      status: "active", pricingMode: "section", assignmentMode: "auto", sections: [{ type, price: "60.00" }],
     })));
     try {
       for (const filter of [{ minPrice: 50, maxPrice: 100 }, { minPrice: 25, maxPrice: 50 }, { maxPrice: 50 }]) {
@@ -256,8 +257,8 @@ describe("ticket server actions", () => {
       const id = url.split("/seating-plans/")[1].split("/")[0];
       if (id.startsWith("plan")) return broken(id, { status: "active", sections: "invalid" });
       if (url.endsWith("/availability")) return broken(id, { counts: { available: "2" } });
-      return Response.json({ status: "active", assignmentMode: "auto",
-        sections: [{ type: id.startsWith("balance") ? "ga" : "seated" }] });
+      return Response.json({ status: "active", pricingMode: "single", assignmentMode: "auto",
+        sections: [{ type: id.startsWith("balance") ? "ga" : "seated", price: null }] });
     }));
     try {
       const result = await fetchTicketPageViaGraphQL("200:previous");
@@ -282,7 +283,7 @@ describe("ticket server actions", () => {
     } }).mockRejectedValueOnce(new Error("Balances unavailable"));
     vi.stubGlobal("fetch", vi.fn().mockResolvedValue({
       ok: true,
-      json: async () => ({ status: "active", assignmentMode: "auto", sections: [{ type: "ga" }] }),
+      json: async () => ({ status: "active", pricingMode: "section", assignmentMode: "auto", sections: [{ type: "ga", price: null }] }),
     }));
     try {
       const page = await fetchTicketPageViaGraphQL(null);
@@ -475,7 +476,7 @@ describe("ticket server actions", () => {
       })
       .mockResolvedValueOnce({
         ok: true,
-        json: vi.fn().mockResolvedValue({ status: "active", assignmentMode: "manual", sections: [{ type: "seated" }] }),
+        json: vi.fn().mockResolvedValue({ status: "active", pricingMode: "single", assignmentMode: "manual", sections: [{ type: "seated", price: null }] }),
       })
       .mockResolvedValueOnce({
         ok: true,
@@ -513,7 +514,7 @@ describe("ticket server actions", () => {
     const fetchMock = vi.fn()
       .mockResolvedValueOnce({
         ok: true,
-        json: vi.fn().mockResolvedValue({ status: "active", assignmentMode: "manual", sections: [{ type: "seated" }] }),
+        json: vi.fn().mockResolvedValue({ status: "active", pricingMode: "single", assignmentMode: "manual", sections: [{ type: "seated", price: null }] }),
       })
       .mockResolvedValueOnce({
         ok: true,
@@ -640,7 +641,7 @@ it("lists automatic GA events at the lowest available price without a seat-map r
     { availableSeats: 0, price: "8" }, { availableSeats: 5, price: "24" }, { availableSeats: 2, price: "13.50" },
   ] } });
   const read = vi.fn().mockResolvedValueOnce({ ok: true, json: async () => ({
-    status: "active", assignmentMode: "auto", sections: [{ type: "ga" }],
+    status: "active", pricingMode: "section", assignmentMode: "auto", sections: [{ type: "ga", price: null }],
   }) });
   vi.stubGlobal("fetch", read);
   try {

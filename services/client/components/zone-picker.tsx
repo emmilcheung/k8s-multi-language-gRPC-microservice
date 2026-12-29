@@ -4,7 +4,7 @@ import { useActionState, useEffect, useState } from "react";
 import { useQuery } from "urql";
 import { createAutoAssignSeatedOrder } from "@/app/actions/orders";
 import { ZoneBalancesDocument } from "@/lib/graphql/generated";
-import { zoneCents } from "@/lib/listing-price";
+import { zoneCents, zoneChoice } from "@/lib/listing-price";
 import { formatCents } from "@/lib/money";
 import type { SeatingPlan } from "@/lib/types";
 import { Button } from "@/components/ui/button";
@@ -37,19 +37,21 @@ export function ZonePicker({ ticketId, plan, basePrice, limit }: {
     return () => clearInterval(timer);
   }, [refresh]);
 
-  const current = data?.seatingPlan;
-  if (error || (data && !current)) return (
+  if (!data && !error) return <p role="status">Checking availability…</p>;
+  const status = data?.seatingPlan?.status;
+  if (!error && (status === "DRAFT" || status === "ARCHIVED")) return <p role="status">Sales are paused. Check back later.</p>;
+  const current = zoneChoice.safeParse(data?.seatingPlan);
+  if (error || status !== "ACTIVE" || !current.success) return (
     <div role="alert">Availability couldn’t be loaded. <Button onClick={() => refresh({ requestPolicy: "network-only" })}>Try again</Button></div>
   );
-  if (!current) return <p role="status">Checking availability…</p>;
-  if (current.status !== "ACTIVE") return <p role="status">Sales are paused. Check back later.</p>;
 
-  const zones = current.sections.map(s => {
+  const zones = current.data.sections.map(s => {
     const cents = zoneCents(s.price, basePrice);
     // A sold-out zone may still have the zero stored for events priced in the plan.
     return { ...s, left: s.availableSeats, unit: cents === 0 && !s.availableSeats ? null : cents };
   });
-  const active = zones.find(z => z.id === chosen) ?? zones.find(z => z.left > 0) ?? zones[0];
+  const active = zones.find(z => z.id === chosen)
+    ?? zones.find(z => z.left > 0 && z.unit !== null) ?? zones.find(z => z.left > 0) ?? zones[0];
   if (!active) return <p role="status">No zones available.</p>;
   const ga = active.type === "GA";
   const count = Number(quantity);
@@ -86,10 +88,10 @@ export function ZonePicker({ ticketId, plan, basePrice, limit }: {
           <span>Subtotal</span><strong className="font-mono">{formatCents(invalid || active.unit === null ? null : count * active.unit) ?? "—"}</strong>
         </div>
         <div role="alert" className="empty:hidden text-sm text-amber-200">
-          {!active.left ? "Sold out." : overLimit ? "This quantity exceeds your GA buyer limit."
+          {!active.left ? "Sold out." : active.unit === null ? "The price of this zone can’t be shown right now, so it can’t be ordered. Please try again later." : overLimit ? "This quantity exceeds your GA buyer limit."
             : count > active.left ? "Choose fewer places." : submitted === active.id && result.error && zoneRefusal(result.error)}
         </div>
-        <Button className="bg-lime-200 text-slate-950 hover:bg-lime-100" type="submit" disabled={pending || invalid || overLimit}>
+        <Button className="bg-lime-200 text-slate-950 hover:bg-lime-100" type="submit" disabled={pending || invalid || overLimit || active.unit === null}>
           {pending ? "Reserving…" : ga ? "Continue to order" : "Find Best Seats"}
         </Button>
       </form>

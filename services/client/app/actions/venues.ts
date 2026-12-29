@@ -365,7 +365,7 @@ export async function fetchPriceTiers(planId: string): Promise<PriceTier[]> {
   });
   if (!res.ok) return [];
   const data = await res.json();
-  return (data?.priceTiers ?? []) as PriceTier[];
+  return Array.isArray(data?.priceTiers) ? data.priceTiers : [];
 }
 
 /**

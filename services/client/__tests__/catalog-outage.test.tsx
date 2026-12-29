@@ -23,6 +23,7 @@ afterEach(() => { cleanup(); vi.unstubAllGlobals(); vi.useRealTimers(); });
 // A plan id says what its event is: zoned plans take their price from the
 // router, seated ones from the venue REST route.
 const STORED = "99.99";
+const openPlan = { status: "active", pricingMode: "single", assignmentMode: "auto" };
 type Row = { id: string; plan: string };
 const row = (i: number, plan = ""): Row => ({ id: "row-" + i, plan });
 const mixed = (count: number) => Array.from({ length: count }, (_, i) => row(i, ["", "zoned", "seated"][i % 3] && ["", "zoned", "seated"][i % 3] + i));
@@ -36,7 +37,7 @@ function open() {
   const stored = (r: Row) => ({
     // A seated event sells at its ticket price, so that price is right
     // whenever its seats could be counted. Only the REST route is up here.
-    title: "Show " + r.id, price: !r.plan || (site.routerDown && r.plan.startsWith("seated")) ? "20.00" : STORED, quota: 7777, reserved: 1, sold: 2, available: 7774,
+    title: "Show " + r.id, price: !r.plan || (site.routerDown && String(r.plan).startsWith("seated")) ? "20.00" : STORED, quota: 7777, reserved: 1, sold: 2, available: 7774,
     createdAt: new Date(1700000000000 - Number(r.id.slice(4))).toISOString(),
     event: { title: "Show " + r.id, startsAt: "2099-01-01T00:00:00Z", venueName: "Hall" },
   });
@@ -50,7 +51,7 @@ function open() {
     if (custom !== undefined) return custom;
     if (site.venueDown) return Response.json({ message: "unavailable" }, { status: 503 });
     if (live) return Response.json({ counts: { available: 4 } });
-    return Response.json({ status: "active", assignmentMode: "auto", sections: [{ type: plan.startsWith("zoned") ? "ga" : "seated" }] });
+    return Response.json({ ...openPlan, sections: [{ type: plan.startsWith("zoned") ? "ga" : "seated", price: null }] });
   }));
   gateway.query.mockImplementation(async (_, { first, after, id, filter }) => {
     if (site.routerDown) throw new Error("connect ECONNREFUSED");
@@ -164,8 +165,8 @@ const failures: Record<string, [plan: string, read: string, answer: () => unknow
   "server error": ["seated", "plan", () => new Response("", { status: 500 })],
   "rate limit": ["seated", "plan", () => new Response("", { status: 429 })],
   "cut-off body": ["seated", "plan", () => new Response("{")],
-  "unknown status": ["seated", "plan", () => Response.json({ status: "zzz", assignmentMode: "auto", sections: [{ type: "ga" }] })],
-  "unreadable plan": ["seated", "plan", () => Response.json({ status: "active", sections: "many" })],
+  "unknown status": ["seated", "plan", () => Response.json({ ...openPlan, status: "zzz", sections: [{ type: "ga", price: null }] })],
+  "unreadable plan": ["seated", "plan", () => Response.json({ ...openPlan, sections: "many" })],
   "failed seat count": ["seated", "availability", () => new Response("", { status: 502 })],
   "unreadable seat count": ["seated", "availability", () => Response.json({ counts: { available: "4" } })],
   "GraphQL error": ["zoned", "balances", () => Promise.reject(new ApiError(400, "boom", { graphQLErrors: [{ message: "boom" }] }))],
@@ -190,7 +191,7 @@ it.each(Object.keys(failures))("shows one event without a price after a %s", asy
 const refusals: Record<string, [plan: string, read: string, answer: () => unknown]> = {
   "sold-out seats": ["seated", "availability", () => Response.json({ counts: { available: 0 } })],
   "sold-out zones": ["zoned", "balances", () => ({ seatingPlan: { status: "ACTIVE", sections: [{ availableSeats: 0, price: "15.00" }] } })],
-  "a paused plan": ["seated", "plan", () => Response.json({ status: "inactive", assignmentMode: "auto", sections: [{ type: "seated" }] })],
+  "a paused plan": ["seated", "plan", () => Response.json({ ...openPlan, status: "inactive", sections: [{ type: "seated", price: null }] })],
   "a plan that is not open yet": ["zoned", "plan", () => Response.json({ status: "draft" })],
   "a plan paused between the two reads": ["zoned", "balances", () => ({ seatingPlan: { status: "ARCHIVED", sections: [{ availableSeats: 3, price: "15.00" }] } })],
   "no such plan": ["seated", "plan", () => Response.json({ error: "seating plan not found" }, { status: 404 })],
@@ -290,4 +291,13 @@ it("does not let one hanging lookup spoil the rest of the page", async () => {
   const { cards } = await page;
   expect([...cards].filter(([, text]) => UNAVAILABLE.test(text)).map(([id]) => id)).toEqual(["row-3"]);
   expect(cards.size).toBe(20);
+});
+
+it("lists an event without a price when the REST list does not say clearly which plan it has", async () => {
+  site.rows = [row(0), { id: "row-1", plan: 7 as unknown as string }];
+  site.routerDown = true;
+  const { cards, container } = await visit("/?q=Show");
+  expect(cards.get("row-1")).toMatch(UNAVAILABLE);
+  expect(cards.get("row-0")).toContain("$20.00");
+  expect(container.innerHTML).not.toContain(STORED);
 });

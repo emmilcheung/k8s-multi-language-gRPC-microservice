@@ -7,6 +7,7 @@ import { notFound, redirect } from "next/navigation";
 import Link from "next/link";
 import { ApiError, serverApi } from "@/lib/api";
 import { executeQuery } from "@/lib/graphql/execute";
+import { linkedPlanId, purchasePlan } from "@/lib/listing-price";
 import { TicketDetailDocument } from "@/lib/graphql/generated";
 import type { Ticket, SeatingPlan, PriceTier } from "@/lib/types";
 import { fetchPriceTiers } from "@/app/actions/venues";
@@ -43,7 +44,7 @@ async function getTicket(ticketId: string, cookieHeader: string): Promise<Ticket
         available: gql.available,
         maxPerUser: gql.maxPerUser ?? undefined,
         ticketType: gql.ticketType,
-        seatingPlanId: gql.seatingPlan?.id ?? undefined,
+        seatingPlanId: linkedPlanId(gql) ?? undefined,
         event: gql.event
           ? {
               title: gql.event.title,
@@ -110,7 +111,9 @@ export default async function SeatsPage({ params }: Props) {
   try {
     plan = await serverApi<SeatingPlan>(`/api/seating-plans/${planId}`);
     // Without a state nobody knows whether it sells, so that is no answer either.
-    if (!plan?.status) throw new Error("Unreadable seating plan");
+    if (!["active", "draft", "inactive"].includes(plan?.status)) throw new Error("Unreadable seating plan");
+    // Nothing is sold on a plan that is not active, whatever else is wrong with it.
+    if (plan.status === "active") purchasePlan.parse(plan);
   } catch {
     // Plan not found or venue-service unavailable — surface a graceful error.
     return (
@@ -135,7 +138,7 @@ export default async function SeatsPage({ params }: Props) {
     );
   }
 
-  const zoned = plan.assignmentMode === "auto" && plan.sections?.some(s => s.type === "ga");
+  const zoned = plan.assignmentMode === "auto" && Array.isArray(plan.sections) && plan.sections.some(s => s?.type === "ga");
   if (plan.status !== "active") {
     return (
       <div className="flex flex-col gap-8 max-w-4xl mx-auto">

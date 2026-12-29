@@ -20,7 +20,7 @@ beforeEach(() => vi.resetAllMocks());
 afterEach(cleanup);
 
 const events = Array.from({ length: 63 }, (_, i) => ({
-  id: "event-" + i, title: "Show " + i, price: "24.75", priceDecimal: "24.75",
+  id: "event-" + i, title: "Show " + i, price: "24.75", priceDecimal: "24.75", seatingPlan: null,
   createdAt: new Date(1700000000000 + i).toISOString(),
 }));
 
@@ -105,7 +105,7 @@ function model(source: Source, rows: ReturnType<typeof catalog>) {
   vi.stubGlobal("fetch", vi.fn(async (url: string) => {
     calls.plans++;
     if (url.includes("broken")) throw new Error("unreadable");
-    return Response.json({ status: "active", assignmentMode: "auto", sections: [{ type: "ga" }] });
+    return Response.json({ status: "active", assignmentMode: "auto", pricingMode: "section", sections: [{ type: "ga", price: "60.00" }] });
   }));
   gateway.query.mockImplementation(async (_, { first, after, id, filter }) => {
     if (id) {

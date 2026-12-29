@@ -4,15 +4,17 @@ import { print } from "graphql";
 import { ZonePicker, zoneRefusal } from "@/components/zone-picker";
 import { ZoneBalancesDocument } from "@/lib/graphql/generated";
 import type { SeatingPlan } from "@/lib/types";
+import { spoil, spoiled } from "./spoil";
 
 const refresh = vi.fn();
 const order = vi.fn();
+const reply = vi.hoisted(() => ({ value: null as unknown }));
 const balances = { status: "ACTIVE", sections: [
   { id: "a", name: "Floor", type: "GA", price: "20", availableSeats: 6 },
   { id: "b", name: "Club", type: "GA", price: "35", availableSeats: 0 },
   { id: "c", name: "Balcony", type: "SEATED", price: null, availableSeats: 3 },
 ] };
-vi.mock("urql", () => ({ useQuery: () => [{ data: { seatingPlan: balances } }, refresh] }));
+vi.mock("urql", () => ({ useQuery: () => [{ data: reply.value ?? { seatingPlan: balances } }, refresh] }));
 vi.mock("@/app/actions/orders", () => ({
   createAutoAssignSeatedOrder: (...args: unknown[]) => order(...args),
 }));
@@ -20,7 +22,7 @@ const plan = { id: "p", maxSeatsPerOrder: 5, sections: [
   { id: "a", type: "ga", price: "20" }, { id: "b", type: "ga", price: "35" }, { id: "c", type: "seated" },
 ] } as SeatingPlan;
 const picker = <ZonePicker plan={plan} ticketId="t" limit={2} basePrice="40" />;
-afterEach(() => { vi.useRealTimers(); balances.status = "ACTIVE"; });
+afterEach(() => { vi.useRealTimers(); balances.status = "ACTIVE"; reply.value = null; });
 
 it("polls only counts and prices a mixed event without a seat grid", () => {
   vi.useFakeTimers();
@@ -73,3 +75,33 @@ it.each([
   ["Seating plan is not active", /paused/],
   ["Other buyers are taking these seats", /try again/],
 ])("explains %s", (message, expected) => expect(zoneRefusal(message)).toMatch(expected));
+
+it.each(spoiled({
+  "seatingPlan": "plan", "seatingPlan.status": 1, "seatingPlan.sections": "zones",
+  "seatingPlan.sections.0.id": 1, "seatingPlan.sections.0.name": 1, "seatingPlan.sections.0.type": 1,
+  "seatingPlan.sections.0.availableSeats": "6", "seatingPlan.sections.0.price": 20,
+}).filter(([path, , value]) => value !== null || !path.endsWith("price")))(
+  "offers nothing when the balances have %s %s", (path, _, value) => {
+    reply.value = spoil({ seatingPlan: balances }, path, value);
+    render(picker);
+    expect(screen.getByRole("alert")).toHaveTextContent(/couldn’t be loaded/);
+    expect(screen.getAllByRole("button").map(node => node.textContent)).toEqual(["Try again"]);
+    expect(document.body).not.toHaveTextContent("$");
+  });
+
+it("sells a zone with a price of null at the price of the event", () => {
+  reply.value = spoil({ seatingPlan: balances }, "seatingPlan.sections.0.price", null);
+  render(picker);
+  expect(screen.getByRole("button", { name: /Floor.*40.00.*6 left/ })).toBeEnabled();
+  expect(screen.getByRole("button", { name: "Continue to order" })).toBeEnabled();
+});
+
+it.each(["", "free", "-5.00", "10000000000.00"])("does not sell a zone whose price is %j", price => {
+  reply.value = spoil({ seatingPlan: balances }, "seatingPlan.sections.0.price", price);
+  render(picker);
+  // Another zone with places is offered first.
+  expect(screen.getByRole("button", { name: "Find Best Seats" })).toBeEnabled();
+  fireEvent.click(screen.getByRole("button", { name: /Floor.*—/ }));
+  expect(screen.getByRole("alert")).toHaveTextContent(/price of this zone can’t be shown/);
+  expect(screen.getByRole("button", { name: "Continue to order" })).toBeDisabled();
+});

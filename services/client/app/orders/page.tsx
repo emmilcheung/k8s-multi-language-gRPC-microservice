@@ -2,7 +2,7 @@ import { cookies } from "next/headers";
 import { redirect } from "next/navigation";
 import { OrdersPageDocument, TicketDetailDocument, SavedEventsDocument, ZoneBalancesDocument } from "@/lib/graphql/generated";
 import { executeQuery } from "@/lib/graphql/execute";
-import { eventOffer, saleState } from "@/lib/listing-price";
+import { eventOffer, linkedPlanId, saleState } from "@/lib/listing-price";
 import { coerceOrderStatus } from "@/lib/order-status";
 import { withTimeLimit } from "@/lib/time-limit";
 import { OrdersOverview, type OrdersOverviewOrder, type SavedEventItem } from "@/components/orders/orders-overview";
@@ -39,7 +39,7 @@ async function getOrders(cookieHeader: string): Promise<OrdersOverviewOrder[]> {
           title: order.ticket.title,
           price: order.ticket.price,
         },
-        // What the seats cost. The price above is only a placeholder when they have their own.
+        // Prices as this order was made. The one above is of one ticket, or of the cheapest seat.
         seats: order.seats,
         total: order.total,
         event: ticketDetail?.event
@@ -62,9 +62,11 @@ async function getOrders(cookieHeader: string): Promise<OrdersOverviewOrder[]> {
 const PLAN_LOOKUP_MS = 2_500;
 
 /** Price and state as on the event's page. Either is null when it could not be read. */
-async function savedOffer(cookie: string, storedPrice: string, stock?: number, planId?: string) {
-  if (!planId) return { priceDecimal: storedPrice, status: saleState(stock) };
+async function savedOffer(cookie: string, event: { priceDecimal: string; available: number }) {
+  const { priceDecimal: storedPrice, available: stock } = event;
   try {
+    const planId = linkedPlanId(event);
+    if (!planId) return { priceDecimal: storedPrice, status: saleState(stock) };
     const { seatingPlan } = await withTimeLimit(PLAN_LOOKUP_MS, signal =>
       executeQuery(ZoneBalancesDocument, { id: planId }, { cookie, signal }));
     const { price, varies, available, paused } = eventOffer(seatingPlan, storedPrice);
@@ -80,7 +82,7 @@ async function getSavedEvents(cookieHeader: string): Promise<SavedEventItem[]> {
     return await Promise.all(data.savedEvents.edges.map(async (edge) => ({
       id: edge.node.id,
       title: edge.node.event?.title || edge.node.title,
-      ...(await savedOffer(cookieHeader, edge.node.priceDecimal, edge.node.available, edge.node.seatingPlan?.id)),
+      ...(await savedOffer(cookieHeader, edge.node)),
       startsAt: edge.node.event?.startsAt,
       imageUrl: edge.node.event?.imageUrl ?? undefined,
       venueName: edge.node.event?.venueName ?? undefined,

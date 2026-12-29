@@ -18,7 +18,7 @@ import {
 } from "@/lib/graphql/generated";
 import { z } from "zod";
 import { cursorKind, matchesDate, type BrowseChecks } from "@/lib/catalog-filter";
-import { listingOffer } from "@/lib/listing-price";
+import { linkedPlanId, listedPlan, listingOffer } from "@/lib/listing-price";
 import { toCents } from "@/lib/money";
 import { withTimeLimit } from "@/lib/time-limit";
 import type { ListedTicket, Ticket } from "@/lib/types";
@@ -58,15 +58,6 @@ const PAGE_MS = 10_000;
 const failedPage: TicketPage = { tickets: [], cursor: null, hasMore: false, failed: true };
 
 const planState = z.object({ status: z.enum(["active", "draft", "inactive"]) });
-const listingPlan = z.object({
-  assignmentMode: z.enum(["auto", "manual"]),
-  pricingMode: z.enum(["single", "section", "seat"]).optional(),
-  sections: z.array(z.object({
-    type: z.enum(["ga", "seated"]),
-    price: z.string().nullable().optional(),
-  })).min(1),
-});
-
 const seatCounts = z.object({ counts: z.object({ available: z.number().int().nonnegative() }) });
 const noSuchPlan = z.object({ error: z.literal("seating plan not found") });
 
@@ -91,8 +82,8 @@ async function availablePlanTicket(ticket: Ticket, planId: string, signal: Abort
   const body = await readPlan(planId, signal);
   if (body === null || planState.parse(body).status !== "active") return null;
 
-  const plan = listingPlan.parse(body);
-  if (plan.pricingMode === "section" || plan.sections.some(s => s.type === "ga" || s.price != null)) {
+  const plan = listedPlan.parse(body);
+  if (plan.pricingMode === "section" || plan.sections.some(s => s.type === "ga" || s.price !== null)) {
     const balances = await executeQuery(ZoneBalancesDocument, { id: planId }, { signal });
     const offer = listingOffer(balances.seatingPlan, ticket.price);
     return offer && { ...ticket, ...offer };
@@ -113,7 +104,8 @@ function withoutPrice({ id, title, ticketType, seatingPlanId, event }: Ticket): 
   };
 }
 
-type Batch = { rows: Array<{ ticket: Ticket; cursor: string }>; end: string | null; more: boolean };
+/** `unlinked` marks a reply that does not say whether the event has a seating plan. */
+type Batch = { rows: Array<{ ticket: Ticket; cursor: string; unlinked?: boolean }>; end: string | null; more: boolean };
 
 async function graphqlBatch(first: number, after: string | null, filter: TicketFilter | undefined, signal: AbortSignal): Promise<Batch> {
   const cookieHeader = (await cookies()).toString();
@@ -133,11 +125,20 @@ async function graphqlBatch(first: number, after: string | null, filter: TicketF
   return {
     end: endCursor ?? null,
     more: hasNextPage,
-    rows: data.ticketsConnection.edges.map(({ node, cursor }) => ({ cursor, ticket: {
-      id: node.id, title: node.title, price: node.priceDecimal, available: node.available,
-      ticketType: node.ticketType, seatingPlanId: node.seatingPlan?.id ?? null,
-      event: node.event ? { title: node.event.title, startsAt: node.event.startsAt, venueName: node.event.venueName } : undefined,
-    } as unknown as Ticket })),
+    rows: data.ticketsConnection.edges.map(({ node, cursor }) => {
+      let seatingPlanId: string | null = null;
+      let unlinked = false;
+      try {
+        seatingPlanId = linkedPlanId(node);
+      } catch {
+        unlinked = true;
+      }
+      return { cursor, unlinked, ticket: {
+        id: node.id, title: node.title, price: node.priceDecimal, available: node.available,
+        ticketType: node.ticketType, seatingPlanId,
+        event: node.event ? { title: node.event.title, startsAt: node.event.startsAt, venueName: node.event.venueName } : undefined,
+      } as unknown as Ticket };
+    }),
   };
 }
 
@@ -150,6 +151,8 @@ async function restBatch(first: number, after: string | null, filter?: TicketFil
   const tickets = await serverApi<Array<Ticket & { cursor?: string }>>(`/api/tickets?${params.toString()}`);
   const rows = tickets.map(ticket => ({
     ticket,
+    // This route leaves the id out when there is no plan, so only a wrong type is unclear.
+    unlinked: ticket.seatingPlanId != null && typeof ticket.seatingPlanId !== "string",
     cursor: filter?.sort ? ticket.cursor ?? "" :
       ticket.createdAt ? `${Date.parse(ticket.createdAt)}:${ticket.id}` : ticket.id,
   }));
@@ -228,9 +231,11 @@ export async function fetchTicketPageViaGraphQL(after: string | null, filter?: T
     for (let i = 0; i < batch.rows.length;) {
       const chunk = batch.rows.slice(i, i + PLAN_CONCURRENCY);
       const pending: Array<Promise<ListedTicket | null> | ListedTicket | null> = [];
-      for (const { ticket } of chunk) {
+      for (const { ticket, unlinked } of chunk) {
         if (!matchesDate(ticket, checks.date, now)) {
           pending.push(null);
+        } else if (unlinked) {
+          pending.push(withoutPrice({ ...ticket, seatingPlanId: undefined }));
         } else if (ticket.seatingPlanId) {
           // Only the live price can decide whether a linked plan matches.
           if (!lookupsOver()) {
