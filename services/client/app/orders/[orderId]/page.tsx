@@ -89,6 +89,7 @@ const STEP_ORDER: Record<Order["status"], number> = {
   created: 0,
   awaiting_payment: 1,
   cancelled: -1,
+  refunded: -1,
   complete: 2,
 };
 
@@ -157,7 +158,10 @@ export default async function OrderDetailPage({ params }: Props) {
       )}
 
       {/* Header + Step Bar (V2 design) */}
-      {!isCancelled && (
+      {order.status === "refunded" && (
+        <h1 className="text-2xl font-semibold tracking-tight text-ink">Order refunded</h1>
+      )}
+      {!isCancelled && order.status !== "refunded" && (
         <div className="flex items-start justify-between gap-8">
           <div className="flex flex-col gap-2">
             <p className="text-xs tracking-widest uppercase font-semibold text-mute">Checkout</p>

@@ -2,8 +2,10 @@ package com.ticketing.orders.integration;
 
 import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.ObjectMapper;
+import com.ticketing.orders.entity.CancelReason;
 import com.ticketing.orders.entity.OrderStatus;
 import com.ticketing.orders.entity.OrderTicket;
+import com.ticketing.orders.event.RefundCompleted;
 import com.ticketing.orders.grpc.FinalizeReservationRequest;
 import com.ticketing.orders.grpc.FinalizeReservationResponse;
 import com.ticketing.orders.grpc.ReleaseReservationRequest;
@@ -22,6 +24,8 @@ import io.grpc.Status;
 import io.grpc.inprocess.InProcessChannelBuilder;
 import io.grpc.inprocess.InProcessServerBuilder;
 import io.grpc.stub.StreamObserver;
+import org.apache.kafka.clients.admin.Admin;
+import org.apache.kafka.common.TopicPartition;
 import org.junit.jupiter.api.*;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.webmvc.test.autoconfigure.AutoConfigureMockMvc;
@@ -38,6 +42,7 @@ import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.test.web.servlet.MvcResult;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.kafka.core.KafkaTemplate;
+import org.springframework.transaction.support.TransactionTemplate;
 import org.testcontainers.containers.GenericContainer;
 import org.testcontainers.containers.KafkaContainer;
 import org.testcontainers.containers.PostgreSQLContainer;
@@ -273,6 +278,7 @@ class OrderIntegrationTest {
     @Autowired OrderService orderService;
     @Autowired KafkaTemplate<String, String> kafkaTemplate;
     @Autowired JdbcTemplate jdbcTemplate;
+    @Autowired TransactionTemplate transactions;
 
     private final UUID userId = UUID.randomUUID();
     private UUID ticketId;
@@ -629,6 +635,84 @@ class OrderIntegrationTest {
 
     // ── Kafka consumer integration ────────────────────────────────────────────
 
+    private String refundNotice(UUID id, UUID payment) {
+        return """
+                {"type":"payments.refund.completed","source":"payment-service","time":"2026-01-02T00:00:00Z",
+                 "data":{"orderId":"%s","userId":"%s","paymentId":"%s","refundId":"%s","amount":2345}}
+                """.formatted(id, userId, payment, UUID.randomUUID());
+    }
+
+    private List<String> transitionTopics(UUID id) {
+        return jdbcTemplate.queryForList("""
+                SELECT topic FROM outbox WHERE partition_key = ? AND topic <> 'orders.order.created'
+                ORDER BY created_at
+                """, String.class, id.toString());
+    }
+
+    @Test
+    void openRefundDeadLettersThenReplaysAfterNormalCompletion() throws Exception {
+        stubTicketService.idempotentReserve = true;
+        UUID id = createOrderAndReturnId(ticketId, userId);
+        UUID payment = UUID.randomUUID();
+        String event = refundNotice(id, payment);
+        UUID next = createOrderAndReturnId(ticketId, userId);
+        orderService.markComplete(next, 2345);
+
+        kafkaTemplate.send(RefundCompleted.TOPIC, 0, id.toString(), event).get(10, TimeUnit.SECONDS);
+        kafkaTemplate.send(RefundCompleted.TOPIC, 0, next.toString(), refundNotice(next, UUID.randomUUID()))
+                .get(10, TimeUnit.SECONDS);
+        assertDeadLettered(RefundCompleted.TOPIC, event);
+        awaitCondition(() -> orderRepository.findById(next).orElseThrow().getRefundedAt() != null);
+        assertThat(orderService.getOrder(id, userId).getStatus()).isEqualTo(OrderStatus.CREATED);
+        assertThat(transitionTopics(id)).isEmpty();
+
+        publish("payments.payment.captured", """
+                {"data":{"orderId":"%s","paymentId":"%s","amount":2499}}
+                """.formatted(id, payment));
+        awaitOrderStatus(id, OrderStatus.COMPLETE);
+        assertThat(transitionTopics(id)).containsExactly("orders.order.completed");
+        kafkaTemplate.send(RefundCompleted.TOPIC, 0, id.toString(), event).get(10, TimeUnit.SECONDS);
+        var sent = kafkaTemplate.send(RefundCompleted.TOPIC, 0, id.toString(), event)
+                .get(10, TimeUnit.SECONDS).getRecordMetadata();
+        try (Admin admin = Admin.create(java.util.Map.of("bootstrap.servers", kafka.getBootstrapServers()))) {
+            awaitCondition(() -> {
+                var offset = admin.listConsumerGroupOffsets("order-service")
+                        .partitionsToOffsetAndMetadata().get(5, TimeUnit.SECONDS)
+                        .get(new TopicPartition(RefundCompleted.TOPIC, 0));
+                return offset != null && offset.offset() == sent.offset() + 1;
+            });
+        }
+        // Simulate a V14 writer omitting all new columns.
+        jdbcTemplate.update("UPDATE orders SET status = 'COMPLETE', version = version + 1 WHERE id = ?", id);
+        assertThat(orderService.getOrder(id, userId).getStatus()).isEqualTo(OrderStatus.REFUNDED);
+        assertThat(orderService.getOrder(id, userId).getTotal()).isEqualTo("24.99");
+        assertThat(transitionTopics(id)).containsExactly("orders.order.completed", "orders.order.refunded");
+    }
+
+    @Test
+    void buyerCancellationWaitsForRejectedRefundWithoutLosingItsVersion() throws Exception {
+        UUID id = createOrderAndReturnId(ticketId, userId);
+        RefundCompleted notice = RefundCompleted.parse(objectMapper, refundNotice(id, UUID.randomUUID()));
+        try (var pool = Executors.newSingleThreadExecutor()) {
+            var cancellation = transactions.execute(tx -> {
+                // Keep the listener's row lock until the buyer's UPDATE is actually blocked.
+                tx.setRollbackOnly();
+                Assertions.assertThrows(IllegalArgumentException.class, () -> orderService.markRefunded(notice));
+                var result = pool.submit(() -> orderService.cancelOrder(id, userId));
+                Assertions.assertDoesNotThrow(() -> awaitCondition(() -> jdbcTemplate.queryForObject("""
+                        SELECT EXISTS (SELECT 1 FROM pg_locks
+                            WHERE NOT granted AND pg_backend_pid() = ANY(pg_blocking_pids(pid)))
+                        """, Boolean.class)));
+                return result;
+            });
+            assertThat(cancellation.get(10, TimeUnit.SECONDS).getStatus()).isEqualTo(OrderStatus.CANCELLED);
+        }
+        var order = orderRepository.findById(id).orElseThrow();
+        assertThat(order.getCancelReason()).isEqualTo(CancelReason.CANCELLED_BY_USER);
+        assertThat(order.getRefundedAt()).isNull();
+        assertThat(transitionTopics(id)).containsExactly("orders.order.cancelled");
+    }
+
     @Test
     void paymentCapturedEvent_marks_order_complete() throws Exception {
         UUID orderId = createOrderAndReturnId(ticketId, userId);
@@ -762,6 +846,14 @@ class OrderIntegrationTest {
         String topic = "expiration.order.expiration_complete";
         String poison = "{not-json " + UUID.randomUUID();
 
+        long start = System.currentTimeMillis();
+        publish(topic, poison);
+        assertDeadLettered(topic, poison);
+        // Exponential back-off (1s, 2s, 4s) means the record cannot be dead-lettered before the retries ran.
+        assertThat(System.currentTimeMillis() - start).isGreaterThanOrEqualTo(6_500L);
+    }
+
+    private void assertDeadLettered(String topic, String poison) throws Exception {
         java.util.Properties props = new java.util.Properties();
         props.put(org.apache.kafka.clients.consumer.ConsumerConfig.BOOTSTRAP_SERVERS_CONFIG,
                 kafka.getBootstrapServers());
@@ -772,8 +864,6 @@ class OrderIntegrationTest {
         props.put(org.apache.kafka.clients.consumer.ConsumerConfig.VALUE_DESERIALIZER_CLASS_CONFIG,
                 org.apache.kafka.common.serialization.StringDeserializer.class.getName());
 
-        long start = System.currentTimeMillis();
-        publish(topic, poison);
         // The .dlq topic is auto-created by this test broker when the first record is
         // dead-lettered, after the back-off (1s + 2s + 4s). Subscribing earlier races topic
         // creation. (Managed Kafka does not auto-create; DeadLetterRoutingIntegrationTest
@@ -796,8 +886,6 @@ class OrderIntegrationTest {
             assertThat(dead.headers().lastHeader("kafka_dlt-original-topic")).isNotNull();
             assertThat(dead.headers().lastHeader("kafka_dlt-exception-fqcn")).isNotNull();
         }
-        // Exponential back-off (1s, 2s, 4s) means the record cannot be dead-lettered before the retries ran.
-        assertThat(System.currentTimeMillis() - start).isGreaterThanOrEqualTo(6_500L);
     }
 
     // ── Helpers ───────────────────────────────────────────────────────────────

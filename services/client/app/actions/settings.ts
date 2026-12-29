@@ -18,6 +18,7 @@ import {
 import { coerceOrderStatus } from "@/lib/order-status";
 import type {
   BillingAddress,
+  Order,
   Preferences,
   Profile,
   SavedPaymentMethod,
@@ -27,7 +28,7 @@ import type {
 /** Narrow order summary for settings page: only the fields actually used/fetched */
 export interface OrderSummary {
   id: string;
-  status: "created" | "awaiting_payment" | "cancelled" | "complete";
+  status: Order["status"];
   createdAt: string;
 }
 

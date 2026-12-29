@@ -57,8 +57,7 @@ public record OrderAmounts(
      *
      * <p>A general-admission order may have no recorded price: it was completed before
      * {@code unit_price} existed. If its captured amount is known, every part is worked back
-     * from it. If not, nothing records what was paid, and the current ticket price is all
-     * there is to show.
+     * from it. Without a capture or full refund amount, fall back to the current ticket price.
      */
     public static OrderAmounts of(Order order, List<OrderSeat> seats) {
         boolean seated = seats != null && !seats.isEmpty();
@@ -68,10 +67,15 @@ public record OrderAmounts(
         } else if (order.getUnitPrice() != null) {
             recorded = ofUnits(order.getUnitPrice(), order.getQuantity());
         }
-        if (order.getCapturedAmount() == null) {
+        // Full refunds provide a display fallback only. Never infer capture from them.
+        Integer amount = order.getCapturedAmount();
+        if (amount == null && order.hasVisibleRefund()) {
+            amount = order.getRefundAmount();
+        }
+        if (amount == null) {
             return recorded != null ? recorded : ofUnits(currentTicketPrice(order), order.getQuantity());
         }
-        BigDecimal captured = BigDecimal.valueOf(order.getCapturedAmount(), 2);
+        BigDecimal captured = BigDecimal.valueOf(amount, 2);
         if (recorded != null && captured.compareTo(recorded.total) == 0) {
             return recorded;
         }

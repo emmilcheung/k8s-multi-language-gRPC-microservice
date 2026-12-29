@@ -121,6 +121,15 @@ export default async function AdmissionPage({ params, searchParams }: Props) {
     }
     if (orderLookup.kind === "failed") return failed;
     if (!order) notFound();
+    if (order.status === "refunded") {
+      return (
+        <PassNotice
+          title="This order was refunded"
+          message="There are no passes to show for this order."
+          orderId={order.id}
+        />
+      );
+    }
     if (order.status === "cancelled") {
       return (
         <PassNotice

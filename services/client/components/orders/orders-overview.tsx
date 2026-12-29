@@ -82,6 +82,7 @@ function formatDuration(ms: number): string {
 }
 
 function getOrderPhase(order: OrdersOverviewOrder, now: Date): OrdersTab {
+  if (order.status === "refunded") return "refunded";
   if (order.status === "cancelled") return "past";
 
   const startsAt = order.event?.startsAt ? new Date(order.event.startsAt) : null;
@@ -103,6 +104,10 @@ function getStatusBadge(order: OrdersOverviewOrder, tab: OrdersTab) {
 
   if (order.status === "cancelled") {
     return { label: "Cancelled", tone: "neutral" as const, dot: false };
+  }
+
+  if (tab === "refunded") {
+    return { label: "Refunded", tone: "neutral" as const, dot: false };
   }
 
   if (tab === "past") {
@@ -195,7 +200,7 @@ function OrderRow({ order, tab }: { order: OrdersOverviewOrder; tab: OrdersTab }
       ? `/tickets/${order.ticket.id}/admission?orderId=${order.id}`
       : `/orders/${order.id}`;
   const actionLabel =
-    order.status === "complete" ? "Open pass" : order.status === "cancelled" ? "View order" : `Pay ${formatTotal(total)}`;
+    order.status === "complete" ? "Open pass" : order.status === "cancelled" || order.status === "refunded" ? "View order" : `Pay ${formatTotal(total)}`;
 
   return (
     <Card className="overflow-hidden py-0">
@@ -411,13 +416,13 @@ export function OrdersOverview({ orders, savedEvents = [] }: OrdersOverviewProps
         {activeTab === "saved" && savedEvents.length > 0 && savedEvents.map((item) => (
           <SavedEventRow key={item.id} item={item} />
         ))}
-        {activeTab === "refunded" && (
+        {activeTab === "refunded" && tabbedOrders.refunded.length === 0 && (
           <PlaceholderTab
             title="No refunded orders yet"
-            description="Refund history is wired in a later phase, so this tab stays empty for now."
+            description="Orders appear here once your refund is complete."
           />
         )}
-        {(activeTab === "upcoming" || activeTab === "past") &&
+        {activeTab !== "saved" &&
           tabbedOrders[activeTab].map((order) => (
             <OrderRow key={order.id} order={order} tab={activeTab} />
           ))}

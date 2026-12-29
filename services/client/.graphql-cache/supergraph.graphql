@@ -537,6 +537,7 @@ enum OrderStatus
   CREATED @join__enumValue(graph: ORDERS)
   AWAITING_PAYMENT @join__enumValue(graph: ORDERS)
   COMPLETE @join__enumValue(graph: ORDERS)
+  REFUNDED @join__enumValue(graph: ORDERS)
   CANCELLED @join__enumValue(graph: ORDERS)
 }
 
