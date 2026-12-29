@@ -21,7 +21,7 @@ import {
   ZoneBalancesDocument,
   TicketsBrowseDocument,
 } from "@/lib/graphql/generated";
-import { listingOffer } from "@/lib/listing-price";
+import { eventOffer, listingOffer } from "@/lib/listing-price";
 import { withTimeLimit } from "@/lib/time-limit";
 import type { EventTicket, Ticket } from "@/lib/types";
 import { buttonVariants } from "@/components/ui/button-variants";
@@ -143,9 +143,9 @@ export async function generateMetadata() {
 export default async function TicketDetailPage({ params }: Props) {
   const { ticketId } = await params;
 
-  let ticket: EventTicket;
+  let stored: Ticket;
   try {
-    ticket = await getTicket(ticketId);
+    stored = await getTicket(ticketId);
   } catch (error) {
     if (!(error instanceof ApiError) || error.status !== 404) {
       throw error;
@@ -153,29 +153,32 @@ export default async function TicketDetailPage({ params }: Props) {
     notFound();
   }
 
-  const isSeated = Boolean(ticket.seatingPlanId);
-  // Zoned tickets store zero quota and may have a zero base price. Only the
-  // plan knows the actual supply and the prices shown at checkout.
-  const plan = ticket.seatingPlanId
-    ? await getPlan(ticket.seatingPlanId).catch(() => undefined)
-    : null;
-  const listed = plan?.assignmentMode === "AUTO" && plan.sections.some(s => s.type === "GA")
-    ? plan.sections : null;
-  const zones = listed?.every(zone => Number.isFinite(Number(zone.price ?? ticket.price))) ? listed : null;
-  const unknown = plan === undefined || (listed !== null && !zones);
-  const paused = !!zones && plan?.status !== "ACTIVE";
-  const basePrice = ticket.price;
-  if (zones) {
-    const available = zones.reduce((sum, zone) => sum + zone.availableSeats, 0);
-    const selling = zones.filter(zone => zone.availableSeats > 0);
-    const price = Math.min(...(selling.length ? selling : zones).map(zone => Number(zone.price ?? basePrice)));
-    ticket = { ...ticket, price: price.toFixed(2), available, ticketType: "GA zones" };
+  let ticket: EventTicket = stored;
+  const isSeated = Boolean(stored.seatingPlanId);
+  // Events with a plan store zero quota and may have a zero base price. Only
+  // the plan knows the actual supply and the prices shown at checkout.
+  const basePrice = stored.price;
+  let offer: ReturnType<typeof eventOffer> | null = null;
+  let zones: NonNullable<Awaited<ReturnType<typeof getPlan>>>["sections"] | null = null;
+  if (stored.seatingPlanId) {
+    try {
+      const plan = await getPlan(stored.seatingPlanId);
+      offer = eventOffer(plan, basePrice);
+      if (plan?.assignmentMode === "AUTO" && plan.sections.some(s => s.type === "GA")) zones = plan.sections;
+    } catch {
+      // The page then states neither price nor availability.
+    }
+    // Everything on the ticket is sent to the browser, so what is stored on it goes.
+    ticket = {
+      ...ticket,
+      price: offer?.price ?? null,
+      available: offer?.available,
+      quota: undefined, reserved: undefined, sold: undefined,
+      ...(zones && { ticketType: "GA zones" }),
+    };
   }
-  if (unknown) {
-    // The stored price and stock may be wrong for this event, and everything
-    // on the ticket is sent to the browser.
-    ticket = { ...ticket, price: null, quota: undefined, reserved: undefined, sold: undefined, available: undefined };
-  }
+  const unknown = isSeated && !offer;
+  const paused = offer?.paused ?? false;
 
   // GA max-per-order: honour maxPerUser if set; fall back to quota cap at 10; default 1.
   const gaMaxQuantity = ticket.quota
@@ -184,14 +187,15 @@ export default async function TicketDetailPage({ params }: Props) {
 
   const relatedEvents = await getRelatedEvents(ticket.id).catch(() => []);
 
-  // GA availability: compute coarse bucket from quota counters.
-  // For seated tickets the seats page handles per-section availability.
+  // GA availability: compute coarse bucket from quota counters. A plan without
+  // GA zones is on sale or sold out; its seats page handles the rest.
   const gaRemaining =
     !isSeated && ticket.quota != null
       ? Math.max(0, ticket.quota - (ticket.reserved ?? 0) - (ticket.sold ?? 0))
       : null;
 
-  const availability = coarseAvailability(zones ? ticket.available ?? null : isSeated ? null : gaRemaining);
+  const availability = coarseAvailability(
+    zones || (isSeated && ticket.available === 0) ? ticket.available ?? null : gaRemaining);
 
   // GA purchase gate: only block when sold out / unavailable at the coarse level.
   // "isReserved" is not derivable without a cookie, so we skip that gate on the
@@ -299,7 +303,7 @@ export default async function TicketDetailPage({ params }: Props) {
           </div>
 
           {/* Quick facts strip */}
-          <QuickFacts ticket={ticket} gaRemaining={null} zoned={!!zones} paused={paused} />
+          <QuickFacts ticket={ticket} gaRemaining={null} startingPrice={!!zones || !!offer?.varies} paused={paused} />
 
           {/* About section */}
           {ticket.event?.description ? (

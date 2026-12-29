@@ -35,6 +35,9 @@ export function PurchasePanel({
 }: PurchasePanelProps) {
 
   const price = ticket.price === null ? null : `$${parseFloat(ticket.price).toFixed(2)}`;
+  const unread = price === null && ticket.available === undefined;
+  const status = paused ? "Sales paused" : (ticket.available ?? 0) > 0 ? "On sale" : "Sold out";
+  const noPrice = unread ? "Price unavailable right now" : status;
   const renderPrimaryAction = (compact = false) => {
     if (purchaseGate) {
       if (purchaseGate.label === "Already Reserved") {
@@ -75,7 +78,7 @@ export function PurchasePanel({
         {/* From-price ribbon */}
         <div className="flex items-end justify-between gap-3 border-b border-line px-[18px] py-4">
           {price === null ? (
-            <p className="text-sm text-mute">Price unavailable right now</p>
+            <p className="text-sm text-mute">{noPrice}</p>
           ) : (
             <div className="flex flex-col gap-0.5">
               <span className="text-[11px] font-semibold uppercase tracking-[0.08em] text-mute">From</span>
@@ -87,7 +90,7 @@ export function PurchasePanel({
               </div>
             </div>
           )}
-          {!zoned && (ticket.available ?? 0) > 0 && (
+          {!isSeated && (ticket.available ?? 0) > 0 && (
             <Badge tone="warn" dot>{ticket.available} left</Badge>
           )}
         </div>
@@ -97,11 +100,7 @@ export function PurchasePanel({
           {/* Ticket type badges */}
           <div className="flex flex-wrap gap-2">
             <Badge tone="accent">{ticket.ticketType ?? "General"}</Badge>
-            {price !== null && (
-              <Badge tone="neutral" dot>
-                {paused ? "Sales paused" : (ticket.available ?? 0) > 0 ? "On sale" : "Sold out"}
-              </Badge>
-            )}
+            {!unread && <Badge tone="neutral" dot>{status}</Badge>}
             {isSeated && !zoned && (
               <Badge tone="accent">
                 <MapPin className="mr-1 h-3 w-3" />
@@ -143,7 +142,7 @@ export function PurchasePanel({
         <div className="mx-auto flex max-w-6xl flex-wrap items-end gap-3">
           <div className="shrink-0">
             {price === null ? (
-              <p className="text-sm text-mute">Price unavailable right now</p>
+              <p className="text-sm text-mute">{noPrice}</p>
             ) : (
               <>
                 <div className="text-[11px] uppercase tracking-wider text-mute">From</div>

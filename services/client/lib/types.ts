@@ -84,7 +84,7 @@ export interface Ticket {
   createdAt?: string;
 }
 
-/** An event page's ticket. `price` is null, and the stock is left out, when they could not be read. */
+/** An event page's ticket. `price` is null when there is none to show; the stock is left out when it could not be read. */
 export type EventTicket = Omit<Ticket, "price"> & { price: string | null };
 
 /** An event on a public list. `price` is null when the live price could not be read. */

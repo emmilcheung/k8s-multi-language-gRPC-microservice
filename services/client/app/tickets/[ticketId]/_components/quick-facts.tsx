@@ -7,11 +7,12 @@ import type { EventTicket } from "@/lib/types";
 interface QuickFactsProps {
   ticket: EventTicket;
   gaRemaining: number | null;
-  zoned?: boolean;
+  /** The price is the lowest of several. */
+  startingPrice?: boolean;
   paused?: boolean;
 }
 
-export function QuickFacts({ ticket, gaRemaining, zoned, paused }: QuickFactsProps) {
+export function QuickFacts({ ticket, gaRemaining, startingPrice, paused }: QuickFactsProps) {
   const dateStr = ticket.event?.startsAt
     ? new Date(ticket.event.startsAt).toLocaleDateString("en-US", {
         weekday: "short",
@@ -21,6 +22,7 @@ export function QuickFacts({ ticket, gaRemaining, zoned, paused }: QuickFactsPro
     : "—";
 
   const venueStr = ticket.event?.venueName ?? "TBA";
+  const unread = ticket.price === null && ticket.available === undefined;
 
   return (
     <div className="border-y border-line py-4 grid grid-cols-2 sm:grid-cols-4 gap-4">
@@ -49,10 +51,10 @@ export function QuickFacts({ ticket, gaRemaining, zoned, paused }: QuickFactsPro
       {/* Price */}
       <div className="flex flex-col gap-2">
         <div className="text-xs text-mute uppercase tracking-wider font-medium">
-          {zoned ? "From" : "Price"}
+          {startingPrice && ticket.price !== null ? "From" : "Price"}
         </div>
         {ticket.price === null ? (
-          <span className="text-sm text-mute">Price unavailable right now</span>
+          <span className="text-sm text-mute">{unread ? "Price unavailable right now" : "—"}</span>
         ) : (
           <span className="text-sm font-semibold text-ink font-mono tabular-nums">
             ${parseFloat(ticket.price).toFixed(2)}
@@ -65,7 +67,7 @@ export function QuickFacts({ ticket, gaRemaining, zoned, paused }: QuickFactsPro
         <div className="text-xs text-mute uppercase tracking-wider font-medium">
           Status
         </div>
-        {ticket.price === null ? (
+        {unread ? (
           <span className="text-sm text-mute">See the seat map</span>
         ) : gaRemaining != null ? (
           <span className="text-sm font-semibold text-ink font-mono tabular-nums">
