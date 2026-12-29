@@ -920,11 +920,9 @@ func (r *MongoTicketRepository) FindAll(ctx context.Context, p PaginationParams)
 	// For GA tickets: sold < quota (has remaining inventory).
 	// For SEATED tickets: seatingPlanId must be non-empty (availability managed by venue-service).
 	if p.AvailableOnly {
-		var plan any = "$seatingPlanId"
-		// Hydrated OpenSearch matches use the same availability rule as relevance.
-		if p.MatchIDs != nil {
-			plan = bson.M{"$ifNull": bson.A{"$seatingPlanId", ""}}
-		}
+		// An unzoned GA event has no seatingPlanId field at all; comparing the
+		// missing field with "" would count it as having a plan.
+		plan := bson.M{"$ifNull": bson.A{"$seatingPlanId", ""}}
 		exprConditions = append(exprConditions, bson.M{
 			"$or": bson.A{
 				// GA tickets: must have sold < quota (available inventory)
