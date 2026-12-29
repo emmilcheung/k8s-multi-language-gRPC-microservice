@@ -251,7 +251,7 @@ export function OrderPaymentForm({
   }, [expiresAt]);
 
   // Poll order status up to a reasonable timeout to confirm payment completion.
-  // If order reaches "complete" or "cancelled", we consider confirmation successful.
+  // Refresh on any terminal state, including a refund that overtook confirmation.
   // If timeout is hit, we stop polling and show a clear message to the user.
   const pollOrderStatus = async (maxWaitMs: number = 30000): Promise<boolean> => {
     const pollIntervalMs = 1000;
@@ -273,7 +273,7 @@ export function OrderPaymentForm({
         }
 
         // If order reached a terminal state, confirm success
-        if (order.status === "complete" || order.status === "cancelled") {
+        if (order.status === "complete" || order.status === "cancelled" || order.status === "refunded") {
           return true;
         }
 

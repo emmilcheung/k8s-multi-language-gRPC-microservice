@@ -301,7 +301,7 @@ describe("OrderPaymentForm", () => {
     expect(screen.getByRole("button", { name: /try this one/i })).toBeInTheDocument();
   });
 
-  it("polls order status after successful submitPayment action and calls router.refresh", async () => {
+  it.each(["complete", "refunded"])("refreshes after payment polling reaches %s", async (terminal) => {
     const originalPublishableKey = process.env.NEXT_PUBLIC_STRIPE_PUBLISHABLE_KEY;
     process.env.NEXT_PUBLIC_STRIPE_PUBLISHABLE_KEY = "pk_test_mock";
 
@@ -311,8 +311,7 @@ describe("OrderPaymentForm", () => {
     const fetchSpy = vi.fn((url: string) => {
       if (url === "/api/orders/ord-1/status") {
         statusPollCount++;
-        // Return "processing" on first poll, then "complete" on second
-        const orderStatus = statusPollCount === 1 ? "processing" : "complete";
+        const orderStatus = statusPollCount === 1 ? "processing" : terminal;
         return Promise.resolve(
           new Response(
             JSON.stringify({
@@ -403,7 +402,7 @@ describe("OrderPaymentForm", () => {
         expect(statusPollCount).toBeGreaterThanOrEqual(2);
       }, { timeout: 5000 });
 
-      // Verify router.refresh was called when order status became complete
+      // Verify router.refresh was called when the order became terminal
       expect(routerRefreshMock).toHaveBeenCalled();
 
       // Verify no error is displayed

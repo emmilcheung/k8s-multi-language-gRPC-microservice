@@ -104,3 +104,21 @@ it("asks for the plan and the seat prices it needs", () => {
   expect(print(OrdersPageDocument)).toContain("total");
   expect(print(OrdersPageDocument)).toMatch(/seats\s*\{[^}]*price/);
 });
+
+it("counts a refunded order only in Refunded and excludes its charge from spending", async () => {
+  orders = [{
+    id: "returned", userId: "buyer", status: "REFUNDED", quantity: 1, seats: [],
+    total: "23.45", ticket: { id: "show", title: "Returned show", price: "89.00" },
+  }];
+  const { container } = render(await OrdersPage());
+  expect(screen.getByRole("tab", { name: /upcoming/i })).toHaveTextContent("Upcoming0");
+  expect(container).not.toHaveTextContent(/Returned show|23.45/);
+  expect(container).toHaveTextContent("$0.00");
+  const tab = screen.getByRole("tab", { name: /refunded/i });
+  expect(tab).toHaveTextContent("Refunded1");
+  fireEvent.click(tab);
+  expect(container).toHaveTextContent("Returned show");
+  expect(container).toHaveTextContent("$23.45");
+  expect(container).not.toHaveTextContent(/Pay now|Pay \$|Open pass|No refunded orders/);
+  expect(screen.getByRole("link", { name: /view order/i })).toHaveAttribute("href", "/orders/returned");
+});

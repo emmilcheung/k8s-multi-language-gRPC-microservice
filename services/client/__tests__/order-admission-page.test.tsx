@@ -52,6 +52,25 @@ describe("Order admission entry point", () => {
     serverApiMock.mockResolvedValue({ paymentMethods: [] });
   });
 
+  it("shows the captured total without checkout or another refund after a refund", async () => {
+    orderQueryMock.mockResolvedValue({
+      data: {
+        order: {
+          id: "returned", userId: "buyer", status: "REFUNDED", quantity: 1,
+          total: "23.45", expiresAt: "2099-01-01T00:00:00Z", createdAt: "2026-01-01T00:00:00Z",
+          ticket: { id: "ticket", title: "Show", price: "89.00" },
+        },
+        currentUser: { id: "buyer", paymentMethods: [] },
+      },
+    });
+    const { default: OrderDetailPage } = await import("@/app/orders/[orderId]/page");
+    const { container } = render(await OrderDetailPage({ params: Promise.resolve({ orderId: "returned" }) }));
+    expect(container).toHaveTextContent("Order refunded");
+    expect(container).toHaveTextContent("$23.45");
+    expect(container).not.toHaveTextContent(/Request refund|Payment Complete|Pay now|You're going/);
+    expect(container.querySelector("form")).toBeNull();
+  });
+
   it("shows admission pass link for completed orders", async () => {
     orderQueryMock.mockResolvedValue({
       data: {

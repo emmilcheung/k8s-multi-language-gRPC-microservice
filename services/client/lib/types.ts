@@ -202,7 +202,7 @@ export interface SeatingPlan {
 export interface Order {
   id: string;
   userId: string;
-  status: "created" | "awaiting_payment" | "cancelled" | "complete";
+  status: "created" | "awaiting_payment" | "cancelled" | "complete" | "refunded";
   expiresAt: string;
   ticket: {
     id: string;
