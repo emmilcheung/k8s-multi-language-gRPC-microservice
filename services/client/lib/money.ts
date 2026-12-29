@@ -1,7 +1,10 @@
 /** Prices as ticket-service accepts them: whole dollars and up to four decimals. */
 const PRICE = /^(\d{1,15})(?:\.(\d{1,4}))?$/;
 
-/** What an order can store: NUMERIC(12,2). */
+/**
+ * The first amount too high for a price. Orders and price tiers hold up to
+ * 9,999,999,999.99, NUMERIC(12,2); ticket-service and venue-service have the same limit.
+ */
 const MAX_CENTS = 1e12;
 
 /**

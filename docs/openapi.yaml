@@ -154,7 +154,7 @@ components:
           example: "Taylor Swift: Eras Tour Night 1"
         price:
           type: string
-          description: Decimal string with up to 4 decimal places
+          description: Decimal string with up to 4 decimal places, at most 9999999999.99 after rounding to cents
           example: "149.99"
         quota:
           type: integer
@@ -174,6 +174,7 @@ components:
           maxLength: 200
         price:
           type: string
+          description: Decimal string with up to 4 decimal places, at most 9999999999.99 after rounding to cents
         quota:
           type: integer
           minimum: 1
@@ -520,7 +521,7 @@ components:
         price:
           type: string
           nullable: true
-          description: A decimal string sets the section's own price; null removes its price
+          description: A decimal string as for a new section sets its own price; null removes its price
         displayOrder:
           type: integer
 
@@ -554,7 +555,8 @@ components:
           example: "Floor"
         price:
           type: string
-          description: Decimal string
+          pattern: '^[0-9]{1,10}(\.[0-9]{1,2})?$'
+          description: Decimal string, at most 9999999999.99
           example: "200.00"
 
     # ── Availability ──────────────────────────────────────────────────────────

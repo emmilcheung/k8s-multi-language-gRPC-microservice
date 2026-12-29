@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"strconv"
-	"strings"
 	"time"
 
 	"github.com/acme/ticket-service/internal/audit"
@@ -229,20 +228,16 @@ func (s *TicketService) ListTickets(ctx context.Context, p repository.Pagination
 
 var ErrSeatedPriceLocked = errors.New("the ticket price cannot change after sales open; add a zone with its own price")
 
-// ValidPrice checks the decimal format accepted by the ticket API.
+// ValidPrice reports whether the ticket API accepts a price; see repository.PriceRule.
 func ValidPrice(raw string) bool {
 	return repository.ValidPrice(raw)
 }
 
 // Compare exact amounts without rounding away any of the four fractional digits.
 func samePrice(a, b string) bool {
-	if !ValidPrice(a) || !ValidPrice(b) {
-		return false
-	}
-	wholeA, fractionA, _ := strings.Cut(a, ".")
-	wholeB, fractionB, _ := strings.Cut(b, ".")
-	return strings.TrimLeft(wholeA, "0") == strings.TrimLeft(wholeB, "0") &&
-		strings.TrimRight(fractionA, "0") == strings.TrimRight(fractionB, "0")
+	x, okA := repository.ParsePrice(a)
+	y, okB := repository.ParsePrice(b)
+	return okA && okB && x.Cmp(y) == 0
 }
 
 // UpdateTicket updates a ticket's title and price, and optionally attaches a seating plan.

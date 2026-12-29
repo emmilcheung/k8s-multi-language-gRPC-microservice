@@ -1,9 +1,12 @@
 package repository
 
 import (
+	"encoding/json"
+	"os"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestInPriceRange_ShouldCompareTheAmountShown_WhenPricesHaveFourDecimals(t *testing.T) {
@@ -28,7 +31,7 @@ func TestInPriceRange_ShouldCompareTheAmountShown_WhenPricesHaveFourDecimals(t *
 		{"19.994", limit(19.991), nil, false}, // shown as 19.99
 		{"0", limit(0), limit(0), true},
 		{"007.5", limit(7.5), limit(7.5), true},
-		{"999999999999999.9999", limit(100), nil, true},
+		{"999999999999999.9999", limit(100), nil, false}, // no order can hold it
 		{"-5.00", nil, limit(50), false},
 		{"", nil, limit(50), false},
 		{"abc", limit(0), nil, false},
@@ -38,5 +41,24 @@ func TestInPriceRange_ShouldCompareTheAmountShown_WhenPricesHaveFourDecimals(t *
 		{"abc", nil, nil, true}, // no limit asked for
 	} {
 		assert.Equal(t, tc.want, InPriceRange(tc.price, tc.low, tc.high), "%q", tc.price)
+	}
+}
+
+// The client reads the same table in __tests__/money.test.ts: an event is in price
+// order and in a price range exactly when the pages can show its price.
+func TestValidPrice_ShouldAcceptWhatAnOrderCanHold_WhenComparedWithTheClient(t *testing.T) {
+	raw, err := os.ReadFile("testdata/prices.json")
+	require.NoError(t, err)
+	var rows [][2]any
+	require.NoError(t, json.Unmarshal(raw, &rows))
+	require.NotEmpty(t, rows)
+	for _, row := range rows {
+		price := row[0].(string)
+		cents, ok := row[1].(float64)
+		assert.Equal(t, ok, ValidPrice(price), "%q", price)
+		zero, shown, more := 0.0, cents/100, (cents+1)/100
+		assert.Equal(t, ok, InPriceRange(price, &zero, nil), "%q", price)
+		assert.Equal(t, ok, InPriceRange(price, &shown, &shown), "%q", price)
+		assert.False(t, InPriceRange(price, &more, nil), "%q", price)
 	}
 }

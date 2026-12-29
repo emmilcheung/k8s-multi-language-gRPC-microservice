@@ -147,8 +147,8 @@ func (h *SectionHandler) CreateSection(c echo.Context) error {
 		return c.JSON(http.StatusUnprocessableEntity, errorResponse("type must be 'seated' or 'ga'"))
 	}
 
-	if req.Price != nil && !priceFormat.MatchString(*req.Price) {
-		return c.JSON(http.StatusUnprocessableEntity, errorResponse(priceMessage))
+	if req.Price != nil && !repository.ValidPrice(*req.Price) {
+		return c.JSON(http.StatusUnprocessableEntity, errorResponse(repository.PriceRule))
 	}
 	if req.Price != nil && req.PriceTierID != "" {
 		return c.JSON(http.StatusUnprocessableEntity, errorResponse("send either price or priceTierId, not both"))
@@ -250,6 +250,9 @@ func (h *SectionHandler) CreatePriceTier(c echo.Context) error {
 	}
 	if req.Price == "" {
 		return c.JSON(http.StatusUnprocessableEntity, errorResponse("price is required"))
+	}
+	if !repository.ValidPrice(req.Price) {
+		return c.JSON(http.StatusUnprocessableEntity, errorResponse(repository.PriceRule))
 	}
 
 	t := &repository.PriceTier{

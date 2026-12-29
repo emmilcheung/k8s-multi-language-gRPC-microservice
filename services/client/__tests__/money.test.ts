@@ -1,3 +1,5 @@
+import { readFileSync } from "node:fs";
+import path from "node:path";
 import { expect, it } from "vitest";
 import { centsToPrice, formatCents, formatPrice, toCents } from "@/lib/money";
 
@@ -30,3 +32,11 @@ it.each(["-5.00", "-0.001", "", " ", "abc", "NaN", "Infinity", "1e3", "1,000.00"
 });
 
 it("has no text for an amount that is not known", () => expect(formatCents(null)).toBeNull());
+
+// ticket-service reads the same table for price order, price filters and its API.
+const shared = JSON.parse(readFileSync(
+  path.resolve(__dirname, "../../ticket-service/internal/repository/testdata/prices.json"), "utf8",
+)) as Array<[string, number | null]>;
+it.each(shared)("reads %j as ticket-service does", (price, cents) => {
+  expect(toCents(price)).toBe(cents);
+});

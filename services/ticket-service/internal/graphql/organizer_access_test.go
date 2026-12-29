@@ -266,3 +266,26 @@ func TestTicketPrice_ShouldRefuseValuesTheRestAPIRefuses(t *testing.T) {
 		assert.Empty(t, got.Errors, "an event with an unreadable stored price must stay editable")
 	}
 }
+
+func TestTicketPrice_ShouldStopAtWhatAnOrderHolds(t *testing.T) {
+	repo := &stubRepo{tickets: map[string]*repository.Ticket{"t1": ticketIn("t1", orgA, time.Now())}}
+	svc := newServer(t, repo, &stubReads{}, &memberAuthz{allowed: map[string]bool{"mgr|" + orgA: true}})
+	for price, allowed := range map[string]bool{"999999999998": true, "999999999999": true, "1000000000000": false, "1000000000001": false} {
+		for name, m := range map[string]string{
+			"create": `mutation { createTicket(input: {title: "Show", price: ` + price + `, quota: 1, ticketType: GENERAL_ADMISSION, event: {startsAt: "2030-01-01T20:00:00Z"}}) { id } }`,
+			"update": `mutation { updateTicket(id: "t1", input: {price: ` + price + `}) { id } }`,
+		} {
+			got := run(t, svc, "mgr", orgA, m)
+			switch {
+			case !allowed:
+				require.NotEmpty(t, got.Errors, m)
+				assert.Contains(t, got.Errors[0].Message, "$9,999,999,999.99", m)
+			case name == "update":
+				assert.Empty(t, got.Errors, m)
+			default: // the stub repository cannot store a new ticket
+				require.NotEmpty(t, got.Errors, m)
+				assert.NotContains(t, got.Errors[0].Message, "price", m)
+			}
+		}
+	}
+}

@@ -96,6 +96,15 @@ describe("ticket server actions", () => {
     expect(result).toEqual({ error: "Price must be a positive number." });
   });
 
+  it.each([["21474836.47", 2147483647], ["21474836.48", null], ["10000000000.00", null]])("sends a price of %s only when the API can take it", async (price, cents) => {
+    executeMutationMock.mockRejectedValue(new Error("stop here"));
+    const form = ticketForm("Concert", price);
+    const error = cents === null ? "Price can be at most $21,474,836.47." : "stop here";
+    expect(await createTicket({}, form)).toEqual({ error });
+    expect(await updateTicket("ticket-1", {}, form)).toEqual({ error });
+    expect(executeMutationMock.mock.calls.map(([, variables]) => variables.input.price)).toEqual(cents === null ? [] : [cents, cents]);
+  });
+
   it("createTicket returns error when GraphQL mutation rejects", async () => {
     executeMutationMock.mockRejectedValueOnce(new Error("Validation failed"));
 

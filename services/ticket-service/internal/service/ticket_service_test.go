@@ -730,6 +730,23 @@ func TestUpdateTicketAllowsEquivalentSeatedPrices(t *testing.T) {
 	}
 }
 
+// A title edit sends the stored price back, also one from before the price limit.
+func TestUpdateTicket_ShouldAllowATitleEdit_WhenTheStoredPriceOfASeatedEventIsTooHigh(t *testing.T) {
+	repo := newMockRepo()
+	svc := service.NewTicketService(repo, &mockPublisher{}, zap.NewNop(), &mockVenueClientInactiveCurrent{}, newMockSavedEventRepo())
+	repo.tickets["t1"] = &repository.Ticket{
+		ID: "t1", Title: "Concert", Price: "10000000000.00", UserID: "user-1",
+		SeatingPlanID: "plan-1", TicketType: "SEATED_MANUAL", Quota: 1, MaxPerUser: 1, Version: 1,
+	}
+	input := service.UpdateTicketInput{ID: "t1", Title: "Encore", Price: "10000000000.00", UserID: "user-1"}
+	updated, err := svc.UpdateTicket(context.Background(), input)
+	require.NoError(t, err)
+	assert.Equal(t, "Encore", updated.Title)
+	input.Price = "10000000000.01"
+	_, err = svc.UpdateTicket(context.Background(), input)
+	require.ErrorIs(t, err, service.ErrSeatedPriceLocked)
+}
+
 func TestUpdateTicket_ShouldProtectInactiveSeatingPlan(t *testing.T) {
 	repo := newMockRepo()
 	svc := service.NewTicketService(repo, &mockPublisher{}, zap.NewNop(), &mockVenueClientInactiveCurrent{}, newMockSavedEventRepo())

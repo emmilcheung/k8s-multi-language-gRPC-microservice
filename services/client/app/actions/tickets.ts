@@ -324,6 +324,10 @@ async function upsertAttendanceSettings(eventId: string, requireQrForEntry: bool
 
 // ─── Mutations ────────────────────────────────────────────────────────────────
 
+/** The ticket mutations take cents as a GraphQL Int, 32 bits: lower than the limit in lib/money. */
+const MAX_INPUT_CENTS = 2 ** 31 - 1;
+const PRICE_TOO_HIGH = "Price can be at most $21,474,836.47.";
+
 /**
  * Phase 3: ticket-first seating plan creation.
  * When creating a seated ticket, this action:
@@ -356,6 +360,7 @@ export async function createTicket(
   if (!title?.trim()) return { error: "Title is required." };
   if (!deferredPricing) {
     if (!priceRaw || isNaN(priceNum) || priceNum <= 0) return { error: "Price must be a positive number." };
+    if (Math.round(priceNum * 100) > MAX_INPUT_CENTS) return { error: PRICE_TOO_HIGH };
   }
 
   // Event metadata
@@ -498,6 +503,7 @@ export async function updateTicket(
   if (!deferredPricing && (!priceRaw || isNaN(priceNum) || priceNum <= 0)) {
     return { error: "Price must be a positive number." };
   }
+  if (!deferredPricing && Math.round(priceNum * 100) > MAX_INPUT_CENTS) return { error: PRICE_TOO_HIGH };
   if (maxPerUser !== undefined && quota !== undefined && maxPerUser > quota) {
     return { error: "Max per buyer cannot exceed the total capacity." };
   }

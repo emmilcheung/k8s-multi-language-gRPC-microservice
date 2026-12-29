@@ -189,15 +189,14 @@ func toResponse(t *repository.Ticket) ticketResponse {
 	return resp
 }
 
-// validatePrice checks that price is a non-negative decimal string with up to 15 integer
-// digits and 4 decimal places. Returns the trimmed raw string on success.
+// validatePrice checks a price against repository.PriceRule and returns it trimmed.
 func validatePrice(raw string) (string, error) {
 	raw = strings.TrimSpace(raw)
 	if raw == "" {
 		return "", errors.New("price is required")
 	}
 	if !service.ValidPrice(raw) {
-		return "", errors.New("price must be a positive decimal number with up to 15 integer digits and 4 decimal places (e.g. \"9.99\")")
+		return "", errors.New(repository.PriceRule)
 	}
 	return raw, nil
 }

@@ -83,6 +83,32 @@ func TestSearch_ShouldApplyPriceLimitsToTheAmountShown_WhenPricesHaveFourDecimal
 		}
 	}
 
+	t.Run("price that no order can hold", func(t *testing.T) {
+		prices := []string{"9999999999.98", "9999999999.99", "9999999999.994", "9999999999.995", "10000000000.00", "999999999999999.9999"}
+		var limits []*repository.Ticket
+		for i, price := range prices {
+			limits = append(limits, &repository.Ticket{ID: price, Title: "Gala", Price: price, Quota: 5})
+			indexed, _ := strconv.ParseFloat(price, 64)
+			seedDoc(t, c, search.Doc{ID: price, Version: 100 + i, Title: "Gala", Price: indexed})
+		}
+		refreshIndex(t, url, idx)
+		svc := service.NewTicketService(newFakeTicketRepo(limits...), &noopPublisher{}, zap.NewNop(), &stubVenueClient{}, &stubSavedEventRepo{})
+		svc.WithSearchClient(c)
+		low := 1.0
+		for _, tc := range []struct {
+			low  *float64
+			want []string
+		}{{&low, prices[:3]}, {nil, prices}} {
+			rows, _, _, err := svc.SearchTickets(t.Context(), repository.PaginationParams{Search: "Gala", MinPrice: tc.low, Limit: 50}, "")
+			require.NoError(t, err)
+			var got []string
+			for _, row := range rows {
+				got = append(got, row.Ticket.ID)
+			}
+			require.ElementsMatch(t, tc.want, got)
+		}
+	})
+
 	t.Run("pages of the public query", func(t *testing.T) {
 		query := (&graph.Resolver{TicketService: svc, Config: &config.Config{SearchBackend: "opensearch"}}).Query()
 		term, low, high, first := "Festival", 25, 50, 1

@@ -410,6 +410,10 @@ func (r *mutationResolver) CreatePriceTier(ctx context.Context, planID string, i
 		return nil, err
 	}
 
+	if !repository.ValidPrice(input.Price) {
+		return nil, fmt.Errorf("invalid input: %s", repository.PriceRule)
+	}
+
 	t := &repository.PriceTier{
 		PlanID: planID,
 		Name:   input.Name,

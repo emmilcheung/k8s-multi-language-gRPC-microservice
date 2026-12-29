@@ -5,6 +5,7 @@ import { redirect } from "next/navigation";
 import { revalidatePath } from "next/cache";
 import { isRedirectError } from "next/dist/client/components/redirect-error";
 import { executeQuery, executeMutation } from "@/lib/graphql/execute";
+import { validPrice } from "@/lib/draft-plan";
 import { base, authHeaders } from "@/lib/server-utils";
 import type { SeatingPlan, PriceTier, VenueSection, Section } from "@/lib/types";
 import {
@@ -387,6 +388,9 @@ export async function createPriceTier(
   if (!name) return { error: "Price tier name is required." };
   if (!price || isNaN(parseFloat(price)) || parseFloat(price) < 0) {
     return { error: "Price must be a valid non-negative number." };
+  }
+  if (!validPrice(price)) {
+    return { error: "Price can have two decimal places and be at most $9,999,999,999.99." };
   }
 
   try {

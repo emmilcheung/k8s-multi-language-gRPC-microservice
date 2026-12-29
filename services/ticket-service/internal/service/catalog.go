@@ -44,7 +44,8 @@ func (s *TicketService) OrderedTickets(ctx context.Context, p repository.Paginat
 		}
 		source, p.SortValue, p.SortID = parts[1], parts[2], parts[3]
 		if p.Sort == "PRICE" {
-			if !ValidPrice(p.SortValue) {
+			// The format is enough: a link made before the price limit stays valid.
+			if _, ok := repository.ParsePrice(p.SortValue); !ok {
 				return nil, false, ErrCatalogCursor
 			}
 		} else if p.SortValue != "-" {
@@ -114,7 +115,7 @@ func catalogAmount(raw string) (*big.Rat, error) {
 	if !ValidPrice(raw) {
 		return nil, fmt.Errorf("invalid catalog amount %q", raw)
 	}
-	n, _ := new(big.Rat).SetString(raw)
+	n, _ := repository.ParsePrice(raw)
 	return n, nil
 }
 
@@ -171,9 +172,9 @@ func (s *TicketService) priceRows(ctx context.Context, p repository.PaginationPa
 	}
 	var after *big.Rat
 	if p.SortValue != "" {
-		after, err = catalogAmount(p.SortValue)
-		if err != nil {
-			return nil, err
+		var ok bool
+		if after, ok = repository.ParsePrice(p.SortValue); !ok {
+			return nil, ErrCatalogCursor
 		}
 	}
 	rows := make([]CatalogRow, 0, len(plain)+len(linked))

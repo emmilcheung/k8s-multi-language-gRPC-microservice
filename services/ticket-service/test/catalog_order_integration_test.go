@@ -300,6 +300,45 @@ func TestCatalogOrder_ShouldKeepThePage_WhenOneRecordIsBad(t *testing.T) {
 		require.Equal(t, []string{"u1", "u2", "u3"}, walk(t, repository.PaginationParams{Sort: "PRICE", Search: "unused"}))
 	})
 
+	t.Run("price that no order can hold", func(t *testing.T) {
+		for id, price := range map[string]string{
+			"h0": "20.00", "h1": "9999999999.98", "h2": "9999999999.99", "h3": "9999999999.994", "h4": "000009999999999.9949",
+			"x1": "9999999999.995", "x2": "000009999999999.995", "x3": "10000000000.00", "x4": "10000000000.01", "x5": "999999999999999.9999",
+		} {
+			add(t, "limit", id, price, "", nil)
+		}
+		add(t, "limit", "h5", "10000000000.00", "own zones", nil)
+		add(t, "limit", "x6", "10000000000.00", "event price", nil)
+		add(t, "limit", "x7", "10000000000.00", "both", nil)
+		venue.offers = []*venuev1.PlanOffer{
+			{PlanId: "own zones", LowestZonePrice: "9999999999.99"}, {PlanId: "event price", SellsAtEventPrice: true},
+			{PlanId: "both", LowestZonePrice: "9.00", SellsAtEventPrice: true},
+		}
+		want := []string{"h0", "h1", "h2", "h5", "h3", "h4"}
+		p := repository.PaginationParams{Sort: "PRICE", Search: "limit"}
+		require.Equal(t, want, walk(t, p))
+		low, top := 21.0, 9999999999.99
+		p.MinPrice = &low
+		require.Equal(t, want[1:], walk(t, p))
+		p.MinPrice = &top
+		require.Equal(t, want[2:], walk(t, p))
+		for _, sort := range []string{"", "DATE"} {
+			list, err := repo.FindAll(ctx, repository.PaginationParams{Search: "limit", Sort: sort, MinPrice: &low, Limit: 100})
+			require.NoError(t, err)
+			for _, ticket := range list {
+				require.True(t, ticket.SeatingPlanID != "" || ticket.ID[0] == 'h', "%s in order %q", ticket.ID, sort)
+			}
+		}
+		require.Len(t, walk(t, repository.PaginationParams{Sort: "DATE", Search: "limit"}), 13, "without a price filter every event is listed")
+
+		// Links made before the limit.
+		for cursor, rest := range map[string][]string{
+			"p1:m:20.00:h0": want[1:], "p1:m:9999999999.99:h2": want[3:], "p1:m:10000000000.00:x3": nil, "p1:m:999999999999999.9999:x5": nil,
+		} {
+			require.Equal(t, rest, walk(t, repository.PaginationParams{Sort: "PRICE", Search: "limit", After: cursor}), cursor)
+		}
+	})
+
 	t.Run("event without a stored start", func(t *testing.T) {
 		start := time.Now().Add(48 * time.Hour)
 		add(t, "starts", "s1", "10", "", &repository.TicketEvent{StartsAt: start})

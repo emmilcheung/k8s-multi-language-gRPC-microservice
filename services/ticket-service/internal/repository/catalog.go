@@ -20,11 +20,29 @@ const CatalogGrace = 12 * time.Hour
 // $, does not let a trailing newline through in MongoDB.
 const PricePattern = `^[0-9]{1,15}(\.[0-9]{1,4})?\z`
 
-var priceRE = regexp.MustCompile(PricePattern)
+// priceLimit is the lowest amount too high for a price. Rounded half up to cents it
+// is 10000000000.00, one cent more than orders and price tiers hold: NUMERIC(12,2).
+// The client and venue-service have the same limit.
+const priceLimit = "9999999999.995"
 
-// ValidPrice checks the decimal format accepted by the ticket API.
+// PriceRule tells an organizer what ValidPrice accepts.
+const PriceRule = `price must be a decimal number from 0 to 9999999999.99 with up to 4 decimal places (e.g. "9.99")`
+
+var priceRE = regexp.MustCompile(PricePattern)
+var tooHigh, _ = new(big.Rat).SetString(priceLimit)
+
+// ParsePrice reads a price as it may be stored, also one from before the limit.
+func ParsePrice(raw string) (*big.Rat, bool) {
+	if !priceRE.MatchString(raw) {
+		return nil, false
+	}
+	return new(big.Rat).SetString(raw)
+}
+
+// ValidPrice reports whether an event can be sold at a price: orders can hold it.
 func ValidPrice(raw string) bool {
-	return priceRE.MatchString(raw)
+	amount, ok := ParsePrice(raw)
+	return ok && amount.Cmp(tooHigh) < 0
 }
 
 // priceBound is the stored price half a cent past a limit, below a minimum (side -1)
@@ -51,12 +69,12 @@ func InPriceRange(price string, low, high *float64) bool {
 	if !ValidPrice(price) {
 		return false
 	}
-	amount, _ := new(big.Rat).SetString(price)
+	amount, _ := ParsePrice(price)
 	return (low == nil || amount.Cmp(priceBound(*low, -1)) >= 0) &&
 		(high == nil || amount.Cmp(priceBound(*high, 1)) < 0)
 }
 
-// priceRange is InPriceRange as a MongoDB condition.
+// priceRange is InPriceRange as a MongoDB condition. Without limits it is ValidPrice.
 func priceRange(low, high *float64) bson.M {
 	bound := func(limit float64, side int64) bson.Decimal128 {
 		d, _ := bson.ParseDecimal128(priceBound(limit, side).FloatString(3)) // a plain decimal always parses
@@ -64,7 +82,8 @@ func priceRange(low, high *float64) bson.M {
 	}
 	// MongoDB may evaluate this before the pattern below, so it must not fail either.
 	amount := bson.M{"$convert": bson.M{"input": "$price", "to": "decimal", "onError": nil, "onNull": nil}}
-	bounds := bson.A{}
+	limit, _ := bson.ParseDecimal128(priceLimit)
+	bounds := bson.A{bson.M{"$lt": bson.A{amount, limit}}}
 	if low != nil {
 		bounds = append(bounds, bson.M{"$gte": bson.A{amount, bound(*low, -1)}})
 	}
@@ -134,10 +153,10 @@ func (r *MongoTicketRepository) sortedTickets(ctx context.Context, filter bson.M
 			return find(bson.M{"seatingPlanId": bson.M{"$nin": bson.A{nil, ""}}}, byID, MaxCatalogPlans+1)
 		}
 		filter["seatingPlanId"] = bson.M{"$in": bson.A{nil, ""}}
-		// Leave out a price that cannot be read here, before the limit, so that one bad
+		// Leave out a price that no order can have here, before the limit, so that one bad
 		// record neither fails the query nor shortens a page.
 		pipeline := mongo.Pipeline{
-			{{Key: "$match", Value: bson.M{"$and": bson.A{filter, bson.M{"price": bson.M{"$regex": PricePattern}}}}}},
+			{{Key: "$match", Value: bson.M{"$and": bson.A{filter, priceRange(nil, nil)}}}},
 			{{Key: "$addFields", Value: bson.M{"amount": bson.M{"$toDecimal": "$price"}}}},
 		}
 		if p.SortValue != "" {

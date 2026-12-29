@@ -24,7 +24,7 @@ func intPriceToDecimalString(price int) string {
 func mutationPrice(cents int) (string, error) {
 	price := intPriceToDecimalString(cents)
 	if !service.ValidPrice(price) {
-		return "", errors.New("price must be zero or more, with up to 15 digits before the decimal point")
+		return "", errors.New("price must be from 0 to 999999999999 cents ($9,999,999,999.99)")
 	}
 	return price, nil
 }

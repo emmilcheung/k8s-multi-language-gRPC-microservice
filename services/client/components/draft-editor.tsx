@@ -142,7 +142,7 @@ export function DraftEditor({
       setError(
         "Check zone " +
           (invalid + 1) +
-          ". Enter a name, positive whole counts and a price with up to two decimal places.",
+          ". Enter a name, positive whole counts and a price with up to two decimal places, at most $9,999,999,999.99.",
       );
       return;
     }
