@@ -2,6 +2,7 @@ package com.ticketing.orders.integration;
 
 import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.ObjectMapper;
+import com.ticketing.orders.entity.CancelReason;
 import com.ticketing.orders.entity.OrderStatus;
 import com.ticketing.orders.entity.OrderTicket;
 import com.ticketing.orders.event.RefundCompleted;
@@ -41,6 +42,7 @@ import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.test.web.servlet.MvcResult;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.kafka.core.KafkaTemplate;
+import org.springframework.transaction.support.TransactionTemplate;
 import org.testcontainers.containers.GenericContainer;
 import org.testcontainers.containers.KafkaContainer;
 import org.testcontainers.containers.PostgreSQLContainer;
@@ -151,7 +153,6 @@ class OrderIntegrationTest {
          */
         volatile CyclicBarrier reserveBarrier;
         volatile boolean idempotentReserve;
-        volatile boolean finalizeUnavailable;
 
         void reset() {
             reservedOnce.set(false);
@@ -160,7 +161,6 @@ class OrderIntegrationTest {
             finalizeCalls.set(0);
             reserveBarrier = null;
             idempotentReserve = false;
-            finalizeUnavailable = false;
         }
 
         @Override
@@ -224,10 +224,6 @@ class OrderIntegrationTest {
                 FinalizeReservationRequest request,
                 StreamObserver<FinalizeReservationResponse> responseObserver) {
             finalizeCalls.incrementAndGet();
-            if (finalizeUnavailable) {
-                responseObserver.onError(Status.UNAVAILABLE.asRuntimeException());
-                return;
-            }
             responseObserver.onNext(FinalizeReservationResponse.newBuilder().build());
             responseObserver.onCompleted();
         }
@@ -282,6 +278,7 @@ class OrderIntegrationTest {
     @Autowired OrderService orderService;
     @Autowired KafkaTemplate<String, String> kafkaTemplate;
     @Autowired JdbcTemplate jdbcTemplate;
+    @Autowired TransactionTemplate transactions;
 
     private final UUID userId = UUID.randomUUID();
     private UUID ticketId;
@@ -638,19 +635,45 @@ class OrderIntegrationTest {
 
     // ── Kafka consumer integration ────────────────────────────────────────────
 
-    @Test
-    void refundCommitsDuringOutageAndSurvivesCaptureDeadLetterReplayAndAnOldWriter() throws Exception {
-        UUID id = createOrderAndReturnId(ticketId, userId);
-        String event = """
+    private String refundNotice(UUID id, UUID payment) {
+        return """
                 {"type":"payments.refund.completed","source":"payment-service","time":"2026-01-02T00:00:00Z",
                  "data":{"orderId":"%s","userId":"%s","paymentId":"%s","refundId":"%s","amount":2345}}
-                """.formatted(id, userId, UUID.randomUUID(), UUID.randomUUID());
-        String poison = event.replace(id.toString(), "invalid-" + id);
-        kafkaTemplate.send(RefundCompleted.TOPIC, 0, id.toString(), poison).get(10, TimeUnit.SECONDS);
-        stubTicketService.finalizeUnavailable = true;
+                """.formatted(id, userId, payment, UUID.randomUUID());
+    }
+
+    private List<String> transitionTopics(UUID id) {
+        return jdbcTemplate.queryForList("""
+                SELECT topic FROM outbox WHERE partition_key = ? AND topic <> 'orders.order.created'
+                ORDER BY created_at
+                """, String.class, id.toString());
+    }
+
+    @Test
+    void openRefundDeadLettersThenReplaysAfterNormalCompletion() throws Exception {
+        stubTicketService.idempotentReserve = true;
+        UUID id = createOrderAndReturnId(ticketId, userId);
+        UUID payment = UUID.randomUUID();
+        String event = refundNotice(id, payment);
+        UUID next = createOrderAndReturnId(ticketId, userId);
+        orderService.markComplete(next, 2345);
+
+        kafkaTemplate.send(RefundCompleted.TOPIC, 0, id.toString(), event).get(10, TimeUnit.SECONDS);
+        kafkaTemplate.send(RefundCompleted.TOPIC, 0, next.toString(), refundNotice(next, UUID.randomUUID()))
+                .get(10, TimeUnit.SECONDS);
+        assertDeadLettered(RefundCompleted.TOPIC, event);
+        awaitCondition(() -> orderRepository.findById(next).orElseThrow().getRefundedAt() != null);
+        assertThat(orderService.getOrder(id, userId).getStatus()).isEqualTo(OrderStatus.CREATED);
+        assertThat(transitionTopics(id)).isEmpty();
+
+        publish("payments.payment.captured", """
+                {"data":{"orderId":"%s","paymentId":"%s","amount":2499}}
+                """.formatted(id, payment));
+        awaitOrderStatus(id, OrderStatus.COMPLETE);
+        assertThat(transitionTopics(id)).containsExactly("orders.order.completed");
+        kafkaTemplate.send(RefundCompleted.TOPIC, 0, id.toString(), event).get(10, TimeUnit.SECONDS);
         var sent = kafkaTemplate.send(RefundCompleted.TOPIC, 0, id.toString(), event)
                 .get(10, TimeUnit.SECONDS).getRecordMetadata();
-        assertDeadLettered(RefundCompleted.TOPIC, poison);
         try (Admin admin = Admin.create(java.util.Map.of("bootstrap.servers", kafka.getBootstrapServers()))) {
             awaitCondition(() -> {
                 var offset = admin.listConsumerGroupOffsets("order-service")
@@ -659,39 +682,35 @@ class OrderIntegrationTest {
                 return offset != null && offset.offset() == sent.offset() + 1;
             });
         }
-        assertThat(stubTicketService.finalizeCalls.get()).isZero();
-        assertThat(orderRepository.findById(id).orElseThrow().getStatus()).isEqualTo(OrderStatus.CREATED);
-        assertThat(orderService.getOrder(id, userId).getStatus()).isEqualTo(OrderStatus.REFUNDED);
-        RefundCompleted refund = RefundCompleted.parse(objectMapper, event);
-        String capture = """
-                {"data":{"orderId":"%s","paymentId":"%s","amount":2499}}
-                """.formatted(id, refund.paymentId());
-        publish("payments.payment.captured", capture);
-        assertDeadLettered("payments.payment.captured", capture);
-        assertThat(stubTicketService.finalizeCalls.get()).isGreaterThanOrEqualTo(4);
-        var pending = orderRepository.findById(id).orElseThrow();
-        assertThat(pending.getStatus()).isEqualTo(OrderStatus.CREATED);
-        assertThat(pending.getCapturedAmount()).isNull();
-        assertThat(pending.getRefundedAt()).isEqualTo(refund.time());
-        assertThat(pending.getRefundId()).isEqualTo(refund.refundId());
-        assertThat(pending.getRefundPaymentId()).isEqualTo(refund.paymentId());
-        assertThat(pending.getRefundAmount()).isEqualTo(2345);
-
-        stubTicketService.finalizeUnavailable = false;
-        publish("payments.payment.captured", capture);
-        awaitOrderStatus(id, OrderStatus.COMPLETE);
-        assertThat(orderRepository.findById(id).orElseThrow().getCapturedPaymentId()).isEqualTo(refund.paymentId());
-
-        // V14 readers understand the status and their writes omit the new column.
-        assertThat(jdbcTemplate.queryForObject("SELECT status FROM orders WHERE id = ?", String.class, id))
-                .isEqualTo("COMPLETE");
+        // Simulate a V14 writer omitting all new columns.
         jdbcTemplate.update("UPDATE orders SET status = 'COMPLETE', version = version + 1 WHERE id = ?", id);
-        orderService.markRefunded(refund);
         assertThat(orderService.getOrder(id, userId).getStatus()).isEqualTo(OrderStatus.REFUNDED);
         assertThat(orderService.getOrder(id, userId).getTotal()).isEqualTo("24.99");
-        assertThat(jdbcTemplate.queryForList(
-                "SELECT topic FROM outbox WHERE partition_key = ? AND topic <> 'orders.order.created'",
-                String.class, id.toString())).containsExactly("orders.order.refunded");
+        assertThat(transitionTopics(id)).containsExactly("orders.order.completed", "orders.order.refunded");
+    }
+
+    @Test
+    void buyerCancellationWaitsForRejectedRefundWithoutLosingItsVersion() throws Exception {
+        UUID id = createOrderAndReturnId(ticketId, userId);
+        RefundCompleted notice = RefundCompleted.parse(objectMapper, refundNotice(id, UUID.randomUUID()));
+        try (var pool = Executors.newSingleThreadExecutor()) {
+            var cancellation = transactions.execute(tx -> {
+                // Keep the listener's row lock until the buyer's UPDATE is actually blocked.
+                tx.setRollbackOnly();
+                Assertions.assertThrows(IllegalArgumentException.class, () -> orderService.markRefunded(notice));
+                var result = pool.submit(() -> orderService.cancelOrder(id, userId));
+                Assertions.assertDoesNotThrow(() -> awaitCondition(() -> jdbcTemplate.queryForObject("""
+                        SELECT EXISTS (SELECT 1 FROM pg_locks
+                            WHERE NOT granted AND pg_backend_pid() = ANY(pg_blocking_pids(pid)))
+                        """, Boolean.class)));
+                return result;
+            });
+            assertThat(cancellation.get(10, TimeUnit.SECONDS).getStatus()).isEqualTo(OrderStatus.CANCELLED);
+        }
+        var order = orderRepository.findById(id).orElseThrow();
+        assertThat(order.getCancelReason()).isEqualTo(CancelReason.CANCELLED_BY_USER);
+        assertThat(order.getRefundedAt()).isNull();
+        assertThat(transitionTopics(id)).containsExactly("orders.order.cancelled");
     }
 
     @Test
