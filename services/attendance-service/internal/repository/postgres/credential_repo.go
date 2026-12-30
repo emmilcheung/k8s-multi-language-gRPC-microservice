@@ -189,6 +189,10 @@ func (r *CredentialRepo) Create(ctx context.Context, cred *repository.AdmissionC
 		cred.TokenVersion, cred.TokenID, cred.QRToken, cred.IssuanceKey, string(cred.Status), cred.IssuedAt,
 	)
 	if err != nil {
+		var dbErr interface{ SQLState() string }
+		if errors.As(err, &dbErr) && dbErr.SQLState() == "P1001" {
+			return repository.ErrOrderRefunded
+		}
 		if isUniqueViolation(err) {
 			return repository.ErrDuplicate
 		}
@@ -217,6 +221,10 @@ func (r *CredentialRepo) CreateWithOutbox(
 		cred.ID, cred.TicketID, cred.OrderID, cred.BuyerUserID, cred.EventID,
 		cred.TokenVersion, cred.TokenID, cred.QRToken, cred.IssuanceKey, string(cred.Status), cred.IssuedAt,
 	); err != nil {
+		var dbErr interface{ SQLState() string }
+		if errors.As(err, &dbErr) && dbErr.SQLState() == "P1001" {
+			return repository.ErrOrderRefunded
+		}
 		if isUniqueViolation(err) {
 			return repository.ErrDuplicate
 		}
@@ -816,4 +824,39 @@ func scanTransfer(row pgx.Row) (*repository.AdmissionTransfer, error) {
 	}
 	t.State = repository.TransferState(state)
 	return &t, nil
+}
+
+// RefundOrder takes the same transaction lock as the insert trigger. A pass
+// that won the lock first is visible to the UPDATE, regardless of its holder.
+func (r *CredentialRepo) RefundOrder(ctx context.Context, orderID string) error {
+	tx, err := r.db.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	if _, err := tx.Exec(ctx, "SELECT pg_advisory_xact_lock(hashtextextended($1::uuid::text, 0))", orderID); err != nil {
+		return err
+	}
+	tag, err := tx.Exec(ctx, "INSERT INTO refunded_orders(order_id) VALUES ($1) ON CONFLICT DO NOTHING", orderID)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() != 0 {
+		// Lock passes before transfers, just like acceptance and check-in.
+		_, err = tx.Exec(ctx, `
+			UPDATE admission_credentials SET status='REVOKED', revoked_at=now(), updated_at=now()
+			WHERE order_id=$1 AND status='ISSUED'`, orderID)
+		if err != nil {
+			return err
+		}
+		// A new statement sees an offer committed while the UPDATE waited.
+		_, err = tx.Exec(ctx, `
+			UPDATE admission_transfers SET state='RECALLED', recalled_at=now()
+			WHERE credential_id IN (SELECT id FROM admission_credentials WHERE order_id=$1 AND status='REVOKED')
+              AND state='PENDING'`, orderID)
+		if err != nil {
+			return err
+		}
+	}
+	return tx.Commit(ctx)
 }

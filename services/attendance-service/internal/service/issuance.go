@@ -146,6 +146,9 @@ func (s *IssuanceService) OnOrderCompleted(ctx context.Context, data kafka.Order
 	)
 	for _, unit := range units {
 		if err := s.issueOne(ctx, data, eventID, unit); err != nil {
+			if errors.Is(err, repository.ErrOrderRefunded) {
+				return nil
+			}
 			return fmt.Errorf("issuance: issue unit %q for order %q: %w",
 				unit.issuanceKey, data.OrderID, err)
 		}
