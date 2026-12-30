@@ -75,7 +75,7 @@ export function QuickFacts({ ticket, gaRemaining, startingPrice, paused }: Quick
           Status
         </div>
         {status === null ? (
-          <span className="text-sm text-mute">See the seat map</span>
+          <span className="text-sm text-mute">Status unavailable right now</span>
         ) : gaRemaining != null ? (
           <span className="text-sm font-semibold text-ink font-mono tabular-nums">
             {gaRemaining} left

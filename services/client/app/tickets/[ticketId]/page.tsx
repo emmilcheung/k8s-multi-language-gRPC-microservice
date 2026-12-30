@@ -285,12 +285,15 @@ export default async function TicketDetailPage({ params }: Props) {
                   {availabilityLabel}
                 </Badge>
               )}
-              <Badge
-                tone="neutral"
-                className="bg-black/40 text-white border-white/25"
-              >
-                {ticket.ticketType ?? "General Admission"}
-              </Badge>
+              {/* The stored type says seated also for a plan that sells by zone. */}
+              {zoned !== null && (
+                <Badge
+                  tone="neutral"
+                  className="bg-black/40 text-white border-white/25"
+                >
+                  {ticket.ticketType ?? "General Admission"}
+                </Badge>
+              )}
             </div>
 
             {/* Bottom-left text overlay */}

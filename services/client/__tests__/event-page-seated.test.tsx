@@ -65,6 +65,9 @@ async function visit() {
   };
 }
 
+/** Words that tell the buyer what kind of page or ticket follows. */
+const NAMES_A_KIND = /seat|zone|section|general admission/i;
+
 const SELF_PICK = "MANUAL";
 const AUTOMATIC = "AUTO";
 
@@ -160,13 +163,13 @@ it.each<[string, unknown]>([
   plan = answer;
   const page = await visit();
   expect(page.price).toBe("PricePrice unavailable right now");
-  expect(page.status).toBe("StatusSee the seat map");
+  expect(page.status).toBe("StatusStatus unavailable right now");
   expect(page.panel).toMatch(/price unavailable right now/i);
   expect(page.bar).toMatch(/price unavailable right now/i);
   expect(page.all).not.toMatch(/\$|on sale|sold out|few left|paused|\d left/i);
   expect(page.html + page.props).not.toMatch(/99\.99|777\d/);
   expect(page.links).toEqual(["Choose your places", "Choose your places", "Choose your places"]);
-  expect(page.all).not.toMatch(/continue to seat map|view seat map|choose a zone|pick your section/i);
+  expect(page.all).not.toMatch(NAMES_A_KIND);
 });
 
 it.each<[string, unknown]>([
@@ -176,7 +179,7 @@ it.each<[string, unknown]>([
   plan = answer;
   const page = await visit();
   expect(page.links).toEqual(["Choose your places", "Choose your places", "Choose your places"]);
-  expect(page.panel).not.toContain("Seated");
+  expect(page.all).not.toMatch(NAMES_A_KIND);
 });
 
 it.each([

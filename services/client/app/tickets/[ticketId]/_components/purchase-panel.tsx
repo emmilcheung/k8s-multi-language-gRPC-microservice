@@ -113,9 +113,9 @@ export function PurchasePanel({
         <div className="flex flex-col gap-3.5 px-[18px] py-[18px]">
           {/* Ticket type badges */}
           <div className="flex flex-wrap gap-2">
-            <Badge tone="accent">{ticket.ticketType ?? "General"}</Badge>
+            {zoned !== null && <Badge tone="accent">{ticket.ticketType ?? "General"}</Badge>}
             {status && <Badge tone="neutral" dot>{status}</Badge>}
-            {isSeated && !zoned && zoned !== null && (
+            {isSeated && zoned === false && (
               <Badge tone="accent">
                 <MapPin className="mr-1 h-3 w-3" />
                 Seated
