@@ -1,6 +1,7 @@
 package com.ticketing.orders.integration;
 
 import com.ticketing.orders.exception.PurchaseLimitException;
+import com.ticketing.orders.exception.SeatContentionException;
 import com.ticketing.orders.grpc.AutoAssignAndReserveResponse;
 import com.ticketing.orders.grpc.GetSeatingPlanResponse;
 import com.ticketing.orders.grpc.GetTicketResponse;
@@ -95,19 +96,28 @@ class PurchaseIntentIntegrationTest {
     /** The three ways the server makes an order. Priced zones are assigned automatically. */
     enum Way { GENERAL_ADMISSION, CHOSEN_SEATS, ASSIGNED_SEATS }
 
-    /** How ticket-service or venue-service says no. */
+    /**
+     * How ticket-service or venue-service says no, and what GraphQL then answers.
+     * A refusal with no code here reaches the shop as a generic internal error.
+     */
     enum Refusal {
-        LIMIT_REACHED(Way.GENERAL_ADMISSION),
-        SOLD_OUT(Way.GENERAL_ADMISSION),
-        SEATS_TAKEN(Way.CHOSEN_SEATS),
-        HOLD_REFUSED(Way.CHOSEN_SEATS),
-        SECTION_SOLD_OUT(Way.ASSIGNED_SEATS),
-        ASSIGNMENT_REFUSED(Way.ASSIGNED_SEATS);
+        LIMIT_REACHED(Way.GENERAL_ADMISSION, null, null),
+        SOLD_OUT(Way.GENERAL_ADMISSION, null, null),
+        SEATS_TAKEN(Way.CHOSEN_SEATS, "CONFLICT", "Some seats are no longer available: "),
+        SEAT_LIMIT_REACHED(Way.CHOSEN_SEATS, "PURCHASE_LIMIT", "Purchase limit exceeded for this ticket"),
+        SECTION_SOLD_OUT(Way.ASSIGNED_SEATS, "CONFLICT", "Not enough seats are available in this section"),
+        ASSIGNMENT_LIMIT_REACHED(Way.ASSIGNED_SEATS, "PURCHASE_LIMIT", "Purchase limit exceeded for this ticket"),
+        SEATS_CONTENDED(Way.ASSIGNED_SEATS, "SEATS_CONTENDED",
+                "Other buyers are taking these seats right now. Please try again.");
 
         final Way way;
+        final String code;
+        final String message;
 
-        Refusal(Way way) {
+        Refusal(Way way, String code, String message) {
             this.way = way;
+            this.code = code;
+            this.message = message;
         }
     }
 
@@ -156,9 +166,13 @@ class PurchaseIntentIntegrationTest {
 
     private Object refuse(Refusal refusal) {
         return switch (refusal) {
-            case LIMIT_REACHED -> throw new PurchaseLimitException();
-            case SOLD_OUT, HOLD_REFUSED, ASSIGNMENT_REFUSED ->
-                    throw new ResponseStatusException(HttpStatus.CONFLICT, "No longer available");
+            // What the two clients make of each gRPC status.
+            case LIMIT_REACHED -> throw new ResponseStatusException(
+                    HttpStatus.UNPROCESSABLE_ENTITY, "Purchase limit exceeded for this ticket");
+            case SOLD_OUT -> throw new ResponseStatusException(
+                    HttpStatus.CONFLICT, "Ticket is sold out or quota exceeded: " + ticketId);
+            case SEAT_LIMIT_REACHED, ASSIGNMENT_LIMIT_REACHED -> throw new PurchaseLimitException();
+            case SEATS_CONTENDED -> throw new SeatContentionException();
             case SEATS_TAKEN -> ReserveHeldSeatsResponse.newBuilder()
                     .setSuccess(false).addUnavailableSeatIds(seatId).build();
             case SECTION_SOLD_OUT -> AutoAssignAndReserveResponse.newBuilder().setSuccess(false).build();
@@ -272,9 +286,11 @@ class PurchaseIntentIntegrationTest {
     /**
      * The first request commits while the second is between looking for the order
      * and taking places: what the second is refused is what the first now holds.
+     * Contention is left out: venue-service answers a duplicate of a request that
+     * holds seats with those seats before it would report contention.
      */
     @ParameterizedTest
-    @EnumSource(Refusal.class)
+    @EnumSource(value = Refusal.class, mode = EnumSource.Mode.EXCLUDE, names = "SEATS_CONTENDED")
     void aRequestRefusedBecauseItsTwinWonIsAnsweredWithThatOrder(Refusal refusal) throws Exception {
         var secondArrived = new CountDownLatch(1);
         var arrivals = new AtomicInteger();
@@ -302,11 +318,10 @@ class PurchaseIntentIntegrationTest {
         JsonNode first = send(refusal.way, input(refusal.way, "intent-refused-1"));
         JsonNode repeat = send(refusal.way, input(refusal.way, "intent-refused-1"));
 
-        assertThat(first.path("errors").size()).as("errors in %s", first).isEqualTo(1);
-        assertThat(repeat.path("errors").size()).as("errors in %s", repeat).isEqualTo(1);
-        // Not the message: an unclassified refusal carries a new error id each time.
-        assertThat(repeat.path("errors").path(0).path("extensions"))
-                .isEqualTo(first.path("errors").path(0).path("extensions"));
+        assertRefused(first, refusal);
+        assertRefused(repeat, refusal);
+        // The repeat asked the other service again; it was not refused by order-service itself.
+        assertThat(reserves).hasValue(2);
         assertThat(orders()).isZero();
     }
 
@@ -340,6 +355,19 @@ class PurchaseIntentIntegrationTest {
         orderId(send(way, input(way, null)));
 
         assertThat(orders()).isEqualTo(4);
+    }
+
+    private static void assertRefused(JsonNode response, Refusal refusal) {
+        assertThat(response.path("errors").size()).as("errors in %s", response).isEqualTo(1);
+        JsonNode error = response.path("errors").path(0);
+        JsonNode extensions = error.path("extensions");
+        if (refusal.code == null) {
+            assertThat(extensions.path("classification").asString()).isEqualTo("INTERNAL_ERROR");
+            assertThat(extensions.has("code")).as("code in %s", response).isFalse();
+        } else {
+            assertThat(extensions.path("code").asString()).as("code in %s", response).isEqualTo(refusal.code);
+            assertThat(error.path("message").asString()).startsWith(refusal.message);
+        }
     }
 
     private static Refusal refusalFor(Way way) {
