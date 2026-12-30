@@ -3,7 +3,7 @@
 #   1. Maven is pre-installed — no apk-triggered java-common conflict that hangs builds.
 #   2. glibc is present — protobuf-maven-plugin downloads glibc-linked protoc binaries
 #      that cannot execute on Alpine's musl libc, causing MojoFailureException.
-FROM maven:3.9.9-eclipse-temurin-21@sha256:3a4ab3276a087bf276f79cae96b1af04f53731bec53fb2e651aca79e4b10211e AS builder
+FROM maven:3.10.2-eclipse-temurin-27@sha256:f290c21ed5f807f94c4d9cb4bfd7d73fa2be3b3905ee508130352935eea0e23f AS builder
 
 WORKDIR /build
 
@@ -29,7 +29,7 @@ COPY services/order-service/src/ src/
 RUN mvn package -DskipTests -q
 
 # ── Stage 2: runtime ──────────────────────────────────────────────────────────
-FROM eclipse-temurin:21-jre-alpine@sha256:51ab5e3302e7141ce665ca3ea85e8b5cd648eafbc3c0c90dd79d6537684e4555 AS runtime
+FROM eclipse-temurin:25-jre-alpine@sha256:69c2a26e9894016e274c880fa542956d005b3755f84db765145185e87405bd89 AS runtime
 
 # Non-root user (AGENTS.md §10.1)
 RUN apk upgrade --no-cache && addgroup -S app && adduser -S app -G app
