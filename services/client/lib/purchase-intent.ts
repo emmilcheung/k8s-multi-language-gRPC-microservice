@@ -1,18 +1,23 @@
 /**
- * The purchase a page has asked for on one ticket and may not have seen the end
- * of. It is kept in localStorage, so that after a lost answer, a reload or in a
- * second tab the same idempotency key is sent again and order-service answers
+ * The purchases a page has asked for on one ticket and may not have seen the end
+ * of. They are kept in localStorage, so that after a lost answer, a reload or in
+ * a second tab the same idempotency key is sent again and order-service answers
  * with the order it already made instead of making another.
  *
- * Each account has its own record. A record with no known outcome goes away only
- * when it expires or when its own buyer moves on after being told.
+ * localStorage cannot read and write in one step, so tabs never share a record.
+ * Each request has its own, named after its account, its purchase's key and
+ * itself, and what a purchase has come to is worked out from the records of its
+ * requests. Only the tab that sent a request writes or removes its record, until
+ * it expires, so however tabs are timed, one cannot overwrite what another
+ * knows. A buyer who moves on only marks records, in names of their own.
  */
 import { z } from "zod";
 import type { PlaceOrderState } from "@/app/actions/orders";
 
 export type PurchaseKind = "ga" | "seats" | "auto";
 
-const storedSchema = z.object({
+/** One request for a purchase. */
+const requestSchema = z.object({
   key: z.string(),
   buyer: z.string(),
   kind: z.enum(["ga", "seats", "auto"]),
@@ -20,20 +25,31 @@ const storedSchema = z.object({
   fields: z.array(z.tuple([z.string(), z.string()])),
   startedAt: z.number(),
   sentAt: z.number(),
-  /** When each request that has had no answer was sent. */
-  unanswered: z.array(z.number()),
-  /**
-   * "refused" is an answered error. It can be all that is left of a saved order
-   * whose reply was lost, so the key is kept.
-   */
-  status: z.enum(["checking", "ordered", "refused"]),
+  /** Absent while the request is out, and for good if its answer is lost. */
+  answeredAt: z.number().optional(),
   orderId: z.string().optional(),
+  /**
+   * An answered refusal. It can be all that is left of a saved order whose reply
+   * was lost, so the key is kept.
+   */
   error: z.string().optional(),
-  /** When the page learned of an outcome it has to speak up about. */
-  settledAt: z.number().optional(),
+  /** Set while a purchase that could not be claimed has yet to be sent. */
+  unclaimed: z.boolean().optional(),
 });
 
-export type Purchase = z.infer<typeof storedSchema>;
+type Sent = z.infer<typeof requestSchema>;
+
+/** What the requests sent under one key have come to. */
+export interface Purchase
+  extends Pick<Sent, "key" | "buyer" | "kind" | "planId" | "fields" | "startedAt"> {
+  /** When the latest request was sent. */
+  sentAt: number;
+  status: "checking" | "ordered" | "refused";
+  orderId?: string;
+  error?: string;
+  /** When the page learned of an outcome it has to speak up about. */
+  settledAt?: number;
+}
 
 export type PlaceOrder = (prev: PlaceOrderState, formData: FormData) => Promise<PlaceOrderState>;
 
@@ -43,9 +59,14 @@ const IN_FLIGHT_MS = 60_000;
 const KEPT_MS = 20 * 60_000;
 /** Far longer than one tab's write takes to reach another. */
 const CLAIM_MS = 5_000;
+/** How long another tab's record is given to arrive where nothing can be claimed. */
+const ARRIVAL_MS = 200;
 
 const ticketPrefix = (ticketId: string) => `purchase:${ticketId}:`;
+/** One account's purchases of one ticket. Its requests are kept under this name. */
 const slotOf = (ticketId: string, buyer: string) => ticketPrefix(ticketId) + buyer;
+/** Added to a record's name to mark that its buyer has moved on from it. */
+const DISMISSED = ":dismissed";
 /** Used when the browser refuses storage: the purchase then does not outlive the page. */
 const unstored = new Map<string, string>();
 const listeners = new Set<() => void>();
@@ -74,111 +95,186 @@ export function subscribePurchases(listener: () => void): () => void {
   };
 }
 
-/** How long until a record is forgotten. */
-export const expiresIn = (purchase: Purchase) => purchase.startedAt + KEPT_MS - Date.now();
+/** How long until a purchase is forgotten. */
+export const expiresIn = ({ startedAt }: { startedAt: number }) => startedAt + KEPT_MS - Date.now();
 
-export function parsePurchase(raw: string | null): Purchase | null {
-  if (!raw) return null;
+function names(prefix: string): string[] {
+  const found = new Set(unstored.keys());
   try {
-    const stored = storedSchema.parse(JSON.parse(raw));
-    return expiresIn(stored) > 0 ? stored : null;
+    Object.keys(window.localStorage).forEach((name) => found.add(name));
+  } catch {
+    // Storage is refused: only what this page holds itself.
+  }
+  return [...found].filter((name) => name.startsWith(prefix));
+}
+
+function readRequest(name: string): Sent | null {
+  try {
+    const raw = unstored.get(name) ?? window.localStorage.getItem(name);
+    return raw ? requestSchema.parse(JSON.parse(raw)) : null;
   } catch {
     return null;
   }
 }
 
-function rawPurchase(slot: string): string | null {
-  const kept = unstored.get(slot);
-  if (kept !== undefined) return kept;
-  try {
-    return window.localStorage.getItem(slot);
-  } catch {
-    return null;
-  }
+/**
+ * The requests of one account's purchases of one ticket, under their names. One
+ * the buyer has moved on from counts again if it turns out to have made an order.
+ */
+function requestsIn(slot: string): [string, Sent][] {
+  const found = new Set(names(`${slot}:`));
+  return [...found].flatMap((name): [string, Sent][] => {
+    const request = readRequest(name);
+    const counts = request && (request.orderId || !found.has(name + DISMISSED));
+    return counts ? [[name, request]] : [];
+  });
 }
 
-const readSlot = (slot: string) => parsePurchase(rawPurchase(slot));
+/** What the requests sent under one key have come to. */
+function outcomeOf(requests: Sent[]): Purchase {
+  const { key, buyer, kind, planId, fields, startedAt } = requests[0];
+  const sentAt = Math.max(...requests.map((request) => request.sentAt));
+  const purchase = { key, buyer, kind, planId, fields, startedAt, sentAt };
+  const answered = requests
+    .filter((request) => request.answeredAt !== undefined)
+    .sort((a, b) => a.answeredAt! - b.answeredAt!);
+  // An order, once made, stands whatever else was answered.
+  const made = answered.find((request) => request.orderId);
+  if (made) {
+    return { ...purchase, status: "ordered", orderId: made.orderId, settledAt: made.answeredAt };
+  }
+  const refused = answered.at(-1);
+  const unanswered = requests.filter((request) => request.answeredAt === undefined);
+  // A request without an answer may yet make the order another was refused for.
+  if (!refused || unanswered.some((r) => refused.answeredAt! - r.sentAt < IN_FLIGHT_MS)) {
+    return { ...purchase, status: "checking" };
+  }
+  // The first answer to a press shows on the form as any refusal does. One that
+  // follows a lost answer, or keeps coming, may be hiding an order.
+  const inDoubt = unanswered.length > 0 || refused.answeredAt! - startedAt >= IN_FLIGHT_MS;
+  return {
+    ...purchase,
+    status: "refused",
+    error: refused.error,
+    settledAt: inDoubt ? refused.answeredAt : undefined,
+  };
+}
+
+/** One account's purchases of one ticket that are still remembered, latest first. */
+function purchasesIn(slot: string): Purchase[] {
+  const byKey = new Map<string, Sent[]>();
+  for (const [, request] of requestsIn(slot)) {
+    if (expiresIn(request) <= 0) continue;
+    byKey.set(request.key, [...(byKey.get(request.key) ?? []), request]);
+  }
+  return Array.from(byKey.values(), outcomeOf).sort(
+    (a, b) => b.startedAt - a.startedAt || a.key.localeCompare(b.key)
+  );
+}
 
 /** The stored text of the purchase this page may show: a stable snapshot for React. */
 export function purchaseSnapshot(ticketId: string): string | null {
   if (account === null) return null;
-  const raw = rawPurchase(slotOf(ticketId, account));
-  return parsePurchase(raw) ? raw : null;
+  const purchases = purchasesIn(slotOf(ticketId, account));
+  // One still being checked comes before any that is settled.
+  const current = purchases.find((p) => p.status === "checking") ?? purchases[0];
+  return current ? JSON.stringify(current) : null;
 }
+
+export const parsePurchase = (snapshot: string | null): Purchase | null =>
+  snapshot ? (JSON.parse(snapshot) as Purchase) : null;
 
 export const shownPurchase = (ticketId: string) => parsePurchase(purchaseSnapshot(ticketId));
 
 /** Whether any account has a record for this ticket. */
-export function hasPurchases(ticketId: string): boolean {
-  const prefix = ticketPrefix(ticketId);
-  const slots = [...unstored.keys()];
-  try {
-    slots.push(...Object.keys(window.localStorage));
-  } catch {
-    // Storage is refused: only what this page holds itself.
-  }
-  return slots.some((slot) => slot.startsWith(prefix));
-}
+export const hasPurchases = (ticketId: string) => names(ticketPrefix(ticketId)).length > 0;
 
 export const isSending = (key: string) => sending.has(key);
 
-function writeSlot(slot: string, purchase: Purchase | null) {
-  unstored.delete(slot);
+/** Stores a record or a mark under its name, or removes it. */
+function write(name: string, value: Sent | true | null) {
+  unstored.delete(name);
   try {
-    if (purchase) window.localStorage.setItem(slot, JSON.stringify(purchase));
-    else window.localStorage.removeItem(slot);
+    if (value) window.localStorage.setItem(name, JSON.stringify(value));
+    else window.localStorage.removeItem(name);
   } catch {
-    if (purchase) unstored.set(slot, JSON.stringify(purchase));
+    if (value) unstored.set(name, JSON.stringify(value));
   }
   refreshPurchases();
 }
 
-/** The buyer has read that no order could be confirmed and starts afresh. */
+/** Expired records are read by nobody, so any tab may clear them away. */
+function clearExpired(slot: string) {
+  const expired = names(`${slot}:`).filter((name) => {
+    const request = readRequest(name.replace(DISMISSED, ""));
+    return request !== null && expiresIn(request) <= 0;
+  });
+  expired.forEach((name) => write(name, null));
+}
+
+/**
+ * The buyer has read that no order could be confirmed and starts afresh. This
+ * sets aside only the requests that said so and those too old to make an order:
+ * one another tab has just sent still counts, and keeps the purchase unresolved.
+ */
 export function startOver(ticketId: string, { buyer, key }: Purchase) {
   const slot = slotOf(ticketId, buyer);
-  if (readSlot(slot)?.key === key) writeSlot(slot, null);
+  for (const [name, request] of requestsIn(slot)) {
+    if (request.key !== key || request.orderId) continue;
+    if (request.answeredAt !== undefined || Date.now() - request.sentAt >= IN_FLIGHT_MS) {
+      write(name + DISMISSED, true);
+    }
+  }
+  void unclaim(slot, key);
 }
+
+type Claimed = "claimed" | "taken" | "unavailable";
 
 /**
  * Runs `change` on the claims that all tabs share, in one IndexedDB transaction,
  * so that tabs take turns. localStorage cannot settle who starts a purchase: two
- * tabs can both read an empty record, and one tab's write does not reach another
- * at once, not even under a Web Lock. Answers true where the browser offers no
- * IndexedDB, so that buying still works there.
+ * tabs can both read no record, and one tab's write does not reach another at
+ * once, not even under a Web Lock. Answers "unavailable" where the browser gives
+ * no IndexedDB.
  */
 function withClaims(
   change: (claims: IDBObjectStore, refuse: () => void) => void
-): Promise<boolean> {
+): Promise<Claimed> {
   return new Promise((resolve) => {
-    let allowed = true;
-    const settle = () => {
+    let refused = false;
+    const settle = (claimed: Claimed) => {
       clearTimeout(giveUp);
-      resolve(allowed);
+      resolve(claimed);
     };
+    const unavailable = () => settle("unavailable");
     // Some browsers can leave a database request unanswered.
-    const giveUp = setTimeout(settle, 1_000);
+    const giveUp = setTimeout(unavailable, 1_000);
     try {
       const opening = indexedDB.open("purchases", 1);
       opening.onupgradeneeded = () => opening.result.createObjectStore("claims");
-      opening.onerror = settle;
+      opening.onerror = unavailable;
       opening.onsuccess = () => {
         const database = opening.result;
         try {
           const transaction = database.transaction("claims", "readwrite");
-          transaction.oncomplete = transaction.onabort = () => {
+          transaction.oncomplete = () => {
             database.close();
-            settle();
+            settle(refused ? "taken" : "claimed");
+          };
+          transaction.onabort = () => {
+            database.close();
+            unavailable();
           };
           change(transaction.objectStore("claims"), () => {
-            allowed = false;
+            refused = true;
           });
         } catch {
           database.close();
-          settle();
+          unavailable();
         }
       };
     } catch {
-      settle();
+      unavailable();
     }
   });
 }
@@ -189,20 +285,47 @@ interface Claim {
 }
 
 /**
- * False when another tab has just started a purchase this one has not seen.
- * `replaces` is the key of the record this tab read.
+ * Claims the slot for the request about to be sent under `key`. "taken" when
+ * another tab has just sent one that this tab has not seen among `purchases`.
  */
-const claim = (slot: string, key: string, replaces: string | undefined) =>
+const claim = (slot: string, key: string, purchases: Purchase[]) =>
   withClaims((claims, refuse) => {
     const reading = claims.get(slot);
     reading.onsuccess = () => {
       const held = reading.result as Claim | undefined;
-      if (held && held.key !== replaces && Date.now() - held.at < CLAIM_MS) refuse();
+      const unseen =
+        held && !purchases.some((p) => p.key === held.key && p.sentAt >= held.at);
+      if (unseen && Date.now() - held.at < CLAIM_MS) refuse();
       else claims.put({ key, at: Date.now() }, slot);
     };
   });
 
-const unclaim = (slot: string) => withClaims((claims) => void claims.delete(slot));
+/** Gives up a claim, unless another purchase holds it by now. */
+const unclaim = (slot: string, key: string) =>
+  withClaims((claims) => {
+    const reading = claims.get(slot);
+    reading.onsuccess = () => {
+      if ((reading.result as Claim | undefined)?.key === key) claims.delete(slot);
+    };
+  });
+
+/**
+ * Stands in for the claim where there is no IndexedDB to make one. The tab has
+ * stored what it is about to send; this gives other tabs' records time to arrive
+ * and says whether one of them goes first. Two orders become much less likely
+ * this way, but unlike a claim it cannot rule them out.
+ */
+async function givesWay(slot: string, mine: Sent, seen: Set<string>): Promise<boolean> {
+  await new Promise((resolve) => setTimeout(resolve, ARRIVAL_MS));
+  return requestsIn(slot).some(
+    ([, other]) =>
+      other.key !== mine.key &&
+      !seen.has(other.key) &&
+      (!other.unclaimed ||
+        other.startedAt < mine.startedAt ||
+        (other.startedAt === mine.startedAt && other.key < mine.key))
+  );
+}
 
 function isRedirect(error: unknown): boolean {
   const digest = (error as { digest?: unknown } | null)?.digest;
@@ -219,20 +342,18 @@ export async function sendPurchase(
   place: PlaceOrder,
   { quiet = false } = {}
 ): Promise<PlaceOrderState> {
-  const slot = slotOf(ticketId, purchase.buyer);
-  const sentAt = Date.now();
+  const { key, buyer, kind, planId, fields, startedAt } = purchase;
+  const slot = slotOf(ticketId, buyer);
+  const request: Sent = { key, buyer, kind, planId, fields, startedAt, sentAt: Date.now() };
+  // This request's own record.
+  const name = `${slot}:${key}:${newKey()}`;
   const form = new FormData();
-  for (const [name, value] of purchase.fields) form.append(name, value);
-  form.set("idempotencyKey", purchase.key);
-  form.set("buyer", purchase.buyer);
+  for (const [field, value] of fields) form.append(field, value);
+  form.set("idempotencyKey", key);
+  form.set("buyer", buyer);
 
-  if (quiet) sending.add(purchase.key);
-  writeSlot(slot, {
-    ...purchase,
-    status: "checking",
-    sentAt,
-    unanswered: [...purchase.unanswered, sentAt],
-  });
+  if (quiet) sending.add(key);
+  write(name, request);
 
   let answer: PlaceOrderState;
   try {
@@ -242,67 +363,30 @@ export async function sendPurchase(
     answer = isRedirect(error) ? { blocked: true } : { unanswered: true };
   }
   if (quiet) {
-    sending.delete(purchase.key);
+    sending.delete(key);
     refreshPurchases();
   }
   // Signed in to someone else by now.
   if (answer.otherBuyer) setAccount(null);
 
-  const stored = readSlot(slot);
-  const current = stored?.key === purchase.key ? stored : null;
   if (answer.orderId) {
-    // Another key in the slot is the buyer's later purchase: leave it be.
-    if (!stored || current) {
-      writeSlot(slot, {
-        ...(current ?? purchase),
-        status: "ordered",
-        orderId: answer.orderId,
-        unanswered: [],
-        settledAt: Date.now(),
-      });
-    }
+    write(name, { ...request, orderId: answer.orderId, answeredAt: Date.now() });
     return { orderId: answer.orderId };
   }
-  if (!current) return { error: answer.error };
-  // Another tab may have found the order while this request was out.
-  if (current.status === "ordered") return { orderId: current.orderId };
-  if (answer.unanswered) return {};
-
-  // True when the request was turned away before it could reach order-service.
-  const turnedAway = answer.blocked || answer.otherBuyer;
-  const firstAndOnly =
-    purchase.status !== "refused" && purchase.unanswered.length === 0 && current.sentAt === sentAt;
-  if (turnedAway && firstAndOnly) {
-    // Nothing was ever asked for, so nothing was bought.
-    writeSlot(slot, null);
-    await unclaim(slot);
-    return { error: answer.error };
+  if (answer.blocked || answer.otherBuyer) {
+    // Turned away before it could reach order-service: it asked for nothing.
+    write(name, null);
+    await unclaim(slot, key);
+  } else if (!answer.unanswered) {
+    write(name, { ...request, error: answer.error, answeredAt: Date.now() });
   }
 
-  const others = current.unanswered.filter((time) => time !== sentAt);
-  // An earlier request may yet make the order this one was refused for.
-  if (
-    others.some((time) => Date.now() - time < IN_FLIGHT_MS) ||
-    (turnedAway && others.length > 0)
-  ) {
-    writeSlot(slot, { ...current, unanswered: others });
-    return {};
-  }
-  if (turnedAway) {
-    // It says nothing new: the record stays as the earlier answers left it.
-    writeSlot(slot, purchase);
-    return { error: answer.error };
-  }
-  // The first answer to a press shows on the form as any refusal does. One that
-  // follows a lost answer, or keeps coming, may be hiding an order.
-  const inDoubt = others.length > 0 || Date.now() - current.startedAt >= IN_FLIGHT_MS;
-  writeSlot(slot, {
-    ...current,
-    unanswered: others,
-    status: "refused",
-    error: answer.error,
-    settledAt: inDoubt ? Date.now() : undefined,
-  });
+  const now = purchasesIn(slot).find((p) => p.key === key);
+  // Nothing was ever asked for, or the buyer has moved on.
+  if (!now) return { error: answer.error };
+  // Another request may have found the order while this one was out.
+  if (now.status === "ordered") return { orderId: now.orderId };
+  if (answer.unanswered || now.status === "checking") return {};
   return { error: answer.error };
 }
 
@@ -352,45 +436,61 @@ export async function buy(
   setAccount(buyer);
 
   const slot = slotOf(ticketId, buyer);
-  const earlier = readSlot(slot);
-  if (earlier) {
-    // Still unresolved, so nothing new may be bought: the page is checking it.
-    if (earlier.status === "checking") return {};
-    const same =
-      earlier.kind === kind &&
-      earlier.planId === planId &&
-      selection(earlier.fields) === selection(fields);
-    if (same && earlier.status === "ordered" && earlier.settledAt! > openedAt) {
-      return { orderId: earlier.orderId };
-    }
-    // The error may have hidden a saved order, so the same key is asked again.
-    // Where there is none, order-service treats it as a new attempt.
-    if (same && earlier.status === "refused") {
-      return sendPurchase(ticketId, earlier, place, { quiet: true });
-    }
+  clearExpired(slot);
+  const purchases = purchasesIn(slot);
+  // Still unresolved, so nothing new may be bought: the page is checking it.
+  if (purchases.some((p) => p.status === "checking")) return {};
+  const [earlier] = purchases;
+  const same =
+    earlier &&
+    earlier.kind === kind &&
+    earlier.planId === planId &&
+    selection(earlier.fields) === selection(fields);
+  if (same && earlier.status === "ordered" && earlier.settledAt! > openedAt) {
+    return { orderId: earlier.orderId };
   }
+  // The error may have hidden a saved order, so the same key is asked again.
+  // Where there is none, order-service treats it as a new attempt.
+  const refused = same && earlier.status === "refused" ? earlier : undefined;
 
-  const key = newKey();
-  if (!(await claim(slot, key, earlier?.key))) return {};
-  // The record may have moved on while the claim was being made.
-  const latest = readSlot(slot);
-  if (latest && (latest.key !== earlier?.key || latest.status === "checking")) return {};
+  const key = refused?.key ?? newKey();
+  const claimed = await claim(slot, key, purchases);
+  if (claimed === "taken") return {};
+  // Another tab may have started something while the claim was being made.
+  const seen = new Set(purchases.map((p) => p.key));
+  if (purchasesIn(slot).some((p) => p.status === "checking" || !seen.has(p.key))) {
+    await unclaim(slot, key);
+    return {};
+  }
+  if (refused) return sendPurchase(ticketId, refused, place, { quiet: true });
 
   const now = Date.now();
-  return sendPurchase(
-    ticketId,
-    {
-      key,
-      buyer,
-      kind,
-      planId,
-      fields,
-      startedAt: now,
-      sentAt: now,
-      unanswered: [],
-      status: "checking",
-    },
-    place,
-    { quiet: true }
-  );
+  const purchase: Purchase = {
+    key,
+    buyer,
+    kind,
+    planId,
+    fields,
+    startedAt: now,
+    sentAt: now,
+    status: "checking",
+  };
+  if (claimed === "claimed") {
+    return sendPurchase(ticketId, purchase, place, { quiet: true });
+  }
+
+  const intent = `${slot}:${key}:intent`;
+  const mine: Sent = { key, buyer, kind, planId, fields, startedAt: now, sentAt: now };
+  sending.add(key);
+  write(intent, { ...mine, unclaimed: true });
+  if (await givesWay(slot, mine, seen)) {
+    sending.delete(key);
+    write(intent, null);
+    return {};
+  }
+  // The request's own record is stored before this first waits, so the purchase
+  // is never without one.
+  const sent = sendPurchase(ticketId, purchase, place, { quiet: true });
+  write(intent, null);
+  return sent;
 }

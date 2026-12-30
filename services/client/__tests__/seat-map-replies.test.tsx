@@ -6,6 +6,7 @@ import { act, cleanup, fireEvent, render, screen } from "@testing-library/react"
 import { Client, Provider, cacheExchange, fetchExchange } from "urql";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { SeatMapClient } from "@/components/seat-map-client";
+import { fakeIndexedDB } from "./fake-indexeddb";
 
 const manual = vi.hoisted(() => vi.fn());
 vi.mock("@/app/actions/orders", () => ({ purchaseBuyer: async () => "buyer-1", createManualSeatedOrder: manual, createAutoAssignSeatedOrder: vi.fn() }));
@@ -104,6 +105,8 @@ async function poll(body: object) {
 beforeEach(() => {
   calls = [];
   vi.useFakeTimers();
+  // As every browser has; without it an order waits a moment before it is sent.
+  vi.stubGlobal("indexedDB", fakeIndexedDB());
   manual.mockResolvedValue({ error: "Refused" });
 });
 afterEach(async () => {
@@ -114,6 +117,7 @@ afterEach(async () => {
   }
   cleanup();
   vi.useRealTimers();
+  vi.unstubAllGlobals();
 });
 
 it("lets a seat that was given back leave with its countdown", async () => {

@@ -7,6 +7,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { HoldSeatsDocument } from "@/lib/graphql/generated";
 import type { SeatingPlan } from "@/lib/types";
+import { fakeIndexedDB } from "./fake-indexeddb";
 
 const shop = vi.hoisted(() => ({
   /** What the next requests do, in turn; once used up they are answered. */
@@ -161,55 +162,6 @@ const ways = {
   },
 };
 
-/** The little of IndexedDB the claim uses. Transactions take turns, as real ones do. */
-function fakeIndexedDB() {
-  const rows = new Map<string, unknown>();
-  let turn = Promise.resolve();
-  const database = {
-    createObjectStore: () => {},
-    close: () => {},
-    transaction: () => {
-      const steps: (() => void)[] = [];
-      const transaction = {
-        oncomplete: null as null | (() => void),
-        onabort: null,
-        objectStore: () => ({
-          get: (key: string) => {
-            const request = { result: undefined as unknown, onsuccess: null as null | (() => void) };
-            steps.push(() => {
-              request.result = rows.get(key);
-              request.onsuccess?.();
-            });
-            return request;
-          },
-          put: (value: unknown, key: string) => void steps.push(() => rows.set(key, value)),
-          delete: (key: string) => void steps.push(() => rows.delete(key)),
-        }),
-      };
-      turn = turn.then(() => {
-        while (steps.length) steps.shift()!();
-        transaction.oncomplete?.();
-      });
-      return transaction;
-    },
-  };
-  return {
-    open: () => {
-      const request = {
-        result: database,
-        onupgradeneeded: null as null | (() => void),
-        onsuccess: null as null | (() => void),
-        onerror: null,
-      };
-      void Promise.resolve().then(() => {
-        request.onupgradeneeded?.();
-        request.onsuccess?.();
-      });
-      return request;
-    },
-  };
-}
-
 /** A press of the general admission button, without the view. */
 async function pressing(answer: (key: string) => Promise<object> | object) {
   vi.resetModules();
@@ -224,8 +176,12 @@ async function pressing(answer: (key: string) => Promise<object> | object) {
 }
 
 const button = () => screen.getByRole("button", { name: "Purchase Ticket" });
-const kept = (buyer: string) =>
-  JSON.parse(window.localStorage.getItem(`purchase:t:${buyer}`) ?? "null");
+/** What is stored for each request one account has sent for the ticket. */
+const records = (buyer: string): Record<string, string | number>[] =>
+  Object.keys(window.localStorage)
+    .filter((name) => name.startsWith(`purchase:t:${buyer}:`))
+    .sort()
+    .map((name) => JSON.parse(window.localStorage.getItem(name)!));
 
 async function open(way: keyof typeof ways) {
   seatPlan.assignmentMode = way === "chosen seats" ? "manual" : "auto";
@@ -459,7 +415,7 @@ describe("an unanswered purchase", () => {
     );
 
     expect(await press()).toEqual({ error: "Too many requests" });
-    expect(kept("buyer-1")).toBeNull();
+    expect(records("buyer-1")).toEqual([]);
     blocked = false;
     expect(await press()).toEqual({ orderId: "order-1" });
   });
@@ -468,14 +424,15 @@ describe("an unanswered purchase", () => {
     let answer: (value: object) => void = () => {};
     const press = await pressing(() => new Promise<object>((resolve) => (answer = resolve)));
     const first = press();
-    await waitFor(() => expect(kept("buyer-1")).not.toBeNull());
+    await waitFor(() => expect(records("buyer-1")).toHaveLength(1));
 
-    const later = { ...kept("buyer-1"), key: "a-later-purchase" };
-    window.localStorage.setItem("purchase:t:buyer-1", JSON.stringify(later));
+    const name = "purchase:t:buyer-1:a-later-purchase:its-request";
+    const later = JSON.stringify({ ...records("buyer-1")[0], key: "a-later-purchase" });
+    window.localStorage.setItem(name, later);
     answer({ orderId: "order-1" });
 
     expect(await first).toEqual({ orderId: "order-1" });
-    expect(kept("buyer-1")).toEqual(later);
+    expect(window.localStorage.getItem(name)).toBe(later);
   });
 
   it("can still be bought where the browser has no IndexedDB", async () => {
@@ -522,7 +479,7 @@ describe("two accounts in one browser", () => {
     const first = await open("general admission");
     await first.press();
     await waitFor(() => expect(notice()).toBeInTheDocument());
-    const mine = kept("buyer-1");
+    const mine = records("buyer-1");
     first.unmount();
 
     shop.account = "buyer-2";
@@ -534,9 +491,9 @@ describe("two accounts in one browser", () => {
     expect(button()).toBeEnabled();
     expect(shop.keys).toHaveLength(1);
     await other.press();
-    await waitFor(() => expect(kept("buyer-2")?.status).not.toBe("checking"));
-    expect(shop.keys.at(-1)).not.toBe(mine.key);
-    expect(kept("buyer-1")).toEqual(mine);
+    await waitFor(() => expect(records("buyer-2")[0]?.answeredAt).toBeDefined());
+    expect(shop.keys.at(-1)).not.toBe(mine[0].key);
+    expect(records("buyer-1")).toEqual(mine);
     other.unmount();
     const before = shop.orders.size;
 
@@ -544,8 +501,8 @@ describe("two accounts in one browser", () => {
     shop.steps = [];
     await open("general admission");
     await passes(6_000);
-    await waitFor(() => expect(kept("buyer-1").status).toBe("ordered"));
-    expect(shop.keys.at(-1)).toBe(mine.key);
+    await waitFor(() => expect(records("buyer-1").some((r) => r.orderId)).toBe(true));
+    expect(shop.keys.at(-1)).toBe(mine[0].key);
     expect(shop.orders.size).toBe(before + 1);
   });
 
@@ -559,7 +516,8 @@ describe("two accounts in one browser", () => {
     fireEvent(document, new Event("visibilitychange"));
     await waitFor(() => expect(notice()).toBeNull());
     expect(button()).toBeEnabled();
-    expect(kept("buyer-1").status).toBe("checking");
+    expect(records("buyer-1")).toHaveLength(1);
+    expect(records("buyer-1")[0].answeredAt).toBeUndefined();
   });
 });
 
