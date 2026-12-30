@@ -86,6 +86,20 @@ func TestRunAgainstPostgres(t *testing.T) {
 		assert.EqualValues(t, latest, fields["latestKnownVersion"])
 	})
 
+	// The release before refunded orders has no file for migration 010. It runs
+	// beside new pods during a rollout and is what a rollback returns to.
+	t.Run("release without migration 010 on schema 010", func(t *testing.T) {
+		url, db := newDatabase(t, server)
+		require.NoError(t, runFiles(t, upTo(t, release, 10), url, zap.NewNop()))
+		before := state(t, db)
+		log, warnings := observedLog()
+
+		require.NoError(t, runFiles(t, upTo(t, release, 9), url, log))
+
+		assert.Equal(t, before, state(t, db))
+		assert.Equal(t, 1, warnings.Len())
+	})
+
 	t.Run("newer dirty version", func(t *testing.T) {
 		url, db := newDatabase(t, server)
 		failing := withMigration(release, newer, "SELECT 1/0;")

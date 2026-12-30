@@ -44,6 +44,7 @@ var uuidPattern = regexp.MustCompile(`(?i)[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{
 
 // consumerUnderTest adapts one service's production consumer.
 type consumerUnderTest struct {
+	otherRecord func(string) []byte
 	alsoSources []string // other topics the consumer subscribes to
 	source      string
 	deadLetters []string // every .dlq the consumer could write to
@@ -350,6 +351,7 @@ func runDeadLetterTests(t *testing.T, c consumerUnderTest) {
 	t.Run("a record the dlq rejects is neither committed nor passed", func(t *testing.T) {
 		group := "held"
 		b.skipExisting(t, group, c.source)
+		b.skipExisting(t, group, c.alsoSources[0])
 		for _, topic := range c.deadLetters {
 			// Also restored on failure, so that one failure does not hide the others.
 			t.Cleanup(func() { b.healTopic(t, topic) })
@@ -387,6 +389,12 @@ func runDeadLetterTests(t *testing.T, c consumerUnderTest) {
 		waitFor(t, "other partition held up", func() bool {
 			return b.committed(t, group, c.source, 1) == other+1
 		})
+		// Same partition number, different topic. A failed completed DLQ
+		// must not hold or commit past a refund.
+		topic := c.alsoSources[0]
+		cross := b.produce(t, topic, 0, c.otherRecord(idGood))
+		waitFor(t, "refund held up", func() bool { return b.committed(t, group, topic, 0) == cross+1 })
+		require.Equal(t, 1, seen.of(idGood))
 		assertHeld()
 		stop()
 
@@ -414,6 +422,7 @@ func runDeadLetterTests(t *testing.T, c consumerUnderTest) {
 		t.Run("shutdown during the "+name+" leaves the record", func(t *testing.T) {
 			group := "shutdown-" + strings.ReplaceAll(name, " ", "-")
 			b.skipExisting(t, group, c.source)
+			b.skipExisting(t, group, c.alsoSources[0])
 			before := b.count(t, c.dlq())
 			offset := b.produce(t, c.source, 0, c.record(idSlow))
 
@@ -453,6 +462,7 @@ func runDeadLetterTests(t *testing.T, c consumerUnderTest) {
 	t.Run("unprocessable records reach the dlq", func(t *testing.T) {
 		group := "malformed"
 		b.skipExisting(t, group, c.source)
+		b.skipExisting(t, group, c.alsoSources[0])
 		before := b.count(t, c.dlq())
 
 		var last int64
@@ -533,4 +543,32 @@ func runDeadLetterTests(t *testing.T, c consumerUnderTest) {
 			assert.NotContains(t, fmt.Sprint(span.Status(), span.Events(), span.Attributes()), payloadMarker, "span")
 		}
 	})
+	t.Run("refund retry and dead letter", func(t *testing.T) {
+		group, topic := "refund", c.alsoSources[0]
+		b.skipExisting(t, group, c.source)
+		b.skipExisting(t, group, topic)
+		dlq := topic + ".dlq"
+		before := b.count(t, dlq)
+		b.produce(t, topic, 0, c.otherRecord(payloadMarker))
+		last := b.produce(t, topic, 0, c.otherRecord(idGood))
+		var seen calls
+		core, logs := observer.New(zap.DebugLevel)
+		ctx, cancel := context.WithCancel(context.Background())
+		stop := startConsumer(t, c.start(t, b.brokers, group, zap.New(core), func(id string) error {
+			if seen.add(id) == 1 {
+				return fmt.Errorf("transient failure %s", payloadMarker)
+			}
+			return nil
+		}), ctx, cancel)
+		waitFor(t, "refund not committed", func() bool { return b.committed(t, group, topic, 0) == last+1 })
+		stop()
+		require.Equal(t, 2, seen.of(idGood))
+		require.Zero(t, seen.of(payloadMarker))
+		require.Equal(t, before+1, b.count(t, dlq))
+		dead := b.records(t, dlq)[before]
+		require.Equal(t, topic, headerValue(dead, "x-dlq-source-topic"))
+		require.NotContains(t, headerValue(dead, "x-dlq-error"), payloadMarker)
+		assertNoPayload(t, logs)
+	})
+
 }
