@@ -50,6 +50,9 @@ interface OrderPaymentFormProps {
 
 const initialState: OrderState = {};
 
+/** Order states that paying can no longer change. */
+const SETTLED_ORDER_STATUSES = new Set(["complete", "cancelled", "refunded"]);
+
 function formatUtcDateTime(value: string): string {
   const d = new Date(value);
   const yyyy = d.getUTCFullYear();
@@ -97,6 +100,7 @@ export function OrderPaymentForm({
   const [paymentError, setPaymentError] = useState<string | null>(null);
   const [paymentFailure, setPaymentFailure] = useState<string | null>(null);
   const [pollingNotice, setPollingNotice] = useState<string | null>(null);
+  const [closedStatus, setClosedStatus] = useState<string | null>(null);
   const [isProcessing, setIsProcessing] = useState(false);
   const [stripeReady, setStripeReady] = useState(false);
   const [stripeScriptReady, setStripeScriptReady] = useState(false);
@@ -250,42 +254,36 @@ export function OrderPaymentForm({
     return () => clearInterval(interval);
   }, [expiresAt]);
 
-  // Poll order status up to a reasonable timeout to confirm payment completion.
-  // Refresh on any terminal state, including a refund that overtook confirmation.
-  // If timeout is hit, we stop polling and show a clear message to the user.
-  const pollOrderStatus = async (maxWaitMs: number = 30000): Promise<boolean> => {
+  const readOrderStatus = async (): Promise<string | null> => {
+    try {
+      const res = await fetch(`/api/orders/${orderId}/status`);
+      if (!res.ok) return null;
+      const { order } = await res.json() as { order?: { status: string } };
+      return order?.status ?? null;
+    } catch {
+      return null;
+    }
+  };
+
+  // Poll until the order is complete or closed. A failed read is tried again.
+  // Returns null if neither happens in time.
+  const pollOrderStatus = async (maxWaitMs: number = 30000): Promise<string | null> => {
     const pollIntervalMs = 1000;
     const startTime = Date.now();
 
     while (Date.now() - startTime < maxWaitMs) {
-      try {
-        const res = await fetch(`/api/orders/${orderId}/status`);
-        if (!res.ok) {
-          // If fetch fails, continue polling (backend may be busy)
-          await new Promise((resolve) => setTimeout(resolve, pollIntervalMs));
-          continue;
-        }
-
-        const { order } = await res.json() as { order?: { status: string } };
-        if (!order) {
-          await new Promise((resolve) => setTimeout(resolve, pollIntervalMs));
-          continue;
-        }
-
-        // If order reached a terminal state, confirm success
-        if (order.status === "complete" || order.status === "cancelled" || order.status === "refunded") {
-          return true;
-        }
-
-        // Still processing, wait and retry
-        await new Promise((resolve) => setTimeout(resolve, pollIntervalMs));
-      } catch {
-        // Network error, continue polling
-        await new Promise((resolve) => setTimeout(resolve, pollIntervalMs));
-      }
+      const status = await readOrderStatus();
+      if (status && SETTLED_ORDER_STATUSES.has(status)) return status;
+      await new Promise((resolve) => setTimeout(resolve, pollIntervalMs));
     }
 
-    return false; // Timeout reached
+    return null;
+  };
+
+  // A closed order takes the form away at once; the refresh brings the page up to date.
+  const showSettledOrder = (status: string) => {
+    if (status !== "complete") setClosedStatus(status);
+    router.refresh();
   };
 
   const handlePayment = async (e: React.FormEvent) => {
@@ -337,21 +335,27 @@ export function OrderPaymentForm({
         setPaymentFailure(submitResult.error);
         setLastFailedMethodId(attemptedSavedMethodId);
         setIsProcessing(false);
+        // The order may have closed under the buyer; then there is nothing to retry.
+        const status = await readOrderStatus();
+        if (status && SETTLED_ORDER_STATUSES.has(status)) showSettledOrder(status);
         return;
       }
 
-      // Payment was accepted by the backend. Now poll order status
-      // to confirm order completion before refreshing the page.
-      const confirmed = await pollOrderStatus();
+      if (submitResult.paymentStatus === "REFUNDED") {
+        showSettledOrder("refunded");
+        return;
+      }
 
-      if (confirmed) {
-        // Order reached terminal state, refresh page to show updated state
-        router.refresh();
+      // Captured or still pending: wait for the order to catch up.
+      const settled = await pollOrderStatus();
+
+      if (settled) {
+        showSettledOrder(settled);
       } else {
-        // Polling timed out, but payment was submitted successfully.
-        // Show a clear informational notice and let user know the page can be refreshed shortly.
         setPollingNotice(
-          "Payment submitted successfully! The order is being processed. Please refresh the page in a moment to see the updated status."
+          submitResult.paymentStatus === "CAPTURED"
+            ? "Payment received. Your order is still being confirmed. Refresh this page in a moment to see the updated status."
+            : "Your payment is not confirmed yet. Refresh this page or check My Orders in a few minutes. You can also press Pay Now again before the order expires; it will not charge you twice."
         );
         setIsProcessing(false);
       }
@@ -376,6 +380,28 @@ export function OrderPaymentForm({
 
   // Whether the Pay button should be enabled
   const canSubmit = showNewCard ? stripeReady && isCardComplete : Boolean(selectedMethodId);
+
+  if (closedStatus) {
+    return (
+      <Card>
+        <CardContent className="flex flex-col gap-3 pt-4">
+          <div
+            role="alert"
+            className="flex items-start gap-2.5 text-sm text-warn bg-warn-soft rounded px-3 py-2.5"
+          >
+            <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+            <span>
+              This order was {closedStatus}, so it can no longer be paid. Check My Orders for its
+              status and any refund.
+            </span>
+          </div>
+          <Link href="/orders" className="text-center text-sm text-ink underline underline-offset-2">
+            My Orders
+          </Link>
+        </CardContent>
+      </Card>
+    );
+  }
 
   return (
     <Card>
