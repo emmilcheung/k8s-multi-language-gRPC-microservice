@@ -31,6 +31,9 @@ func (r *alwaysFailReserver) ReserveTicket(_ context.Context, _, _ string) error
 func (r *alwaysFailReserver) ReleaseTicket(_ context.Context, _ string) error          { return r.err }
 func (r *alwaysFailReserver) ReleaseReservation(_ context.Context, _ string) error     { return r.err }
 func (r *alwaysFailReserver) FinalizeReservation(_ context.Context, _, _ string) error { return r.err }
+func (r *alwaysFailReserver) RecordPassesRevoked(context.Context, string, int, bool) error {
+	return r.err
+}
 
 // startKafkaForDLQ spins up apache/kafka in KRaft mode bound to a fixed host port.
 // Returns the broker address and a cleanup function.

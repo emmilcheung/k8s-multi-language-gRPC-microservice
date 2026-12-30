@@ -46,6 +46,8 @@ func (f finalizeReserver) FinalizeReservation(_ context.Context, reservationID, 
 	return f(testName(reservationID))
 }
 
+func (f finalizeReserver) RecordPassesRevoked(context.Context, string, int, bool) error { return nil }
+
 func TestOrderConsumerDeadLetters(t *testing.T) {
 	const source = appkafka.TopicOrderCompleted
 	runDeadLetterTests(t, consumerUnderTest{

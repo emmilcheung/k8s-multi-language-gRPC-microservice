@@ -92,7 +92,7 @@ func main() {
 		log.Fatal("failed to initialize saved-event repository", zap.Error(err))
 	}
 
-	var ticketRepo repository.TicketRepository
+	var ticketRepo *repository.CachingTicketRepository
 	var redisChecker *health.RedisChecker
 	var kafkaChecker *health.KafkaChecker
 	if cfg.RedisURL != "" {

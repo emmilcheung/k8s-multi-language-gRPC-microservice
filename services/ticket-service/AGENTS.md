@@ -104,12 +104,13 @@ test/                   ← integration tests (Testcontainers)
 
 ## Kafka — Consumer Rules
 
-- Two consumers: order events (`internal/kafka/consumer.go`, group `ticket-service`: `orders.order.created`, `.cancelled`, `.completed`) and, with `SEARCH_BACKEND=opensearch`, the search indexer (`internal/search/indexer.go`, group `ticket-service-search-indexer`: `tickets.ticket.created`, `.updated`).
+- Two consumers: order events (`internal/kafka/consumer.go`, group `ticket-service`: `orders.order.created`, `.cancelled`, `.completed` and `attendance.order.passes_revoked`) and, with `SEARCH_BACKEND=opensearch`, the search indexer (`internal/search/indexer.go`, group `ticket-service-search-indexer`: `tickets.ticket.created`, `.updated`).
 - Seated orders: a `.cancelled` or `.completed` event with `seatIds` carries a venue-service reservation id, so it is committed with no work here. Without `seatIds`, a reservation that cannot be released or finalized is a failure.
+- Refunds: places come back on `attendance.order.passes_revoked` (written after the order's passes are revoked), never on `orders.order.refunded`. The order's sold quantity minus `usedQuantity` returns once; nothing returns when `usedUnknown` is true or `usedQuantity` exceeds the quantity sold. A notice without `usedQuantity` or `usedUnknown` is invalid, not zero. The notice is kept in `ticket_returns`, so it may arrive before the sale and the reconciler can finish it. The per-buyer limit counts unpaid holds only, so a refund leaves it unchanged.
 - A failing record is tried three times with back-off and then published to `<topic>.dlq`; its offset is committed once the `.dlq` has accepted it. The indexer sends a record it cannot decode straight to the `.dlq`.
 - If the `.dlq` publish fails, the partition is paused, then rewound to that record and tried again, until the `.dlq` accepts it. Nothing behind it is read or committed; other partitions go on (see [§04](../../docs/04-asynchronous-messaging.md)).
 - A record cut short by shutdown is neither dead-lettered nor committed.
-- Identifiers must be 36-character UUIDs, which is what order-service and ticket-service write: `orderId`, `ticketId` and `reservationId` of an order event (where present) and `id` of a ticket event. Anything else goes to the `.dlq` without retries.
+- Identifiers must be 36-character UUIDs, which is what order-service and ticket-service write: `orderId`, `ticketId` and `reservationId` of an order event (where present), `orderId` and `usedSeatIds` of a revoked-passes notice and `id` of a ticket event. Anything else goes to the `.dlq` without retries.
 - Logs, errors, trace spans and `.dlq` headers on these paths never include the event payload or a malformed identifier. A record key is logged only when it is a UUID.
 
 ---
