@@ -38,7 +38,13 @@ func TestOrderConsumerDeadLetters(t *testing.T) {
 	}
 	runDeadLetterTests(t, consumerUnderTest{
 		source:      appkafka.TopicOrderCompleted,
-		deadLetters: []string{appkafka.TopicOrderCompletedDLQ},
+		alsoSources: []string{appkafka.TopicOrderRefunded},
+		otherRecord: func(id string) []byte {
+			return []byte(fmt.Sprintf(`{"specversion":"1.0","type":"orders.order.refunded","source":"order-service",
+                "id":%[1]q,"time":"2026-01-01T00:00:00Z","data":{"orderId":%[2]q,"userId":%[1]q,"ticketId":%[1]q,
+                "refundId":%[1]q,"paymentId":%[1]q,"amount":100,"quantity":1,"orderType":"GA","refundedAt":"2026-01-01T00:00:00Z"}}`, idGood, id))
+		},
+		deadLetters: []string{appkafka.TopicOrderCompletedDLQ, appkafka.TopicOrderRefunded + ".dlq"},
 		attempts:    4,
 		record: func(orderID string) []byte {
 			return []byte(completed(orderID, idGood, idGood, `"quantity":1`))
@@ -79,7 +85,7 @@ func TestOrderConsumerDeadLetters(t *testing.T) {
 						return issuance.OnOrderCompleted(ctx, data)
 					}
 					return handle(data.OrderID)
-				}), producer, log)
+				}), func(_ context.Context, id string) error { return handle(id) }, producer, log)
 			require.NoError(t, err)
 			return consumer.Start
 		},
