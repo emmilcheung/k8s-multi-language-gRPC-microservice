@@ -15,7 +15,7 @@
 | **Test tooling** | `testify` + `testcontainers-go` |
 | **Database** | PostgreSQL (dedicated `venue_db` — NOT shared with other services) |
 | **Cache** | Redis (shared cluster, cluster-safe keys with hash tags) |
-| **Messaging** | Kafka consumer (`orders.order.cancelled`, `orders.order.completed`) |
+| **Messaging** | Kafka consumer (`orders.order.cancelled`, `orders.order.completed`, `attendance.order.passes_revoked`) |
 | **gRPC** | Server — exposes `VenueService` (proto: `/proto/venue/v1/`) |
 | **HTTP port** | 3003 |
 | **gRPC port** | 50052 |
@@ -92,13 +92,26 @@ See [`docs/plan/venue-seating-plan-design.md`](../../docs/plan/venue-seating-pla
 
 ## Kafka — Consumer Rules
 
-- Consumed topics: `orders.order.cancelled`, `orders.order.completed`.
-- Only events carrying a non-empty `reservationId` are processed; GA-only orders are skipped.
-- A record that can never be processed is dead-lettered without retries: it does not decode, names neither id, has an `orderId` or `reservationId` that is not a UUID, completes an order without an `orderId`, or targets a reservation already in a final state.
+- Consumed topics: `orders.order.cancelled`, `orders.order.completed`, `attendance.order.passes_revoked` (see [Returns](#returns-of-refunded-orders)).
+- Order events are processed only if they carry a non-empty `reservationId`; GA-only orders are skipped.
+- A record that can never be processed is dead-lettered without retries: it does not decode, names neither id, has an `orderId` or `reservationId` that is not a UUID, completes an order without an `orderId`, or targets a reservation already in a final state. A revocation is also unprocessable if its `type` is not the topic name or one of its four `data` fields is missing or malformed.
 - Values that fail validation are not logged; dead-letter logs carry topic, partition and offset, never the key.
 - Manual commit: only commit after successful processing or after `<topic>.dlq` has accepted the record.
 - If the `.dlq` rejects a record, its partition is paused and the record is tried again; see [§04](../../docs/04-asynchronous-messaging.md#consumer-rules).
 - Consumer group ID: `venue-service`.
+
+### Returns of refunded orders
+
+attendance-service publishes `attendance.order.passes_revoked` once it has voided a
+refunded order's passes: `orderId`, `usedQuantity`, `usedSeatIds`, `usedUnknown`.
+venue-service does not consume `orders.order.refunded`: places may be sold again only
+after the old passes are refused.
+
+- The revocation is stored in `order_returns` before any seat changes. The first one per order wins.
+- Seats not in `usedSeatIds` go back to `AVAILABLE`, or to `BLOCKED` if the organizer asked to close them while they were sold (`seats.close_requested_for`). Their items get `returned_at` and no longer count toward the buyer limit. The reservation becomes `RELEASED` once every item is returned.
+- Nothing is returned (`outcome` = `kept_unknown` or `kept_mismatch`) if `usedUnknown` is true, `usedQuantity` differs from the number of `usedSeatIds`, or a listed seat is not in the order. Those places stay sold until someone corrects them by hand.
+- A revocation that arrives before the sale is recorded waits (`applied_at` is null). `hold.ReturnRecovery` runs every 30 s, applies it then, and repeats the Redis write of a return until a minute after it.
+- An order with no seated reservation here leaves a pending row and changes nothing.
 
 ---
 
@@ -110,6 +123,13 @@ See [`docs/plan/venue-seating-plan-design.md`](../../docs/plan/venue-seating-pla
 - UUID primary keys everywhere.
 - Optimistic concurrency on `seating_plans` via `version` column.
 - Named columns in all queries — `SELECT *` is forbidden.
+
+### Migration 014 (`order_returns`) — rollback
+
+Pods on the previous release keep working beside the new columns and table. They cannot
+**start** once version 14 is applied, because golang-migrate refuses a database newer
+than its files: a restart or rollback of the old image needs the schema set back to 13
+first. The down migration drops the stored revocations and return marks.
 
 ### Migration 006 (`idx_seats_held_by_plan`) — deploy and recovery
 

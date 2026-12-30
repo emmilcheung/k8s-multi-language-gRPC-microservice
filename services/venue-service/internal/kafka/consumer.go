@@ -23,10 +23,14 @@ const (
 	maxRetryDelay  = 30 * time.Second
 )
 
+// topicPassesRevoked announces that a refunded order's unused passes are void.
+const topicPassesRevoked = "attendance.order.passes_revoked"
+
 // DLQ topic names for failed order lifecycle events.
 const (
 	TopicOrderCancelledDLQ = "orders.order.cancelled.dlq"
 	TopicOrderCompletedDLQ = "orders.order.completed.dlq"
+	TopicPassesRevokedDLQ  = topicPassesRevoked + ".dlq"
 )
 
 // CloudEvent is the CloudEvents v1.0 envelope used across the platform.
@@ -50,6 +54,7 @@ type OrderEventData struct {
 type OrderEventHandler interface {
 	OnOrderCancelled(ctx context.Context, reservationID string) error
 	OnOrderCompleted(ctx context.Context, reservationID, orderID string) error
+	OnPassesRevoked(ctx context.Context, n repository.PassRevocation) error
 }
 
 // Producer wraps the confluent Kafka producer with a close helper.
@@ -168,6 +173,9 @@ func NewOrderConsumer(brokers []string, groupID string, handler OrderEventHandle
 	topics := []string{
 		"orders.order.cancelled",
 		"orders.order.completed",
+		// Until the topic exists librdkafka reports it as unavailable and keeps
+		// serving the others.
+		topicPassesRevoked,
 	}
 	if err := c.SubscribeTopics(topics, nil); err != nil {
 		c.Close() //nolint:errcheck
@@ -237,7 +245,7 @@ func (oc *OrderConsumer) processWithRetry(ctx context.Context, topic string, msg
 	defer span.End()
 
 	// A record that does not decode is never retried.
-	data, lastErr := decodeOrderEvent(topic, msg.Value)
+	handle, lastErr := oc.decode(topic, msg.Value)
 	if lastErr == nil {
 		for attempt := 0; attempt < maxRetries; attempt++ {
 			if attempt > 0 {
@@ -255,7 +263,7 @@ func (oc *OrderConsumer) processWithRetry(ctx context.Context, topic string, msg
 				}
 			}
 
-			lastErr = oc.dispatch(processCtx, topic, data)
+			lastErr = handle(processCtx)
 			if lastErr == nil {
 				return nil // success
 			}
@@ -308,6 +316,64 @@ func exponentialBackoffWithJitter(attempt int, base, max time.Duration) time.Dur
 	half := exp / 2
 	jitter := time.Duration(rand.Int63n(int64(half) + 1)) //nolint:gosec // non-crypto jitter
 	return half + jitter
+}
+
+// decode turns a record into the call that handles it.
+func (oc *OrderConsumer) decode(topic string, value []byte) (func(context.Context) error, error) {
+	if topic == topicPassesRevoked {
+		n, err := decodePassesRevoked(value)
+		return func(ctx context.Context) error { return oc.handler.OnPassesRevoked(ctx, n) }, err
+	}
+	data, err := decodeOrderEvent(topic, value)
+	return func(ctx context.Context) error { return oc.dispatch(ctx, topic, data) }, err
+}
+
+// decodePassesRevoked reads and validates a revocation. Every field must be
+// there: a missing count read as zero would return places that were used. Its
+// errors name fields only, never values.
+func decodePassesRevoked(value []byte) (repository.PassRevocation, error) {
+	var none repository.PassRevocation
+	var event CloudEvent
+	if err := json.Unmarshal(value, &event); err != nil {
+		return none, errors.New("unmarshal cloud event: invalid JSON or field type")
+	}
+	if event.Type != topicPassesRevoked {
+		return none, errors.New("malformed event: unexpected type")
+	}
+	var data struct {
+		OrderID      string          `json:"orderId"`
+		UsedQuantity *int32          `json:"usedQuantity"`
+		UsedSeatIDs  json.RawMessage `json:"usedSeatIds"`
+		UsedUnknown  *bool           `json:"usedUnknown"`
+	}
+	if err := json.Unmarshal(event.Data, &data); err != nil {
+		return none, errors.New("unmarshal event data: invalid JSON or field type")
+	}
+	if !isUUID(data.OrderID) {
+		return none, errors.New("malformed event: orderId is not a UUID")
+	}
+	if data.UsedQuantity == nil || *data.UsedQuantity < 0 {
+		return none, errors.New("malformed event: usedQuantity is missing or negative")
+	}
+	if data.UsedUnknown == nil {
+		return none, errors.New("malformed event: usedUnknown is missing")
+	}
+	// null is an empty list, as Go writes a nil slice.
+	var seatIDs []string
+	if data.UsedSeatIDs == nil || json.Unmarshal(data.UsedSeatIDs, &seatIDs) != nil {
+		return none, errors.New("malformed event: usedSeatIds is missing or not a list")
+	}
+	for _, id := range seatIDs {
+		if !isUUID(id) {
+			return none, errors.New("malformed event: usedSeatIds holds a value that is not a UUID")
+		}
+	}
+	return repository.PassRevocation{
+		OrderID:      data.OrderID,
+		UsedQuantity: int(*data.UsedQuantity),
+		UsedSeatIDs:  seatIDs,
+		UsedUnknown:  *data.UsedUnknown,
+	}, nil
 }
 
 // decodeOrderEvent reads and validates a record. Its errors mark records that no
