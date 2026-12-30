@@ -460,12 +460,12 @@ func (s *TicketService) SearchTickets(ctx context.Context, p repository.Paginati
 	}
 
 	hits, err := s.searchClient.Query(ctx, search.QueryParams{
-		Search:   p.Search,
-		Category: p.Category,
-		MinPrice: p.MinPrice,
-		MaxPrice: p.MaxPrice,
-		Limit:    p.Limit,
-		After:    after,
+		Search:     p.Search,
+		Categories: p.Categories,
+		MinPrice:   p.MinPrice,
+		MaxPrice:   p.MaxPrice,
+		Limit:      p.Limit,
+		After:      after,
 	})
 	if err != nil {
 		return nil, "", false, fmt.Errorf("SearchTickets: query: %w", err)

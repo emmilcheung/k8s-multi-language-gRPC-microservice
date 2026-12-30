@@ -65,6 +65,9 @@ async function visit() {
   };
 }
 
+/** Words that tell the buyer what kind of page or ticket follows. */
+const NAMES_A_KIND = /seat|zone|section|general admission/i;
+
 const SELF_PICK = "MANUAL";
 const AUTOMATIC = "AUTO";
 
@@ -160,12 +163,23 @@ it.each<[string, unknown]>([
   plan = answer;
   const page = await visit();
   expect(page.price).toBe("PricePrice unavailable right now");
-  expect(page.status).toBe("StatusSee the seat map");
+  expect(page.status).toBe("StatusStatus unavailable right now");
   expect(page.panel).toMatch(/price unavailable right now/i);
   expect(page.bar).toMatch(/price unavailable right now/i);
   expect(page.all).not.toMatch(/\$|on sale|sold out|few left|paused|\d left/i);
   expect(page.html + page.props).not.toMatch(/99\.99|777\d/);
-  expect(page.links).toHaveLength(3);
+  expect(page.links).toEqual(["Choose your places", "Choose your places", "Choose your places"]);
+  expect(page.all).not.toMatch(NAMES_A_KIND);
+});
+
+it.each<[string, unknown]>([
+  ["a standing zone whose stock makes no sense", seating(AUTOMATIC, "ACTIVE", ["15.00", -1, "GA"])],
+  ["a paused plan whose zones cannot be read", { status: "DRAFT", assignmentMode: "AUTO" }],
+])("names no kind of page for %s", async (_, answer) => {
+  plan = answer;
+  const page = await visit();
+  expect(page.links).toEqual(["Choose your places", "Choose your places", "Choose your places"]);
+  expect(page.all).not.toMatch(NAMES_A_KIND);
 });
 
 it.each([
@@ -272,4 +286,8 @@ it.each(["-5.00", "20.00"])("says sold out before anything about a price of %s",
   expect(screen.queryByRole("button", { name: /buy|purchase/i })).toBeNull();
   expect(page.panel).toContain("This ticket is sold out.");
   expect(page.all).not.toMatch(/can’t be ordered|unavailable/);
+});
+
+it("does not list a plan that does not exist as for sale", () => {
+  expect(listingOffer(null, "20.00")).toBeNull();
 });

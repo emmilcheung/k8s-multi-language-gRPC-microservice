@@ -38,7 +38,8 @@ export function ZonePicker({ ticketId, plan, basePrice, limit }: {
     return () => clearInterval(timer);
   }, [refresh]);
 
-  if (!data && !error) return <p role="status">Checking availability…</p>;
+  // `data: null` is an answer too; only `undefined` means that none has come.
+  if (data === undefined && !error) return <p role="status">Checking availability…</p>;
   const status = data?.seatingPlan?.status;
   if (!error && (status === "DRAFT" || status === "ARCHIVED")) return <p role="status">Sales are paused. Check back later.</p>;
   const current = zoneChoice.safeParse(data?.seatingPlan);

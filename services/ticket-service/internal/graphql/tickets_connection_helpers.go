@@ -70,7 +70,10 @@ func catalogParams(filter *TicketFilter, limit int, cursorIn string) repository.
 			params.Search = *filter.Search
 		}
 		if filter.Category != nil {
-			params.Category = string(*filter.Category)
+			params.Categories = append(params.Categories, string(*filter.Category))
+		}
+		for _, category := range filter.Categories {
+			params.Categories = append(params.Categories, string(category))
 		}
 		if filter.MinPrice != nil {
 			minPriceFloat := float64(*filter.MinPrice)

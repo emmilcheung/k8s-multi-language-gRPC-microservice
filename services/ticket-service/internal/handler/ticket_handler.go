@@ -1,9 +1,11 @@
 package handler
 
 import (
+	"cmp"
 	"errors"
 	"net/http"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -16,6 +18,8 @@ import (
 	"github.com/labstack/echo/v4"
 	"go.uber.org/zap"
 )
+
+var categories = []string{"CONCERT", "SPORTS", "COMEDY", "THEATRE", "FESTIVAL", "OTHER"}
 
 // uuidRE matches a canonical UUID v4 string (case-insensitive).
 var uuidRE = regexp.MustCompile(`(?i)^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
@@ -126,6 +130,7 @@ type ticketResponse struct {
 	OrderID       string `json:"orderId,omitempty"`
 	SeatingPlanID string `json:"seatingPlanId,omitempty"`
 	TicketType    string `json:"ticketType,omitempty"`
+	Category      string `json:"category"`
 	Quota         int    `json:"quota"`
 	Reserved      int    `json:"reserved"`
 	Sold          int    `json:"sold"`
@@ -153,6 +158,7 @@ func toResponse(t *repository.Ticket) ticketResponse {
 		OrderID:       t.OrderID,
 		SeatingPlanID: t.SeatingPlanID,
 		TicketType:    t.TicketType,
+		Category:      cmp.Or(t.Category, "OTHER"),
 		Quota:         t.Quota,
 		Reserved:      t.Reserved,
 		Sold:          t.Sold,
@@ -283,6 +289,7 @@ func (h *TicketHandler) Create(c echo.Context) error {
 //   - after: cursor — <createdAtUnixMilli>:<id> of the previous page’s last ticket
 //   - sort: date or price (returns a continuation cursor on each row)
 //   - search: title substring
+//   - category: comma-separated categories (CONCERT, SPORTS, ...); any of them matches
 //   - available: boolean (true/false) — filter to show only available tickets (GA: sold < quota; SEATED: not fully booked)
 func (h *TicketHandler) List(c echo.Context) error {
 	var p repository.PaginationParams
@@ -300,6 +307,14 @@ func (h *TicketHandler) List(c echo.Context) error {
 		}
 	}
 	p.Search = c.QueryParam("search")
+	if raw := c.QueryParam("category"); raw != "" {
+		p.Categories = strings.Split(raw, ",")
+		for _, category := range p.Categories {
+			if !slices.Contains(categories, category) {
+				return errorResponse(c, http.StatusBadRequest, "VALIDATION_FAILED", "invalid category", nil)
+			}
+		}
+	}
 	if rawLimit := c.QueryParam("limit"); rawLimit != "" {
 		n, err := strconv.Atoi(rawLimit)
 		if err != nil || n < 1 || n > 100 {

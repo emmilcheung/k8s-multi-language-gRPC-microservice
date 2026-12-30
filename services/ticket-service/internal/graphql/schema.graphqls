@@ -59,6 +59,8 @@ input TicketFilter {
   ticketType: TicketType
   search: String
   category: TicketCategory
+  "Events of any of these categories, in addition to `category`. An empty list adds nothing."
+  categories: [TicketCategory!]
   minPrice: Int
   maxPrice: Int
 }

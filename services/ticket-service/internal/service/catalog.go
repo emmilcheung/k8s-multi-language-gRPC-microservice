@@ -59,7 +59,7 @@ func (s *TicketService) OrderedTickets(ctx context.Context, p repository.Paginat
 	}
 	if s.searchClient != nil && p.Search != "" && (p.After == "" || source == "o") {
 		hits, err := s.searchClient.Query(ctx, search.QueryParams{
-			MembershipOnly: true, Search: p.Search, Category: p.Category, Limit: maxOrderedHits + 1,
+			MembershipOnly: true, Search: p.Search, Categories: p.Categories, Limit: maxOrderedHits + 1,
 		})
 		if err != nil && source == "o" {
 			return nil, false, err
