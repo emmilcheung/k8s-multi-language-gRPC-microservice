@@ -1,7 +1,9 @@
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import HomePage from "@/app/page";
+import { fetchTicketPageViaGraphQL } from "@/app/actions/tickets";
 import { ApiError } from "@/lib/api";
+import type { TicketFilter } from "@/lib/graphql/generated";
 
 const gateway = vi.hoisted(() => ({ query: vi.fn(), rest: vi.fn(), push: vi.fn(), searchParams: new URLSearchParams() }));
 vi.mock("next/cache", () => ({ revalidatePath: vi.fn() }));
@@ -200,19 +202,36 @@ describe("the REST list, when GraphQL fails", () => {
   });
 });
 
-describe("during an update", () => {
+describe("when the server refuses a list of categories", () => {
   const refused = new ApiError(400, "unknown field", { graphQLErrors: [{ message: "unknown field" }] });
 
   it.each(["/?category=concert,comedy", "/?category=concert,comedy&q=Show", "/?category=concert,comedy&sort=price"])(
-    "filters here when the server refuses a list of categories (%s)", async url => {
-      gateway.query.mockImplementation(async (_, { filter }) => {
-        if (filter.categories) throw refused;
-        return connection(ALL, filter.sort ?? "RELEVANCE");
-      });
+    "shows the load error and asks for nothing else (%s)", async url => {
+      gateway.query.mockRejectedValueOnce(refused).mockResolvedValue(connection(ALL));
+      gateway.rest.mockResolvedValue(ALL.map(r => ({ ...r, price: "10", createdAt: new Date().toISOString() })));
       await show(url);
-      expect(shown()).toEqual(["music", "standup"]);
+      expect(screen.getByRole("alert")).toBeInTheDocument();
+      expect(shown()).toEqual([]);
+      expect(gateway.query).toHaveBeenCalledTimes(1);
       expect(gateway.rest).not.toHaveBeenCalled();
     });
+});
+
+describe("a caller that sends both category fields", () => {
+  const both: TicketFilter = { category: "CONCERT", categories: ["SPORTS"] };
+  const ids = async () => (await fetchTicketPageViaGraphQL(null, both)).tickets.map(t => t.id);
+
+  it("lists either of them from GraphQL", async () => {
+    gateway.query.mockResolvedValue(connection(ALL, "RELEVANCE"));
+    expect(await ids()).toEqual(["music", "match"]);
+  });
+
+  it("asks the REST list for either of them", async () => {
+    gateway.query.mockRejectedValue(new Error("unavailable"));
+    gateway.rest.mockResolvedValue(ALL.map((r, i) => ({ ...r, price: "10", createdAt: new Date(1700000000000 - i).toISOString() })));
+    expect(await ids()).toEqual(["music", "match"]);
+    expect(new URL(gateway.rest.mock.calls[0][0], "http://localhost").searchParams.get("category")).toBe("CONCERT,SPORTS");
+  });
 });
 
 it("keeps the categories in the next page link and refuses it under other ones", async () => {

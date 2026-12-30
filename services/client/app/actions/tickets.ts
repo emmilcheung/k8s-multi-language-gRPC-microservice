@@ -109,14 +109,7 @@ type Batch = { rows: Array<{ ticket: Ticket; cursor: string; unlinked?: boolean 
 
 async function graphqlBatch(first: number, after: string | null, filter: TicketFilter | undefined, signal: AbortSignal): Promise<Batch> {
   const cookieHeader = (await cookies()).toString();
-  const run = (sent: TicketFilter | undefined) =>
-    executeQuery(TicketsBrowseDocument, { first, after: after || undefined, filter: sent }, { cookie: cookieHeader, signal });
-  const data = await run(filter).catch(error => {
-    // A router or ticket-service from before `categories` refuses the whole
-    // query. The rows are checked here as well, so ask again without it.
-    if (!filter?.categories || !(error instanceof ApiError && error.body?.graphQLErrors?.length)) throw error;
-    return run({ ...filter, categories: undefined });
-  });
+  const data = await executeQuery(TicketsBrowseDocument, { first, after: after || undefined, filter }, { cookie: cookieHeader, signal });
   if (!data.ticketsConnection) throw new Error("Missing catalog page");
   const { endCursor, hasNextPage } = data.ticketsConnection.pageInfo;
   const ordering = after ? cursorKind(after, filter?.sort) : null;
@@ -150,7 +143,8 @@ async function graphqlBatch(first: number, after: string | null, filter: TicketF
 }
 
 function wantedCategories(filter?: TicketFilter): readonly string[] {
-  return filter?.categories ?? (filter?.category ? [filter.category] : []);
+  // Both fields together mean either of them, as in the API.
+  return [...new Set([...(filter?.category ? [filter.category] : []), ...(filter?.categories ?? [])])];
 }
 
 async function restBatch(first: number, after: string | null, filter?: TicketFilter): Promise<Batch> {
@@ -237,7 +231,9 @@ export async function fetchTicketPageViaGraphQL(after: string | null, filter?: T
       if (ordering === "ranked" || ordering === "indexed") return failedPage;
       // A resolver refusal (including a size limit or unavailable venue) is
       // authoritative. Re-running it with a different filter could lose rows.
-      if (filter?.sort && error instanceof ApiError && error.body?.graphQLErrors?.length) return failedPage;
+      // The same holds for several categories: a server that cannot take them
+      // gets the load error, not another list.
+      if ((filter?.sort || categories.length > 1) && error instanceof ApiError && error.body?.graphQLErrors?.length) return failedPage;
       source = restBatch;
       try {
         batch = await read(first);
