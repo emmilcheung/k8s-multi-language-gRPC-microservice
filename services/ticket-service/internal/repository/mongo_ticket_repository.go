@@ -244,12 +244,18 @@ type TicketReservation struct {
 	// EndAborted fence rejected attempts so they can never end the row: EndEpoch
 	// is one fixed-size number; EndAborted is the token list of older replicas,
 	// which gains entries only while they run. Ending the row removes the list.
-	EndToken   string     `bson:"endToken,omitempty"`
-	EndEpoch   int64      `bson:"endEpoch,omitempty"`
-	EndAborted []string   `bson:"endAborted,omitempty"`
-	ExpiresAt  *time.Time `bson:"expiresAt,omitempty"` // nil means no expiry
-	CreatedAt  time.Time  `bson:"createdAt"`
-	UpdatedAt  time.Time  `bson:"updatedAt"`
+	EndToken   string   `bson:"endToken,omitempty"`
+	EndEpoch   int64    `bson:"endEpoch,omitempty"`
+	EndAborted []string `bson:"endAborted,omitempty"`
+	// ReturnToken and ReturnQuantity record the places a refund gives back from
+	// a SOLD row, and ReturnEpoch fences attempts to record them; see
+	// mongo_pass_returns.go.
+	ReturnToken    string     `bson:"returnToken,omitempty"`
+	ReturnQuantity int        `bson:"returnQuantity,omitempty"`
+	ReturnEpoch    int64      `bson:"returnEpoch,omitempty"`
+	ExpiresAt      *time.Time `bson:"expiresAt,omitempty"` // nil means no expiry
+	CreatedAt      time.Time  `bson:"createdAt"`
+	UpdatedAt      time.Time  `bson:"updatedAt"`
 }
 
 // ErrTicketNotFound is returned when a ticket does not exist.
@@ -388,6 +394,8 @@ type MongoTicketRepository struct {
 	collection   *mongo.Collection
 	reservations *mongo.Collection
 	auditLog     *mongo.Collection
+	returns      *mongo.Collection
+	onReturn     func(ctx context.Context, ticketID string)
 	quota        cache.QuotaManager // optional; nil means no Redis quota gate
 	log          *zap.Logger        // never nil; defaults to a no-op logger
 	ownsClient   bool               // true when this repository dialled the client and may disconnect it
@@ -473,12 +481,17 @@ func newMongoTicketRepository(ctx context.Context, client *mongo.Client, dbName 
 	if err := ensureAuditIndexes(ctx, auditColl); err != nil {
 		return nil, fmt.Errorf("ensure audit indexes: %w", err)
 	}
+	returnColl := db.Collection("ticket_returns")
+	if err := ensureReturnIndexes(ctx, returnColl); err != nil {
+		return nil, fmt.Errorf("ensure pass return indexes: %w", err)
+	}
 
 	repo := &MongoTicketRepository{
 		client:       client,
 		collection:   coll,
 		reservations: resvColl,
 		auditLog:     auditColl,
+		returns:      returnColl,
 		log:          zap.NewNop(),
 		ownsClient:   ownsClient,
 	}
@@ -1426,9 +1439,13 @@ func (r *MongoTicketRepository) ReleaseReservation(ctx context.Context, reservat
 // FinalizeReservation transitions a RESERVED reservation to SOLD, sets orderId,
 // and moves its units from reserved to sold on the ticket, exactly once; see
 // endReservation. Idempotent for SOLD; ErrReservationConflict for RELEASED or
-// EXPIRED.
+// EXPIRED. If the order's passes were already revoked it then returns the places.
 func (r *MongoTicketRepository) FinalizeReservation(ctx context.Context, reservationID, orderID string) error {
-	return r.endReservation(ctx, reservationID, ReservationStatusSold, orderID)
+	if err := r.endReservation(ctx, reservationID, ReservationStatusSold, orderID); err != nil {
+		return err
+	}
+	r.returnAfterSale(ctx, orderID)
+	return nil
 }
 
 // ─── Reconciliation helpers ────────────────────────────────────────────────────

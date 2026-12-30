@@ -106,6 +106,12 @@ const (
 	holdsPerPass = 10000
 )
 
+// PassReturnRecoverer returns the places of refunded orders that could not be
+// returned when their notice or their sale arrived.
+type PassReturnRecoverer interface {
+	RecoverPassReturns(ctx context.Context) (int, error)
+}
+
 // Reconciler is a background worker that corrects Redis quota drift.
 type Reconciler struct {
 	repo     repository.TicketRepository
@@ -240,6 +246,11 @@ func (r *Reconciler) Run(ctx context.Context) error {
 	// too low, never too high.
 	if rec, ok := r.sweeper.(PendingEndRecoverer); ok {
 		r.recoverPendingEnds(ctx, rec)
+	}
+
+	// After the ends, so a sale that was just counted can be returned.
+	if rec, ok := r.sweeper.(PassReturnRecoverer); ok {
+		recoverPassReturns(ctx, rec, r.log)
 	}
 
 	// ── Phase 2 & 3: paginate tickets and reconcile Redis ─────────────────────

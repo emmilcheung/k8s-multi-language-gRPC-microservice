@@ -133,6 +133,12 @@ type QuotaManager interface {
 	// availability). It reports whether it removed the entry.
 	Finalize(ctx context.Context, h Hold) (bool, error)
 
+	// Return adds quantity places a refund gave back to availability, but never
+	// past ceiling, which is availability as MongoDB has it after the return:
+	// whoever reseeded the counter since then has counted them already. An absent
+	// key stays absent.
+	Return(ctx context.Context, ticketID string, quantity, ceiling int) error
+
 	// Available returns the current availability counter. Returns -1 and
 	// ErrKeyNotInitialised if the key is absent.
 	Available(ctx context.Context, ticketID string) (int, error)
@@ -192,6 +198,16 @@ if ARGV[2] == '1' and redis.call('EXISTS', KEYS[1]) == 1 then
   redis.call('INCRBY', KEYS[1], tonumber(q))
 end
 return 1
+`)
+
+// returnScript KEYS: available. ARGV: quantity, ceiling.
+var returnScript = redis.NewScript(`
+local v = redis.call('GET', KEYS[1])
+if v == false then return 0 end
+local add = math.min(tonumber(ARGV[1]), tonumber(ARGV[2]) - tonumber(v))
+if add <= 0 then return 0 end
+redis.call('INCRBY', KEYS[1], add)
+return add
 `)
 
 // deferHoldScript KEYS: buyer-holds, hold-index. ARGV: token, due(ms), index member.
@@ -268,6 +284,15 @@ func (m *RedisQuotaManager) Release(ctx context.Context, h Hold) (bool, error) {
 // Finalize removes the entry and leaves availability alone.
 func (m *RedisQuotaManager) Finalize(ctx context.Context, h Hold) (bool, error) {
 	return m.remove(ctx, h, "0")
+}
+
+// Return credits returned places; see QuotaManager.
+func (m *RedisQuotaManager) Return(ctx context.Context, ticketID string, quantity, ceiling int) error {
+	err := returnScript.Run(ctx, m.client, []string{availableKey(ticketID)}, quantity, ceiling).Err()
+	if err != nil && !errors.Is(err, redis.Nil) {
+		return fmt.Errorf("redis return script: %w", err)
+	}
+	return nil
 }
 
 // HoldRecovery is implemented by quota managers that can list and re-schedule

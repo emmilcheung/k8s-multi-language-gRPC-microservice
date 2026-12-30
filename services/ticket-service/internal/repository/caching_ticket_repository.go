@@ -3,6 +3,7 @@ package repository
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"sync"
 	"time"
 
@@ -31,11 +32,44 @@ type CachingTicketRepository struct {
 // deploy — keep that in mind before tagging it.
 
 func NewCachingTicketRepository(inner TicketRepository, ticketCache cache.TicketCache, log *zap.Logger) *CachingTicketRepository {
-	return &CachingTicketRepository{
+	r := &CachingTicketRepository{
 		inner:       inner,
 		cache:       ticketCache,
 		log:         log,
 		loadTimeout: 10 * time.Second,
+	}
+	if returns, ok := inner.(passReturner); ok {
+		returns.OnPlacesReturned(r.invalidate)
+	}
+	return r
+}
+
+// passReturner is the part of the MongoDB repository that returns the places of
+// refunded orders. It is kept out of TicketRepository.
+type passReturner interface {
+	RecordPassesRevoked(ctx context.Context, orderID string, usedQuantity int, usedUnknown bool) error
+	OnPlacesReturned(fn func(ctx context.Context, ticketID string))
+}
+
+var _ passReturner = (*MongoTicketRepository)(nil)
+
+// RecordPassesRevoked passes a revoked passes notice to the repository. The
+// entries it makes stale are dropped through OnPlacesReturned.
+func (r *CachingTicketRepository) RecordPassesRevoked(ctx context.Context, orderID string, usedQuantity int, usedUnknown bool) error {
+	returns, ok := r.inner.(passReturner)
+	if !ok {
+		return errors.New("repository cannot return refunded places")
+	}
+	return returns.RecordPassesRevoked(ctx, orderID, usedQuantity, usedUnknown)
+}
+
+// invalidate drops the cached ticket and list.
+func (r *CachingTicketRepository) invalidate(ctx context.Context, ticketID string) {
+	if err := r.cache.InvalidateTicket(ctx, ticketID); err != nil {
+		r.log.Warn("failed to invalidate ticket cache", zap.String("ticketId", ticketID), zap.Error(err))
+	}
+	if err := r.cache.InvalidateList(ctx); err != nil {
+		r.log.Warn("failed to invalidate ticket list cache", zap.Error(err))
 	}
 }
 
@@ -216,12 +250,7 @@ func (r *CachingTicketRepository) Update(ctx context.Context, t *Ticket) error {
 	if err := r.inner.Update(ctx, t); err != nil {
 		return err
 	}
-	if err := r.cache.InvalidateTicket(ctx, t.ID); err != nil {
-		r.log.Warn("failed to invalidate ticket cache", zap.String("ticketId", t.ID), zap.Error(err))
-	}
-	if err := r.cache.InvalidateList(ctx); err != nil {
-		r.log.Warn("failed to invalidate ticket list cache", zap.Error(err))
-	}
+	r.invalidate(ctx, t.ID)
 	return nil
 }
 
