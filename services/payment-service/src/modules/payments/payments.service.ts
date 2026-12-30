@@ -9,12 +9,13 @@ import {
 import { ConfigService } from '@nestjs/config';
 import { InjectPinoLogger, PinoLogger } from 'nestjs-pino';
 import Stripe from 'stripe';
-import { and, eq } from 'drizzle-orm';
+import { and, eq, inArray } from 'drizzle-orm';
 import { createHash } from 'crypto';
 import { RegisterSavedPaymentMethodDto } from './payments.dto';
 import { PAYMENT_VAULT_PROVIDER, type PaymentVaultProvider } from './payment-vault.provider';
 import { PaymentsRepository } from './payments.repository';
 import { OrderServiceClient } from './order-service.client';
+import { AttendanceServiceClient } from './attendance-service.client';
 import { STRIPE_CLIENT } from './stripe.constants';
 import { buildOutboxRow } from './outbox-row';
 import { safeErrorFields } from '../../common/logging/safe-error';
@@ -86,6 +87,11 @@ export class PaymentsService {
     private readonly config: ConfigService,
     @Inject(DRIZZLE_DB) private readonly db: DrizzleDB,
   ) {}
+
+  // Injected as a property: only buyer refund requests use it. A missing provider
+  // still fails at startup.
+  @Inject(AttendanceServiceClient)
+  private readonly attendanceServiceClient!: AttendanceServiceClient;
 
   /**
    * Returns true when STRIPE_SECRET_KEY contains 'test_mock'.
@@ -478,16 +484,32 @@ export class PaymentsService {
       });
     }
 
-    // The payment stays COMPLETED until the refund executor gets confirmation
-    // from the refund provider; only then does it become REFUNDED.
-    const refund = await this.enqueueRefund(payment, reason);
-    if (!refund) {
-      throw new ConflictException({
+    const alreadyRequested = () =>
+      new ConflictException({
         error: {
           code: 'REFUND_ALREADY_EXISTS',
           message: 'Refund already requested for this order',
         },
       });
+    // A refund under way is reported as that, whether or not attendance-service answers.
+    if (await this.hasLiveRefund(payment.orderId)) {
+      throw alreadyRequested();
+    }
+    // Buyer requests only: refunds the system makes go straight to enqueueRefund.
+    if (await this.attendanceServiceClient.hasUsedPass(dto.orderId, dto.userId, dto.userIdSig)) {
+      throw new ConflictException({
+        error: {
+          code: 'REFUND_PASS_USED',
+          message: 'A pass from this order has been used to enter, so it cannot be refunded.',
+        },
+      });
+    }
+
+    // The payment stays COMPLETED until the refund executor gets confirmation
+    // from the refund provider; only then does it become REFUNDED.
+    const refund = await this.enqueueRefund(payment, reason);
+    if (!refund) {
+      throw alreadyRequested();
     }
 
     this.auditInfo('payment.refund.requested', {
@@ -503,6 +525,25 @@ export class PaymentsService {
       refundId: refund.id,
       status: 'REQUESTED',
     };
+  }
+
+  /** The statuses the one-live-refund-per-order index covers. */
+  private async hasLiveRefund(orderId: string): Promise<boolean> {
+    const rows = await this.db
+      .select({ id: refunds.id })
+      .from(refunds)
+      .where(
+        and(
+          eq(refunds.orderId, orderId),
+          inArray(refunds.status, [
+            REFUND_STATUS.REQUESTED,
+            REFUND_STATUS.PROCESSING,
+            REFUND_STATUS.COMPLETED,
+          ]),
+        ),
+      )
+      .limit(1);
+    return rows.length > 0;
   }
 
   /**
