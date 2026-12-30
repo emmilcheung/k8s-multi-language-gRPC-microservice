@@ -60,6 +60,10 @@ topics:
     partitions: 6
     retentionMs: 604800000
     cleanupPolicy: delete
+  - name: orders.order.refunded.dlq
+    partitions: 3
+    retentionMs: 1209600000
+    cleanupPolicy: delete
 
   # Read by ticket-service (6) to release held inventory.
   - name: orders.order.cancelled

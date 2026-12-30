@@ -32,6 +32,8 @@ type dlqPublisher interface {
 var ErrMalformedEvent = errors.New("malformed event")
 
 const (
+	TopicOrderRefunded = "orders.order.refunded"
+
 	maxRetries     = 3
 	baseRetryDelay = 500 * time.Millisecond
 	maxRetryDelay  = 30 * time.Second
@@ -93,16 +95,16 @@ func isUUID(s string) bool {
 }
 
 // OrderEventHandler is implemented by the service layer to process completed order events.
-// WS2 will wire the credential issuance logic here.
 type OrderEventHandler interface {
 	OnOrderCompleted(ctx context.Context, data OrderCompletedData) error
 }
 
-// OrderConsumer listens to orders.order.completed and dispatches to OrderEventHandler.
+// OrderConsumer processes both orders topics with the same retry and DLQ rules.
 type OrderConsumer struct {
 	brokers  string
 	groupID  string
 	handler  OrderEventHandler
+	refund   func(context.Context, string) error
 	producer dlqPublisher
 	log      *zap.Logger
 	security SecurityConfig
@@ -113,6 +115,7 @@ func NewOrderConsumer(
 	brokers []string,
 	groupID string,
 	handler OrderEventHandler,
+	refund func(context.Context, string) error,
 	producer dlqPublisher,
 	log *zap.Logger,
 	security ...SecurityConfig,
@@ -125,6 +128,7 @@ func NewOrderConsumer(
 		brokers:  strings.Join(brokers, ","),
 		groupID:  groupID,
 		handler:  handler,
+		refund:   refund,
 		producer: producer,
 		log:      log,
 		security: sec,
@@ -153,12 +157,13 @@ func (c *OrderConsumer) Start(ctx context.Context) {
 	}
 	defer consumer.Close() //nolint:errcheck
 
-	if err := consumer.SubscribeTopics([]string{TopicOrderCompleted}, nil); err != nil {
+	topics := []string{TopicOrderCompleted, TopicOrderRefunded}
+	if err := consumer.SubscribeTopics(topics, nil); err != nil {
 		c.log.Error("kafka consumer: failed to subscribe", zap.Error(err))
 		return
 	}
 
-	c.log.Info("kafka consumer: started", zap.String("topic", TopicOrderCompleted), zap.String("group", c.groupID))
+	c.log.Info("kafka consumer: started", zap.Strings("topics", topics), zap.String("group", c.groupID))
 	c.loop(ctx, consumer)
 }
 
@@ -220,6 +225,34 @@ func (c *OrderConsumer) processMessage(ctx context.Context, msg *confluent.Messa
 		return errors.New("unmarshal cloud event: invalid JSON or field type")
 	}
 
+	topic := *msg.TopicPartition.Topic
+	if topic == TopicOrderRefunded {
+		var data struct {
+			OrderCompletedData
+			Amount     int32     `json:"amount"`
+			RefundID   string    `json:"refundId"`
+			PaymentID  string    `json:"paymentId"`
+			RefundedAt time.Time `json:"refundedAt"`
+		}
+		if envelope.Type != topic || envelope.Source != "order-service" || envelope.SpecVersion != "1.0" ||
+			!isUUID(envelope.ID) || envelope.Time.IsZero() || json.Unmarshal(envelope.Data, &data) != nil ||
+			!isUUID(data.RefundID) || !isUUID(data.PaymentID) || data.RefundedAt.IsZero() || data.Quantity < 1 || data.Amount < 1 {
+			return fmt.Errorf("%w: invalid order refund", ErrMalformedEvent)
+		}
+		if err := data.validate(); err != nil {
+			return err
+		}
+		return c.retry(ctx, func() error {
+			if err := c.refund(ctx, data.OrderID); err != nil {
+				// Database errors can quote row contents.
+				return errors.New("record order refund failed")
+			}
+			return nil
+		})
+	}
+	if topic != TopicOrderCompleted || (envelope.Type != "" && envelope.Type != topic) {
+		return fmt.Errorf("%w: unexpected order topic or type", ErrMalformedEvent)
+	}
 	var data OrderCompletedData
 	if err := json.Unmarshal(envelope.Data, &data); err != nil {
 		return errors.New("unmarshal order completed data: invalid JSON or field type")
@@ -229,6 +262,10 @@ func (c *OrderConsumer) processMessage(ctx context.Context, msg *confluent.Messa
 		return err
 	}
 
+	return c.retry(ctx, func() error { return c.handler.OnOrderCompleted(ctx, data) })
+}
+
+func (c *OrderConsumer) retry(ctx context.Context, handle func() error) error {
 	var lastErr error
 	delay := baseRetryDelay
 	for attempt := 0; attempt <= maxRetries; attempt++ {
@@ -241,7 +278,7 @@ func (c *OrderConsumer) processMessage(ctx context.Context, msg *confluent.Messa
 			}
 			delay = min(delay*2, maxRetryDelay)
 		}
-		if err := c.handler.OnOrderCompleted(ctx, data); err != nil {
+		if err := handle(); err != nil {
 			if errors.Is(err, ErrMalformedEvent) {
 				return fmt.Errorf("kafka consumer: %w", err)
 			}
