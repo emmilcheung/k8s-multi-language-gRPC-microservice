@@ -42,13 +42,16 @@ vi.mock("urql", async () => {
   return {
     useQuery: () => {
       const [, redraw] = useState(0);
-      const refetch = () => {
+      const [context, setContext] = useState({});
+      const refetch = (sent: object) => {
         if (upcoming.value === undefined) return;
+        setContext(sent);
         reply.value = upcoming.value;
         upcoming.value = undefined;
         redraw(n => n + 1);
       };
-      return [{ data: reply.value === null ? data : reply.value === NO_DATA ? null : reply.value }, refetch];
+      const answer = reply.value === null ? data : reply.value === NO_DATA ? null : reply.value;
+      return [{ data: answer, operation: { context } }, refetch];
     },
     useMutation: (doc: unknown) => [{}, doc === HoldSeatsDocument ? hold : release],
   };
