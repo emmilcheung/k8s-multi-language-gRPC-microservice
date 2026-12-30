@@ -17,6 +17,7 @@ Choose the right database for the access pattern:
 
 - Use migrations (Flyway / Liquibase / TypeORM migrations / golang-migrate) — never alter schema manually.
 - Migration files are append-only and immutable once merged to main.
+- A migration must work with the previous binary of its service, because that binary may run against it during a rollout or after a rollback.
 - Always name constraints explicitly: `fk_orders_user_id`, `uq_users_email`, `ck_price_positive`.
 - Use `UUID` as primary keys (v4), not auto-increment integers.
 - `created_at` and `updated_at` timestamps on every table, maintained by DB triggers or ORM hooks.

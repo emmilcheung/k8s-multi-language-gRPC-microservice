@@ -14,7 +14,7 @@ const balances = { status: "ACTIVE", sections: [
   { id: "b", name: "Club", type: "GA", price: "35", availableSeats: 0 },
   { id: "c", name: "Balcony", type: "SEATED", price: null, availableSeats: 3 },
 ] };
-vi.mock("urql", () => ({ useQuery: () => [{ data: reply.value ?? { seatingPlan: balances } }, refresh] }));
+vi.mock("urql", () => ({ useQuery: () => [{ data: reply.value === null ? { seatingPlan: balances } : reply.value === "null" ? null : reply.value === "waiting" ? undefined : reply.value }, refresh] }));
 vi.mock("@/app/actions/orders", () => ({
   createAutoAssignSeatedOrder: (...args: unknown[]) => order(...args),
 }));
@@ -112,4 +112,20 @@ it.each(["", "free", "-5.00", "10000000000.00"])("does not sell a zone whose pri
   fireEvent.click(screen.getByRole("button", { name: /Floor.*—/ }));
   expect(screen.getByRole("alert")).toHaveTextContent(/price of this zone can’t be shown/);
   expect(screen.getByRole("button", { name: "Continue to order" })).toBeDisabled();
+});
+
+it("keeps saying that it is checking while there is no answer yet", () => {
+  reply.value = "waiting";
+  render(picker);
+  expect(screen.getByRole("status")).toHaveTextContent("Checking availability");
+});
+
+it("ends an answer of no data in a message with a way to try again", () => {
+  reply.value = "null";
+  render(picker);
+  expect(screen.queryByText(/checking availability/i)).toBeNull();
+  expect(screen.getByRole("alert")).toHaveTextContent("Availability couldn’t be loaded.");
+  expect(document.body).not.toHaveTextContent(/sold out/i);
+  fireEvent.click(screen.getByRole("button", { name: "Try again" }));
+  expect(refresh).toHaveBeenCalledWith({ requestPolicy: "network-only" });
 });

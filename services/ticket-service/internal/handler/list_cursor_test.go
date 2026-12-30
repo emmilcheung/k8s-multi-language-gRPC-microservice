@@ -18,3 +18,12 @@ func TestListRejectsIncompatibleCursorBeforeReadingMongo(t *testing.T) {
 		require.Equal(t, http.StatusBadRequest, rec.Code)
 	}
 }
+
+func TestListRejectsAnUnknownCategoryBeforeReadingMongo(t *testing.T) {
+	for _, category := range []string{"JAZZ", "concert", "CONCERT,", "CONCERT,JAZZ"} {
+		req := httptest.NewRequest(http.MethodGet, "/api/tickets?category="+category, http.NoBody)
+		rec := httptest.NewRecorder()
+		require.NoError(t, (&TicketHandler{}).List(echo.New().NewContext(req, rec)))
+		require.Equal(t, http.StatusBadRequest, rec.Code, category)
+	}
+}
