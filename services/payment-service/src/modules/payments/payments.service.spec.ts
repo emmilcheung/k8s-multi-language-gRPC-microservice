@@ -318,6 +318,7 @@ describe('PaymentsService.charge', () => {
       stripePaymentIntentId: 'pi_pending',
     });
     repo.findByOrderId.mockResolvedValue(existingPending);
+    orderServiceClient.getOrderSnapshot.mockResolvedValue(makeOrderSnapshot());
     stripe.paymentIntents.confirm.mockResolvedValue({
       id: 'pi_pending',
       status: 'succeeded',
@@ -338,7 +339,7 @@ describe('PaymentsService.charge', () => {
       payment_method: 'pm_test',
     });
     expect(result).toEqual(completed);
-    expect(orderServiceClient.getOrderSnapshot).not.toHaveBeenCalled();
+    expect(orderServiceClient.getOrderSnapshot).toHaveBeenCalled();
   });
 
   it('should complete payment via mock path when STRIPE_SECRET_KEY contains test_mock', async () => {

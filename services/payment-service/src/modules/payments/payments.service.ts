@@ -287,6 +287,17 @@ export class PaymentsService {
       }
 
       if (existing.status === PAYMENT_STATUS.PENDING) {
+        // The order can have closed since the last attempt. If it cannot be read
+        // this throws: nothing goes to Stripe and the payment stays pending.
+        const current = await this.orderServiceClient.getOrderSnapshot(
+          dto.orderId,
+          dto.userId,
+          dto.userIdSig,
+        );
+        if (!PAYABLE_ORDER_STATUSES.has(current.status)) {
+          return this.settleClosedOrderPayment(existing, current.status);
+        }
+
         const token = await this.resolveChargeToken(dto);
         this.auditInfo('payment.charge.resumed', {
           orderId: dto.orderId,
@@ -331,17 +342,10 @@ export class PaymentsService {
       dto.userIdSig,
     );
     if (!PAYABLE_ORDER_STATUSES.has(order.status)) {
-      this.auditWarn('payment.charge.rejected', {
+      throw this.orderNotPayable({
         orderId: order.orderId,
         userId: order.userId,
         orderStatus: order.status,
-        reason: 'order_not_payable',
-      });
-      throw new ConflictException({
-        error: {
-          code: 'ORDER_NOT_PAYABLE',
-          message: 'Order is not payable in its current state',
-        },
       });
     }
 
@@ -1246,6 +1250,46 @@ export class PaymentsService {
       this.logger.warn({ stripeIntentId: id }, 'Could not retrieve Stripe PaymentIntent');
     }
     return null;
+  }
+
+  private orderNotPayable(details: {
+    orderId: string;
+    userId: string;
+    orderStatus: string;
+    paymentId?: string;
+  }): ConflictException {
+    this.auditWarn('payment.charge.rejected', { ...details, reason: 'order_not_payable' });
+    return new ConflictException({
+      error: {
+        code: 'ORDER_NOT_PAYABLE',
+        message: 'Order is not payable in its current state',
+      },
+    });
+  }
+
+  /**
+   * A pending payment whose order has closed gets no create or confirm. An earlier
+   * attempt may still have taken the money: that completes, so the order's flow can
+   * finish or refund it. Otherwise the buyer is told the order cannot be paid.
+   */
+  private async settleClosedOrderPayment(seen: Payment, orderStatus: string): Promise<Payment> {
+    // Read again: another request may have stored an intent or finished the payment.
+    const payment = (await this.paymentsRepo.findById(seen.id)) ?? seen;
+    if (payment.status !== PAYMENT_STATUS.PENDING) return payment;
+
+    if (payment.stripePaymentIntentId && !this.isMockMode) {
+      const intent = await this.readIntent(payment.stripePaymentIntentId);
+      if (intent?.status === 'succeeded') {
+        return this.resolveStripeIntentOutcome(payment, intent);
+      }
+    }
+
+    throw this.orderNotPayable({
+      orderId: payment.orderId,
+      userId: payment.userId,
+      orderStatus,
+      paymentId: payment.id,
+    });
   }
 
   private async confirmPendingPayment(previous: Payment, token: string): Promise<Payment> {

@@ -2,6 +2,7 @@ import { createServer } from 'node:http';
 import { randomUUID } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { ServiceUnavailableException } from '@nestjs/common';
 import { PostgreSqlContainer, type StartedPostgreSqlContainer } from '@testcontainers/postgresql';
 import { drizzle } from 'drizzle-orm/node-postgres';
 import { eq } from 'drizzle-orm';
@@ -49,10 +50,11 @@ function fixture(client?: Stripe) {
   const retrieve = vi.fn().mockResolvedValue({ id: intentId, status: 'requires_payment_method' });
   const create = vi.fn();
   const confirm = vi.fn();
+  const getOrderSnapshot = vi.fn().mockResolvedValue({ ...order, status: 'created' });
   const service = new PaymentsService(
     { info: vi.fn(), warn: vi.fn(), error: vi.fn() } as never,
     repo,
-    { getOrderSnapshot: () => Promise.resolve({ ...order, status: 'created' }) } as never,
+    { getOrderSnapshot } as never,
     client ?? ({ paymentIntents: { create, confirm, retrieve } } as unknown as Stripe),
     {} as never,
     { get: () => 'test_only' } as never,
@@ -109,7 +111,19 @@ function fixture(client?: Stripe) {
     expect(rows).toHaveLength(expected.length);
     for (const row of expected) expect(rows).toContainEqual(row);
   }
-  return { order, buyer, repo, create, confirm, retrieve, service, charge, notice, check };
+  return {
+    order,
+    buyer,
+    repo,
+    create,
+    confirm,
+    retrieve,
+    getOrderSnapshot,
+    service,
+    charge,
+    notice,
+    check,
+  };
 }
 
 const outcomes = [
@@ -587,4 +601,117 @@ it('does not send a confirm when a failure won after Pay read pending', async ()
   expect((await charge()).status).toBe('failed');
   expect(confirm).not.toHaveBeenCalled();
   await check('failed', intentId, ['failed']);
+});
+
+function lookupFailed() {
+  return new ServiceUnavailableException({
+    error: { code: 'ORDER_LOOKUP_FAILED', message: 'Unable to verify order state' },
+  });
+}
+
+// order-service reports an expired order as cancelled. 'expired' stands for any
+// other status that cannot be paid.
+const orderStates = ['created', 'awaiting_payment', 'cancelled', 'expired', 'unreadable'];
+const storedIntents = [
+  'no intent',
+  'processing',
+  'requires_payment_method',
+  'succeeded',
+  'unreadable intent',
+];
+
+for (const state of orderStates) {
+  for (const stored of storedIntents) {
+    it.each([1, 2])(
+      'retries a pending payment: order ' + state + ', ' + stored + ', %d click(s)',
+      async (clicks) => {
+        const { order, repo, create, confirm, retrieve, getOrderSnapshot, charge, check } =
+          fixture();
+        const id = stored === 'no intent' ? null : intentId;
+        await repo.create({ ...order, stripePaymentIntentId: id });
+        if (state === 'unreadable') getOrderSnapshot.mockRejectedValue(lookupFailed());
+        else getOrderSnapshot.mockResolvedValue({ ...order, status: state });
+        if (stored === 'unreadable intent') retrieve.mockRejectedValue(new Error('offline'));
+        else retrieve.mockResolvedValue({ id: intentId, status: stored });
+        create.mockResolvedValue(processing);
+        if (stored === 'succeeded') confirm.mockRejectedValue(unexpected('succeeded'));
+        else confirm.mockResolvedValue(processing);
+
+        const results = await Promise.allSettled(Array.from({ length: clicks }, () => charge()));
+
+        const payable = state === 'created' || state === 'awaiting_payment';
+        const completed = stored === 'succeeded' && state !== 'unreadable';
+        const error =
+          state === 'unreadable'
+            ? 'ORDER_LOOKUP_FAILED'
+            : !payable && !completed
+              ? 'ORDER_NOT_PAYABLE'
+              : null;
+        for (const result of results) {
+          expect(result).toMatchObject(
+            error
+              ? { status: 'rejected', reason: { response: { error: { code: error } } } }
+              : {
+                  status: 'fulfilled',
+                  value: { status: completed ? 'completed' : 'pending' },
+                },
+          );
+        }
+        await check(
+          completed ? 'completed' : 'pending',
+          error ? id : intentId,
+          completed ? ['captured'] : [],
+        );
+
+        if (!payable) {
+          expect(create).not.toHaveBeenCalled();
+          expect(confirm).not.toHaveBeenCalled();
+        } else if (id) {
+          expect(create).not.toHaveBeenCalled();
+          expect(confirm).toHaveBeenCalledWith(intentId, { payment_method: 'pm_one' });
+        } else {
+          expect(create).toHaveBeenCalled();
+          for (const [, options] of create.mock.calls) {
+            expect(options).toEqual({ idempotencyKey: order.orderId });
+          }
+        }
+      },
+    );
+  }
+}
+
+it('lets the buyer try again once the order can be read', async () => {
+  const { order, repo, create, getOrderSnapshot, charge, check } = fixture();
+  await repo.create(order);
+  getOrderSnapshot.mockRejectedValueOnce(lookupFailed());
+  create.mockResolvedValue(processing);
+  await expect(charge()).rejects.toMatchObject({ status: 503 });
+  expect(create).not.toHaveBeenCalled();
+  expect((await charge()).status).toBe('pending');
+  expect(create).toHaveBeenCalledTimes(1);
+  await check('pending', intentId, []);
+});
+
+it('completes on a success notice after refusing to retry a closed order', async () => {
+  const { order, repo, getOrderSnapshot, charge, notice, check } = fixture();
+  const payment = await repo.create({ ...order, stripePaymentIntentId: intentId });
+  getOrderSnapshot.mockResolvedValue({ ...order, status: 'cancelled' });
+  await expect(charge()).rejects.toMatchObject({ status: 409 });
+  await notice(payment.id, 'succeeded');
+  await check('completed', intentId, ['captured']);
+});
+
+it('completes a payment whose intent was stored while its closed order was read', async () => {
+  const { order, repo, retrieve, getOrderSnapshot, charge, check } = fixture();
+  const payment = await repo.create(order);
+  getOrderSnapshot.mockImplementationOnce(async () => {
+    await pool.query('UPDATE payments SET stripe_payment_intent_id=$1 WHERE id=$2', [
+      intentId,
+      payment.id,
+    ]);
+    return { ...order, status: 'cancelled' };
+  });
+  retrieve.mockResolvedValue({ id: intentId, status: 'succeeded' });
+  expect((await charge()).status).toBe('completed');
+  await check('completed', intentId, ['captured']);
 });
