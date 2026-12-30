@@ -135,20 +135,31 @@ async function graphqlBatch(first: number, after: string | null, filter: TicketF
       }
       return { cursor, unlinked, ticket: {
         id: node.id, title: node.title, price: node.priceDecimal, available: node.available,
-        ticketType: node.ticketType, seatingPlanId,
+        ticketType: node.ticketType, category: node.category, seatingPlanId,
         event: node.event ? { title: node.event.title, startsAt: node.event.startsAt, venueName: node.event.venueName } : undefined,
       } as unknown as Ticket };
     }),
   };
 }
 
+function wantedCategories(filter?: TicketFilter): readonly string[] {
+  // Both fields together mean either of them, as in the API.
+  return [...new Set([...(filter?.category ? [filter.category] : []), ...(filter?.categories ?? [])])];
+}
+
 async function restBatch(first: number, after: string | null, filter?: TicketFilter): Promise<Batch> {
-  const params = new URLSearchParams({ limit: String(first), available: "true" });
+  const params = new URLSearchParams({ limit: String(first) });
+  if (!filter || filter.availableOnly) params.set("available", "true");
+  const categories = wantedCategories(filter);
+  if (categories.length) params.set("category", categories.join(","));
   if (after) params.set("after", after);
   if (filter?.search) params.set("search", filter.search);
   if (filter?.sort) params.set("sort", filter.sort.toLowerCase());
   if (filter?.upcomingOnly) params.set("upcoming", "true");
   const tickets = await serverApi<Array<Ticket & { cursor?: string }>>(`/api/tickets?${params.toString()}`);
+  // An older ticket-service ignores `category` and does not say what each event
+  // is, so its list cannot be filtered at all.
+  if (categories.length && tickets.some(ticket => !ticket.category)) throw new Error("REST list has no categories");
   const rows = tickets.map(ticket => ({
     ticket,
     // This route leaves the id out when there is no plan, so only a wrong type is unclear.
@@ -185,6 +196,7 @@ export async function fetchTicketPageViaGraphQL(after: string | null, filter?: T
   const started = Date.now();
   let unchecked = false;
   let scanned = after;
+  const categories = wantedCategories(filter);
   let remainingPlans = MAX_PLAN_CHECKS;
   let lookupsEnd: number | undefined;
   let source: typeof graphqlBatch = graphqlBatch;
@@ -219,7 +231,9 @@ export async function fetchTicketPageViaGraphQL(after: string | null, filter?: T
       if (ordering === "ranked" || ordering === "indexed") return failedPage;
       // A resolver refusal (including a size limit or unavailable venue) is
       // authoritative. Re-running it with a different filter could lose rows.
-      if (filter?.sort && error instanceof ApiError && error.body?.graphQLErrors?.length) return failedPage;
+      // The same holds for several categories: a server that cannot take them
+      // gets the load error, not another list.
+      if ((filter?.sort || categories.length > 1) && error instanceof ApiError && error.body?.graphQLErrors?.length) return failedPage;
       source = restBatch;
       try {
         batch = await read(first);
@@ -232,7 +246,8 @@ export async function fetchTicketPageViaGraphQL(after: string | null, filter?: T
       const chunk = batch.rows.slice(i, i + PLAN_CONCURRENCY);
       const pending: Array<Promise<ListedTicket | null> | ListedTicket | null> = [];
       for (const { ticket, unlinked } of chunk) {
-        if (!matchesDate(ticket, checks.date, now)) {
+        if (!matchesDate(ticket, checks.date, now) ||
+            (categories.length && !categories.includes(ticket.category ?? ""))) {
           pending.push(null);
         } else if (unlinked) {
           pending.push(withoutPrice({ ...ticket, seatingPlanId: undefined }));

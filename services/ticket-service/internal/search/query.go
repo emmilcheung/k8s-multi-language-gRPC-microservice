@@ -30,7 +30,7 @@ type Hit struct {
 type QueryParams struct {
 	MembershipOnly bool // server ordering needs the complete set of IDs, never a partial shard result
 	Search         string
-	Category       string
+	Categories     []string // any of these; empty matches all
 	MinPrice       *float64
 	MaxPrice       *float64
 	Limit          int
@@ -69,9 +69,9 @@ func (c *Client) Query(ctx context.Context, p QueryParams) ([]Hit, error) {
 	}
 
 	var filters []map[string]any
-	if p.Category != "" {
+	if len(p.Categories) > 0 {
 		filters = append(filters, map[string]any{
-			"term": map[string]any{"category": p.Category},
+			"terms": map[string]any{"category": p.Categories},
 		})
 	}
 	// The index holds a float in whole cents, which can be a cent off the amount shown.

@@ -127,8 +127,10 @@ type TicketFilter struct {
 	TicketType    *TicketType     `json:"ticketType,omitempty"`
 	Search        *string         `json:"search,omitempty"`
 	Category      *TicketCategory `json:"category,omitempty"`
-	MinPrice      *int            `json:"minPrice,omitempty"`
-	MaxPrice      *int            `json:"maxPrice,omitempty"`
+	// Events of any of these categories, in addition to `category`. An empty list adds nothing.
+	Categories []TicketCategory `json:"categories,omitempty"`
+	MinPrice   *int             `json:"minPrice,omitempty"`
+	MaxPrice   *int             `json:"maxPrice,omitempty"`
 }
 
 type UpdateTicketInput struct {

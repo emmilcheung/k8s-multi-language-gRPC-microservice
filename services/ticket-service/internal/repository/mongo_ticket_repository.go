@@ -312,7 +312,7 @@ const (
 // AvailableOnly filters to show only available tickets: GA tickets with sold < quota,
 // and SEATED tickets that are not fully booked.
 // Search applies case-insensitive regex match on the title field.
-// Category filters by the event category enum value.
+// Categories keeps events of any of these category enum values; empty keeps all.
 // MinPrice and MaxPrice filter by price range in whole dollars.
 // Seated filters by ticket type: true keeps seated tickets (manual or auto
 // assignment), false keeps the rest, nil keeps everything.
@@ -326,7 +326,7 @@ type PaginationParams struct {
 	Limit             int      // max results per page
 	AvailableOnly     bool     // if true, filter out sold-out tickets
 	Search            string   // case-insensitive title search
-	Category          string   // event category filter
+	Categories        []string // keep any of these event categories
 	MinPrice          *float64 // minimum price in dollars
 	MaxPrice          *float64 // maximum price in dollars
 	Seated            *bool    // ticket type filter
@@ -899,8 +899,8 @@ func (r *MongoTicketRepository) FindAll(ctx context.Context, p PaginationParams)
 	}
 
 	// Apply category filter.
-	if p.Category != "" {
-		filter["category"] = p.Category
+	if len(p.Categories) > 0 {
+		filter["category"] = bson.M{"$in": p.Categories}
 	}
 
 	// Apply ticket type filter. General admission is stored as "GA" or not at
