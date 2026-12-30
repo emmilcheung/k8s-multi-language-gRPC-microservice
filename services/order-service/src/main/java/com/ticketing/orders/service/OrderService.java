@@ -236,6 +236,8 @@ public class OrderService {
         } catch (ReservationReleasedException e) {
             // Same handling as the seated path: a random (unkeyed) id can never hit this.
             throw new IdempotencyKeyExhaustedException();
+        } catch (ResponseStatusException refused) {
+            return winnerOrThrow(userId, resId, fingerprint, refused);
         }
 
         // Before the transaction (a remote call): the copy gets the ticket's current state.
@@ -366,11 +368,14 @@ public class OrderService {
                         planId, ticketId.toString(), resId, userId, seatIds, reservationExpiresAt);
             } catch (ReservationReleasedException e) {
                 throw new IdempotencyKeyExhaustedException();
+            } catch (ResponseStatusException refused) {
+                return winnerOrThrow(userId, resId, fp, refused);
             }
 
             if (!reserveResponse.getSuccess()) {
                 List<String> unavailable = reserveResponse.getUnavailableSeatIdsList();
-                throw new ConflictException("Some seats are no longer available: " + unavailable);
+                return winnerOrThrow(userId, resId, fp,
+                        new ConflictException("Some seats are no longer available: " + unavailable));
             }
 
             try {
@@ -407,18 +412,13 @@ public class OrderService {
                     quantity, reservationExpiresAt);
         } catch (ReservationReleasedException e) {
             throw new IdempotencyKeyExhaustedException();
+        } catch (ResponseStatusException refused) {
+            return winnerOrThrow(userId, resId, fp, refused);
         }
 
         if (!assignResponse.getSuccess()) {
-            // Nothing was reserved for this request, so there is nothing to release. A
-            // duplicate with the same key may still have committed an order meanwhile.
-            if (idempotencyKey != null) {
-                Optional<CreateOrderResult> winner = keyedWinner(userId, resId, fp);
-                if (winner.isPresent()) {
-                    return winner.get();
-                }
-            }
-            throw new ConflictException(SECTION_SOLD_OUT_MESSAGE);
+            // Nothing was reserved for this request, so there is nothing to release.
+            return winnerOrThrow(userId, resId, fp, new ConflictException(SECTION_SOLD_OUT_MESSAGE));
         }
 
         try {
@@ -475,6 +475,24 @@ public class OrderService {
             }
             return OrderResponse.from(order, seats);
         });
+    }
+
+    /**
+     * The reserve step refused. A request with the same key may have committed its order since
+     * {@link #findReplay} looked, and what was refused here is then what that order holds: the
+     * seats, or the buyer's limit. Answer with the order, not the refusal.
+     *
+     * @param fingerprint null for a request without a key, which is simply refused
+     */
+    private CreateOrderResult winnerOrThrow(UUID userId, UUID reservationId, String fingerprint,
+                                            RuntimeException refusal) {
+        if (fingerprint != null) {
+            Optional<CreateOrderResult> winner = keyedWinner(userId, reservationId, fingerprint);
+            if (winner.isPresent()) {
+                return winner.get();
+            }
+        }
+        throw refusal;
     }
 
     /**
