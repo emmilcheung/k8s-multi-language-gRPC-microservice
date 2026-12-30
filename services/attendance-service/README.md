@@ -49,6 +49,19 @@ query {
 
 For this release, `eventId` is derived from ticket metadata and uses the ticket UUID as the event identifier until a separate event aggregate ID is introduced.
 
+### Refunds
+
+When `orders.order.refunded` arrives, the service revokes the order's unused passes and, in the same transaction, queues one `attendance.order.passes_revoked` event (partition key `orderId`):
+
+| `data` field | Meaning |
+|---|---|
+| `orderId` | The refunded order |
+| `usedQuantity` | How many of its passes had already been used to enter |
+| `usedSeatIds` | Seats of those used passes, priced-zone places included; empty for general admission |
+| `usedUnknown` | A used pass cannot be tied to its seat or unit; consumers return none of the order's places |
+
+Once the event is out, no unused pass of the order can enter. Delivery is at least once, so consumers must be idempotent on `orderId`. Refunds processed before this event existed have none.
+
 Email delivery is intentionally out of scope in this service. The follow-on shape is a separate `notification-service` that consumes `attendance.qr.issued` and sends buyer emails with hosted admission links.
 
 ## Configuration

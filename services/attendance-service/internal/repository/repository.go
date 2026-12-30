@@ -206,6 +206,10 @@ type CredentialRepository interface {
 	UpdateCredentialBuyer(ctx context.Context, credentialID string, buyerUserID string) error
 }
 
+// RefundNotice builds the outbox row that announces a refunded order, given the
+// issuance key of each of its passes that had already been used.
+type RefundNotice func(orderID string, usedIssuanceKeys []string) (*OutboxRow, error)
+
 // OutboxRepository manages unpublished outbox rows and publish acknowledgements.
 type OutboxRepository interface {
 	ListUnpublished(ctx context.Context, limit int) ([]*OutboxRow, error)
