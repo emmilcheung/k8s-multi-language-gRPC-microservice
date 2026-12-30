@@ -1,5 +1,5 @@
 import { Injectable, Inject } from '@nestjs/common';
-import { and, desc, eq, isNull } from 'drizzle-orm';
+import { and, desc, eq, isNull, or, sql } from 'drizzle-orm';
 import { DRIZZLE_DB, type DrizzleDB } from '../../database/database.module';
 import {
   paymentCustomers,
@@ -10,9 +10,22 @@ import {
   type NewSavedPaymentMethod,
   type Payment,
   type PaymentCustomer,
-  type PaymentStatus,
+  PAYMENT_STATUS,
   type SavedPaymentMethod,
 } from '../../database/schema';
+
+// Check the binding in the UPDATE itself. A webhook may have bound an intent
+// since the caller read the row.
+export function matchesIntent(id?: string) {
+  return id
+    ? or(isNull(payments.stripePaymentIntentId), eq(payments.stripePaymentIntentId, id))
+    : undefined;
+}
+
+// pg returns JS Dates with millisecond precision, including for legacy rows.
+export function sameAttempt(started: Date) {
+  return sql`date_trunc('milliseconds', ${payments.updatedAt}) = ${started.toISOString()}::timestamptz`;
+}
 
 @Injectable()
 export class PaymentsRepository {
@@ -128,20 +141,54 @@ export class PaymentsRepository {
     return row ?? null;
   }
 
+  async beginAttempt(payment: Payment): Promise<Payment | null> {
+    // Even two writers in one millisecond must receive distinct versions.
+    const [row] = await this.db
+      .update(payments)
+      .set({
+        updatedAt: sql`greatest(date_trunc('milliseconds', clock_timestamp()),
+        date_trunc('milliseconds', ${payments.updatedAt}) + interval '1 millisecond')`,
+      })
+      .where(
+        and(
+          eq(payments.id, payment.id),
+          eq(payments.status, PAYMENT_STATUS.PENDING),
+          payment.stripePaymentIntentId
+            ? eq(payments.stripePaymentIntentId, payment.stripePaymentIntentId)
+            : isNull(payments.stripePaymentIntentId),
+        ),
+      )
+      .returning();
+    return row ?? null;
+  }
+
   async updateStatus(
     id: string,
-    status: PaymentStatus,
-    stripePaymentIntentId?: string,
+    status: typeof PAYMENT_STATUS.PENDING | typeof PAYMENT_STATUS.FAILED,
+    stripePaymentIntentId: string | undefined,
+    started: Date,
   ): Promise<Payment> {
     const [row] = await this.db
       .update(payments)
       .set({
         status,
         ...(stripePaymentIntentId ? { stripePaymentIntentId } : {}),
-        updatedAt: new Date(),
+        // Binding an ID must not erase a newer attempt marker.
+        updatedAt: status === PAYMENT_STATUS.FAILED ? new Date() : undefined,
       })
-      .where(eq(payments.id, id))
+      .where(
+        and(
+          eq(payments.id, id),
+          eq(payments.status, PAYMENT_STATUS.PENDING),
+          matchesIntent(stripePaymentIntentId),
+          status === PAYMENT_STATUS.FAILED ? sameAttempt(started) : undefined,
+        ),
+      )
       .returning();
-    return row;
+    if (row) return row;
+
+    const current = await this.findById(id);
+    if (!current) throw new Error('Payment disappeared during charge');
+    return current;
   }
 }

@@ -8,7 +8,6 @@ import { useRouter } from "next/navigation";
 import { Lock, AlertCircle, CreditCard, Loader2, X, ChevronDown, Plus } from "lucide-react";
 import { cancelOrder, submitPayment } from "@/app/actions/orders";
 import { Card, CardContent } from "@/components/ui/card";
-import { Badge } from "@/components/ui/badge";
 import type { OrderState } from "@/app/actions/orders";
 import type { SavedPaymentMethod } from "@/lib/types";
 
@@ -49,6 +48,9 @@ interface OrderPaymentFormProps {
 }
 
 const initialState: OrderState = {};
+
+/** Order states that paying can no longer change. */
+const SETTLED_ORDER_STATUSES = new Set(["complete", "cancelled", "refunded"]);
 
 function formatUtcDateTime(value: string): string {
   const d = new Date(value);
@@ -97,12 +99,12 @@ export function OrderPaymentForm({
   const [paymentError, setPaymentError] = useState<string | null>(null);
   const [paymentFailure, setPaymentFailure] = useState<string | null>(null);
   const [pollingNotice, setPollingNotice] = useState<string | null>(null);
+  const [closedStatus, setClosedStatus] = useState<string | null>(null);
   const [isProcessing, setIsProcessing] = useState(false);
   const [stripeReady, setStripeReady] = useState(false);
   const [stripeScriptReady, setStripeScriptReady] = useState(false);
   const [isCardComplete, setIsCardComplete] = useState(false);
   const [isCancelling, setIsCancelling] = useState(false);
-  const [lastFailedMethodId, setLastFailedMethodId] = useState<string | null>(null);
   const [cardElementNode, setCardElementNode] = useState<HTMLDivElement | null>(null);
   const stripeInstanceRef = useRef<StripeInstance | null>(null);
   const cardElementInstanceRef = useRef<CardElement | null>(null);
@@ -250,42 +252,36 @@ export function OrderPaymentForm({
     return () => clearInterval(interval);
   }, [expiresAt]);
 
-  // Poll order status up to a reasonable timeout to confirm payment completion.
-  // Refresh on any terminal state, including a refund that overtook confirmation.
-  // If timeout is hit, we stop polling and show a clear message to the user.
-  const pollOrderStatus = async (maxWaitMs: number = 30000): Promise<boolean> => {
+  const readOrderStatus = async (): Promise<string | null> => {
+    try {
+      const res = await fetch(`/api/orders/${orderId}/status`);
+      if (!res.ok) return null;
+      const { order } = await res.json() as { order?: { status: string } };
+      return order?.status ?? null;
+    } catch {
+      return null;
+    }
+  };
+
+  // Poll until the order is complete or closed. A failed read is tried again.
+  // Returns null if neither happens in time.
+  const pollOrderStatus = async (maxWaitMs: number = 30000): Promise<string | null> => {
     const pollIntervalMs = 1000;
     const startTime = Date.now();
 
     while (Date.now() - startTime < maxWaitMs) {
-      try {
-        const res = await fetch(`/api/orders/${orderId}/status`);
-        if (!res.ok) {
-          // If fetch fails, continue polling (backend may be busy)
-          await new Promise((resolve) => setTimeout(resolve, pollIntervalMs));
-          continue;
-        }
-
-        const { order } = await res.json() as { order?: { status: string } };
-        if (!order) {
-          await new Promise((resolve) => setTimeout(resolve, pollIntervalMs));
-          continue;
-        }
-
-        // If order reached a terminal state, confirm success
-        if (order.status === "complete" || order.status === "cancelled" || order.status === "refunded") {
-          return true;
-        }
-
-        // Still processing, wait and retry
-        await new Promise((resolve) => setTimeout(resolve, pollIntervalMs));
-      } catch {
-        // Network error, continue polling
-        await new Promise((resolve) => setTimeout(resolve, pollIntervalMs));
-      }
+      const status = await readOrderStatus();
+      if (status && SETTLED_ORDER_STATUSES.has(status)) return status;
+      await new Promise((resolve) => setTimeout(resolve, pollIntervalMs));
     }
 
-    return false; // Timeout reached
+    return null;
+  };
+
+  // A closed order takes the form away at once; the refresh brings the page up to date.
+  const showSettledOrder = (status: string) => {
+    if (status !== "complete") setClosedStatus(status);
+    router.refresh();
   };
 
   const handlePayment = async (e: React.FormEvent) => {
@@ -294,12 +290,9 @@ export function OrderPaymentForm({
     setPaymentError(null);
     setPaymentFailure(null);
     setPollingNotice(null);
-    setLastFailedMethodId(null);
 
     try {
       const formData = new FormData();
-      const attemptedSavedMethodId = !showNewCard && selectedMethodId ? selectedMethodId : null;
-
       if (!showNewCard && selectedMethodId) {
         // Pay with a saved payment method
         formData.set("savedPaymentMethodId", selectedMethodId);
@@ -335,23 +328,28 @@ export function OrderPaymentForm({
       if (submitResult.error) {
         setPaymentError(submitResult.error);
         setPaymentFailure(submitResult.error);
-        setLastFailedMethodId(attemptedSavedMethodId);
         setIsProcessing(false);
+        // The order may have closed under the buyer; then there is nothing to retry.
+        const status = await readOrderStatus();
+        if (status && SETTLED_ORDER_STATUSES.has(status)) showSettledOrder(status);
         return;
       }
 
-      // Payment was accepted by the backend. Now poll order status
-      // to confirm order completion before refreshing the page.
-      const confirmed = await pollOrderStatus();
+      if (submitResult.paymentStatus === "REFUNDED") {
+        showSettledOrder("refunded");
+        return;
+      }
 
-      if (confirmed) {
-        // Order reached terminal state, refresh page to show updated state
-        router.refresh();
+      // Captured or still pending: wait for the order to catch up.
+      const settled = await pollOrderStatus();
+
+      if (settled) {
+        showSettledOrder(settled);
       } else {
-        // Polling timed out, but payment was submitted successfully.
-        // Show a clear informational notice and let user know the page can be refreshed shortly.
         setPollingNotice(
-          "Payment submitted successfully! The order is being processed. Please refresh the page in a moment to see the updated status."
+          submitResult.paymentStatus === "CAPTURED"
+            ? "Payment received. Your order is still being confirmed. Refresh this page in a moment to see the updated status."
+            : "Your payment is not confirmed yet. Refresh this page or check My Orders in a few minutes. You can also press Pay Now again before the order expires; it will not charge you twice."
         );
         setIsProcessing(false);
       }
@@ -376,6 +374,28 @@ export function OrderPaymentForm({
 
   // Whether the Pay button should be enabled
   const canSubmit = showNewCard ? stripeReady && isCardComplete : Boolean(selectedMethodId);
+
+  if (closedStatus) {
+    return (
+      <Card>
+        <CardContent className="flex flex-col gap-3 pt-4">
+          <div
+            role="alert"
+            className="flex items-start gap-2.5 text-sm text-warn bg-warn-soft rounded px-3 py-2.5"
+          >
+            <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+            <span>
+              This order was {closedStatus}, so it can no longer be paid. Check My Orders for its
+              status and any refund.
+            </span>
+          </div>
+          <Link href="/orders" className="text-center text-sm text-ink underline underline-offset-2">
+            My Orders
+          </Link>
+        </CardContent>
+      </Card>
+    );
+  }
 
   return (
     <Card>
@@ -438,75 +458,51 @@ export function OrderPaymentForm({
               <span className="flex size-11 items-center justify-center rounded-full border border-bad/20 bg-bad-soft text-bad">
                 <AlertCircle className="size-5" />
               </span>
-              <div className="space-y-1">
-                <p className="text-[11px] font-semibold uppercase tracking-[0.12em] text-mute">
-                  Card declined
-                </p>
-                <p className="text-lg font-semibold tracking-tight text-ink">
-                  We couldn&apos;t charge your card
-                </p>
-              </div>
-              {secondsRemaining !== null && (
-                <span className="ml-auto inline-flex items-center gap-1 rounded-full border border-warn/25 bg-warn-soft px-3 py-1 text-xs font-mono font-semibold text-warn">
-                  <AlertCircle className="size-3.5" />
-                  {formatTimeRemaining(secondsRemaining)} hold
-                </span>
-              )}
+              <p className="text-lg font-semibold tracking-tight text-ink">
+                Your payment was not completed
+              </p>
             </div>
 
             <div className="space-y-4 px-4 py-4">
-              <p className="text-sm leading-6 text-ink">
-                Your bank declined the charge. Your seats are still held, so try a different card
-                before the timer runs out.
-              </p>
+              <p className="text-sm leading-6 text-ink">To try again, choose a card below.</p>
               <p className="font-mono text-xs text-mute">{paymentFailure}</p>
 
               <div className="overflow-hidden rounded-md border border-line">
-                {savedPaymentMethods.map((method, index) => {
-                  const isFailedMethod = lastFailedMethodId === method.id;
-                  return (
-                    <div
-                      key={method.id}
-                      className={`flex items-center gap-3 px-4 py-3 ${
-                        isFailedMethod ? "bg-bad-soft" : "bg-card"
-                      } ${index < savedPaymentMethods.length - 1 ? "border-b border-line" : ""}`}
-                    >
-                      <span className="inline-flex min-w-9 items-center justify-center rounded bg-subtle px-1.5 py-0.5 text-[10px] font-bold tracking-wide text-ink">
-                        {cardBrandIcon(method.brand)}
-                      </span>
-                      <div className="flex-1">
-                        <p className="text-sm font-medium text-ink">
-                          {method.label ?? `•••• ${method.last4}`}
+                {savedPaymentMethods.map((method, index) => (
+                  <div
+                    key={method.id}
+                    className={`flex items-center gap-3 bg-card px-4 py-3 ${
+                      index < savedPaymentMethods.length - 1 ? "border-b border-line" : ""
+                    }`}
+                  >
+                    <span className="inline-flex min-w-9 items-center justify-center rounded bg-subtle px-1.5 py-0.5 text-[10px] font-bold tracking-wide text-ink">
+                      {cardBrandIcon(method.brand)}
+                    </span>
+                    <div className="flex-1">
+                      <p className="text-sm font-medium text-ink">
+                        {method.label ?? `•••• ${method.last4}`}
+                      </p>
+                      {method.expMonth && method.expYear && (
+                        <p className="font-mono text-xs text-mute">
+                          Exp {method.expMonth}/{method.expYear}
                         </p>
-                        {method.expMonth && method.expYear && (
-                          <p className="font-mono text-xs text-mute">
-                            Exp {method.expMonth}/{method.expYear}
-                          </p>
-                        )}
-                      </div>
-                      {isFailedMethod ? (
-                        <Badge tone="bad" dot>
-                          declined
-                        </Badge>
-                      ) : (
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setSelectedMethodId(method.id);
-                            setShowNewCard(false);
-                            setPaymentError(null);
-                            setPaymentFailure(null);
-                            setLastFailedMethodId(null);
-                            setPollingNotice(null);
-                          }}
-                          className="rounded-md bg-accent px-3 py-2 text-xs font-medium text-on-accent transition-colors hover:bg-accent/90"
-                        >
-                          Try this one
-                        </button>
                       )}
                     </div>
-                  );
-                })}
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setSelectedMethodId(method.id);
+                        setShowNewCard(false);
+                        setPaymentError(null);
+                        setPaymentFailure(null);
+                        setPollingNotice(null);
+                      }}
+                      className="rounded-md bg-accent px-3 py-2 text-xs font-medium text-on-accent transition-colors hover:bg-accent/90"
+                    >
+                      Try this one
+                    </button>
+                  </div>
+                ))}
 
                 <button
                   type="button"
@@ -515,7 +511,6 @@ export function OrderPaymentForm({
                     setSelectedMethodId(null);
                     setPaymentError(null);
                     setPaymentFailure(null);
-                    setLastFailedMethodId(null);
                     setPollingNotice(null);
                   }}
                   className="flex w-full items-center gap-2 px-4 py-3 text-left text-sm text-ink transition-colors hover:bg-subtle"
@@ -524,10 +519,6 @@ export function OrderPaymentForm({
                   Add a new card
                 </button>
               </div>
-
-              <p className="text-xs text-mute">
-                If this keeps failing, call your bank — most blocks clear within minutes.
-              </p>
             </div>
           </div>
         )}
@@ -545,7 +536,6 @@ export function OrderPaymentForm({
                     setSelectedMethodId(method.id);
                     setPaymentError(null);
                     setPaymentFailure(null);
-                    setLastFailedMethodId(null);
                   }}
                   className={`flex items-center gap-3 rounded border px-4 py-3 text-left transition-colors ${
                     selectedMethodId === method.id
@@ -588,7 +578,6 @@ export function OrderPaymentForm({
                 setSelectedMethodId(null);
                 setPaymentError(null);
                 setPaymentFailure(null);
-                setLastFailedMethodId(null);
                 setPollingNotice(null);
               }}
               className="flex items-center gap-1.5 text-xs text-mute hover:text-ink transition-colors mt-1 self-start"
@@ -614,7 +603,6 @@ export function OrderPaymentForm({
                     setSelectedMethodId(defaultMethod?.id ?? savedPaymentMethods[0]?.id ?? null);
                     setPaymentError(null);
                     setPaymentFailure(null);
-                    setLastFailedMethodId(null);
                     setPollingNotice(null);
                   }}
                   className="flex items-center gap-1 text-xs text-mute hover:text-ink transition-colors"
