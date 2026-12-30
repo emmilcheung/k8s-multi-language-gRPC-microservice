@@ -52,7 +52,7 @@
     "test:integration": "vitest run --config vitest.integration.config.ts"
   },
   "dependencies": {
-    "@apollo/server": "^5.5.0",
+    "@apollo/server": "^5.5.5",
     "@apollo/subgraph": "^2.13.3",
     "@as-integrations/express5": "^1.0.0",
     "@nestjs/apollo": "^13.4.5",
