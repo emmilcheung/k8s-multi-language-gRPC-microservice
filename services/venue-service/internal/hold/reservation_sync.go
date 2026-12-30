@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/acme/venue-service/internal/repository"
+	"github.com/redis/go-redis/v9"
 	"go.uber.org/zap"
 )
 
@@ -14,6 +15,7 @@ const (
 	redisStateAvailable = "0"
 	redisStateReserved  = "2"
 	redisStateSold      = "3"
+	redisStateBlocked   = "4"
 )
 
 // RedisSyncedReservations keeps the Redis seat-state hash in step with
@@ -94,8 +96,29 @@ func (r *RedisSyncedReservations) FinalizeReservation(ctx context.Context, reser
 			zap.String("reservationId", reservationID))
 		return nil
 	}
+	// Already returned again: the return has written the seats' state.
+	if res.Status != repository.ReservationStatusSold {
+		return nil
+	}
 	r.mgr.setSeatState(ctx, res.PlanID, itemSeatIDs(res), redisStateSold)
 	return nil
+}
+
+// ReturnOrderPlaces also frees the returned seats in Redis.
+func (r *RedisSyncedReservations) ReturnOrderPlaces(ctx context.Context, n repository.PassRevocation, _ repository.SeatMirror) (repository.ReturnOutcome, error) {
+	return r.inner.ReturnOrderPlaces(ctx, n, r.mirror())
+}
+
+// FinishOrderReturns also repeats the Redis writes of recent returns.
+func (r *RedisSyncedReservations) FinishOrderReturns(ctx context.Context, settle time.Duration, _ repository.SeatMirror) error {
+	return r.inner.FinishOrderReturns(ctx, settle, r.mirror())
+}
+
+func (r *RedisSyncedReservations) mirror() repository.SeatMirror {
+	if r.mgr.redis == nil {
+		return nil
+	}
+	return r.mgr.mirrorReturned
 }
 
 func itemSeatIDs(res *repository.SeatReservation) []string {
@@ -145,4 +168,71 @@ func (m *Manager) setSeatState(ctx context.Context, planID string, seatIDs []str
 		m.log.Warn("failed to sync seat state to redis", zap.Error(err),
 			zap.String("planId", planID), zap.String("state", state))
 	}
+}
+
+// luaReturn writes the state of returned seats. A missing hash is left missing:
+// a partial one would stop the reconciler from seeding it.
+//
+// KEYS[1]: seatsHash, KEYS[2..]: hold keys
+// ARGV: pairs of (seatId, mode), where mode is the state to write, or "h" or "r"
+// for a seat another buyer now holds or has reserved, on which only a stale
+// "sold" is replaced. A live hold ('1') is never overwritten.
+//
+// Returns the ids of the seats that became available.
+var luaReturn = redis.NewScript(`
+local freed = {}
+if redis.call('EXISTS', KEYS[1]) == 0 then
+    return freed
+end
+for i = 1, #ARGV / 2 do
+    local seatId = ARGV[(i-1)*2 + 1]
+    local mode   = ARGV[(i-1)*2 + 2]
+    local state  = redis.call('HGET', KEYS[1], seatId)
+    if mode == 'h' or mode == 'r' then
+        if state == '3' then
+            redis.call('HSET', KEYS[1], seatId, mode == 'r' and '2' or '0')
+        end
+    elseif state ~= '1' then
+        redis.call('HSET', KEYS[1], seatId, mode)
+        redis.call('DEL', KEYS[i+1])
+        if mode == '0' and state ~= '0' then
+            freed[#freed+1] = seatId
+        end
+    end
+end
+return freed
+`)
+
+// mirrorReturned implements repository.SeatMirror.
+func (m *Manager) mirrorReturned(ctx context.Context, planID string, seats []repository.ReturnedSeat) error {
+	keys := []string{seatsHashKey(planID)}
+	var args []any
+	for _, seat := range seats {
+		var mode string
+		switch seat.Status {
+		case repository.SeatStatusAvailable:
+			mode = redisStateAvailable
+		case repository.SeatStatusBlocked:
+			mode = redisStateBlocked
+		case repository.SeatStatusHeld:
+			mode = "h"
+		case repository.SeatStatusReserved:
+			mode = "r"
+		default: // sold again: the new sale owns the seat
+			continue
+		}
+		keys = append(keys, holdMetaKey(planID, seat.ID))
+		args = append(args, seat.ID, mode)
+	}
+	if len(args) == 0 {
+		return nil
+	}
+	freed, err := luaReturn.Run(ctx, m.redis, keys, args...).StringSlice()
+	if err != nil {
+		return err
+	}
+	if len(freed) > 0 {
+		m.publishChange(ctx, planID, "release", freed)
+	}
+	return nil
 }

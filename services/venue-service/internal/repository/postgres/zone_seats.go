@@ -82,8 +82,9 @@ func changeSeats(ctx context.Context, tx pgx.Tx, z *repository.Section, ids []st
 	if closed {
 		target = repository.SeatStatusBlocked
 	}
-	var change []string
+	var change, selected, owned []string
 	for _, s := range seats {
+		selected = append(selected, s.ID)
 		switch s.Status {
 		case repository.SeatStatusAvailable, repository.SeatStatusBlocked:
 			if s.Status != target {
@@ -91,7 +92,21 @@ func changeSeats(ctx context.Context, tx pgx.Tx, z *repository.Section, ids []st
 			}
 		default:
 			out.Skipped = append(out.Skipped, s)
+			if s.Status != repository.SeatStatusHeld {
+				owned = append(owned, s.ID)
+			}
 		}
+	}
+	// A sold seat cannot be blocked now. Remember the request against its
+	// reservation, so a refund leaves the seat closed.
+	if closed && len(owned) > 0 {
+		_, err = tx.Exec(ctx, `UPDATE seats SET close_requested_for = held_by WHERE id = ANY($1)`, owned)
+	} else if !closed {
+		_, err = tx.Exec(ctx, `UPDATE seats SET close_requested_for = NULL
+			WHERE id = ANY($1) AND close_requested_for IS NOT NULL`, selected)
+	}
+	if err != nil {
+		return out, err
 	}
 	if len(change) > 0 {
 		tag, err := tx.Exec(ctx, `UPDATE seats SET status=$1,version=version+1,updated_at=now()

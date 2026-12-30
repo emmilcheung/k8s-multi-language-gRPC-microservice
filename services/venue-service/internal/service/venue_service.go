@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"errors"
 	"fmt"
 
 	"github.com/acme/venue-service/internal/repository"
@@ -82,5 +83,25 @@ func (s *VenueService) OnOrderCompleted(ctx context.Context, reservationID, orde
 		zap.String("reservationId", reservationID),
 		zap.String("orderId", orderID),
 	)
+	return nil
+}
+
+// OnPassesRevoked returns the places of a refunded order that no used pass
+// belongs to. Orders without a seated reservation change nothing.
+func (s *VenueService) OnPassesRevoked(ctx context.Context, n repository.PassRevocation) error {
+	outcome, err := s.reservationRepo.ReturnOrderPlaces(ctx, n, nil)
+	switch {
+	case errors.Is(err, repository.ErrReturnDeferred):
+		// The revocation is stored; the recovery pass finishes it.
+		s.log.Warn("OnPassesRevoked: return deferred", zap.String("orderId", n.OrderID), zap.Error(err))
+	case err != nil:
+		return fmt.Errorf("return order places: %w", err)
+	case outcome == repository.ReturnKeptUnknown, outcome == repository.ReturnKeptMismatch:
+		s.log.Warn("OnPassesRevoked: nothing returned, places stay sold",
+			zap.String("orderId", n.OrderID), zap.String("outcome", string(outcome)))
+	default:
+		s.log.Info("OnPassesRevoked: handled",
+			zap.String("orderId", n.OrderID), zap.String("outcome", string(outcome)))
+	}
 	return nil
 }
