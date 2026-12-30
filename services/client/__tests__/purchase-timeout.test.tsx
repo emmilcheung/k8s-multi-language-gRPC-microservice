@@ -161,6 +161,72 @@ const ways = {
   },
 };
 
+/** The little of IndexedDB the claim uses. Transactions take turns, as real ones do. */
+function fakeIndexedDB() {
+  const rows = new Map<string, unknown>();
+  let turn = Promise.resolve();
+  const database = {
+    createObjectStore: () => {},
+    close: () => {},
+    transaction: () => {
+      const steps: (() => void)[] = [];
+      const transaction = {
+        oncomplete: null as null | (() => void),
+        onabort: null,
+        objectStore: () => ({
+          get: (key: string) => {
+            const request = { result: undefined as unknown, onsuccess: null as null | (() => void) };
+            steps.push(() => {
+              request.result = rows.get(key);
+              request.onsuccess?.();
+            });
+            return request;
+          },
+          put: (value: unknown, key: string) => void steps.push(() => rows.set(key, value)),
+          delete: (key: string) => void steps.push(() => rows.delete(key)),
+        }),
+      };
+      turn = turn.then(() => {
+        while (steps.length) steps.shift()!();
+        transaction.oncomplete?.();
+      });
+      return transaction;
+    },
+  };
+  return {
+    open: () => {
+      const request = {
+        result: database,
+        onupgradeneeded: null as null | (() => void),
+        onsuccess: null as null | (() => void),
+        onerror: null,
+      };
+      void Promise.resolve().then(() => {
+        request.onupgradeneeded?.();
+        request.onsuccess?.();
+      });
+      return request;
+    },
+  };
+}
+
+/** A press of the general admission button, without the view. */
+async function pressing(answer: (key: string) => Promise<object> | object) {
+  vi.resetModules();
+  const { buy } = await import("@/lib/purchase-intent");
+  return (quantity = "1") => {
+    const form = new FormData();
+    form.set("quantity", quantity);
+    const place = async (_previous: unknown, data: FormData) =>
+      answer(String(data.get("idempotencyKey")));
+    return buy("t", { kind: "ga", place, identify: async () => shop.account }, form, Date.now());
+  };
+}
+
+const button = () => screen.getByRole("button", { name: "Purchase Ticket" });
+const kept = (buyer: string) =>
+  JSON.parse(window.localStorage.getItem(`purchase:t:${buyer}`) ?? "null");
+
 async function open(way: keyof typeof ways) {
   seatPlan.assignmentMode = way === "chosen seats" ? "manual" : "auto";
   const { PurchaseRecovery } = await import("@/components/purchase-recovery");
@@ -186,11 +252,15 @@ beforeEach(() => {
   shop.hanging = [];
   shop.account = "buyer-1";
   push.mockClear();
+  window.localStorage.clear();
+  vi.stubGlobal("indexedDB", fakeIndexedDB());
 });
 afterEach(async () => {
   await act(async () => shop.hanging.forEach((end) => end()));
   cleanup();
   vi.useRealTimers();
+  vi.unstubAllGlobals();
+  vi.restoreAllMocks();
 });
 
 describe.each(Object.keys(ways) as (keyof typeof ways)[])("buying %s", (way) => {
@@ -285,14 +355,19 @@ describe("an unanswered purchase", () => {
     expect(screen.getByRole("link", { name: "My orders" })).toBeInTheDocument();
     expect(shop.orders.size).toBe(0);
 
-    // The next press asks once under the old key, then buys under a new one.
+    // The next press asks under the same key, so a saved order would be found.
     shop.steps = [{ refuse: "Sold out" }, { refuse: "Sold out" }];
-    const old = shop.keys[0];
     const sent = shop.keys.length;
     await press();
-    await waitFor(() => expect(shop.orders.size).toBe(1));
-    expect(shop.keys[sent]).toBe(old);
-    expect(shop.keys.at(-1)).not.toBe(old);
+    await waitFor(() => expect(shop.keys).toHaveLength(sent + 2));
+    expect(new Set(shop.keys).size).toBe(1);
+
+    fireEvent.click(await screen.findByRole("button", { name: "Start a new order" }));
+    expect(screen.queryByText(/couldn’t confirm an order/)).toBeNull();
+    await waitFor(() => expect(button()).toBeEnabled());
+    await press();
+    await waitFor(() => expect(push).toHaveBeenCalledWith("/orders/order-1"));
+    expect(shop.keys.at(-1)).not.toBe(shop.keys[0]);
   });
 
   it("stops checking by itself and leaves a button when no answer comes", async () => {
@@ -335,6 +410,81 @@ describe("an unanswered purchase", () => {
     expect(new Set(sent.map((line) => line.split(" under ")[1])).size).toBe(2);
   });
 
+  it("makes no second order when two replies in a row hid the saved one", async () => {
+    shop.steps = ["saved, answered with an error", "saved, answered with an error"];
+    const { press } = await open(way);
+    await press();
+    expect(await screen.findByRole("alert")).toHaveTextContent("INTERNAL_ERROR");
+    await waitFor(() => expect(button()).toBeEnabled());
+
+    await press();
+    await waitFor(() => expect(push).toHaveBeenCalledWith("/orders/order-1"));
+    expect(shop.orders.size).toBe(1);
+    expect(new Set(shop.keys).size).toBe(1);
+  });
+
+  it("releases the button when the record expires, without a reload", async () => {
+    shop.steps = Array(60).fill("not saved yet, answer lost");
+    const { press } = await open(way);
+    await press();
+    await passes(90_000);
+    await waitFor(() => expect(screen.getByRole("button", { name: /Processing/ })).toBeDisabled());
+
+    await passes(20 * 60_000);
+    await waitFor(() => expect(button()).toBeEnabled());
+    expect(screen.queryByRole("button", { name: "Check again" })).toBeNull();
+  });
+
+  it.each([
+    ["Check again is pressed", () => fireEvent.click(screen.getByText("Check again"))],
+    ["the page is shown again", () => fireEvent(document, new Event("visibilitychange"))],
+  ])("releases an expired record when %s, if timers stood still", async (_when, wake) => {
+    shop.steps = Array(60).fill("not saved yet, answer lost");
+    const { press } = await open(way);
+    await press();
+    await passes(90_000);
+    await screen.findByRole("button", { name: "Check again" });
+
+    // The device slept: the clock moved on, but no timer ran.
+    vi.setSystemTime(Date.now() + 20 * 60_000);
+    wake();
+    await waitFor(() => expect(button()).toBeEnabled());
+    expect(screen.queryByRole("button", { name: "Check again" })).toBeNull();
+  });
+
+  it("leaves nothing behind when the request was never passed on", async () => {
+    let blocked = true;
+    const press = await pressing(() =>
+      blocked ? { blocked: true, error: "Too many requests" } : { orderId: "order-1" }
+    );
+
+    expect(await press()).toEqual({ error: "Too many requests" });
+    expect(kept("buyer-1")).toBeNull();
+    blocked = false;
+    expect(await press()).toEqual({ orderId: "order-1" });
+  });
+
+  it("does not write a late answer over a later purchase", async () => {
+    let answer: (value: object) => void = () => {};
+    const press = await pressing(() => new Promise<object>((resolve) => (answer = resolve)));
+    const first = press();
+    await waitFor(() => expect(kept("buyer-1")).not.toBeNull());
+
+    const later = { ...kept("buyer-1"), key: "a-later-purchase" };
+    window.localStorage.setItem("purchase:t:buyer-1", JSON.stringify(later));
+    answer({ orderId: "order-1" });
+
+    expect(await first).toEqual({ orderId: "order-1" });
+    expect(kept("buyer-1")).toEqual(later);
+  });
+
+  it("can still be bought where the browser has no IndexedDB", async () => {
+    vi.stubGlobal("indexedDB", undefined);
+    const { press } = await open(way);
+    await press();
+    await waitFor(() => expect(push).toHaveBeenCalledWith("/orders/order-1"));
+  });
+
   it("finds an order whose reply was an error", async () => {
     shop.steps = ["saved, answered with an error"];
     const { press } = await open(way);
@@ -360,6 +510,75 @@ describe("an unanswered purchase", () => {
     await press();
     await waitFor(() => expect(push).toHaveBeenCalledWith("/orders/order-1"));
     expect(shop.keys[1]).not.toBe(shop.keys[0]);
+  });
+});
+
+describe("two accounts in one browser", () => {
+  it.each([
+    ["is refused", [{ refuse: "Sold out" }, { refuse: "Sold out" }]],
+    ["succeeds", []],
+  ])("keep the first one's unresolved purchase when the second %s", async (_outcome, steps) => {
+    shop.steps = ["not saved yet, answer lost"];
+    const first = await open("general admission");
+    await first.press();
+    await waitFor(() => expect(notice()).toBeInTheDocument());
+    const mine = kept("buyer-1");
+    first.unmount();
+
+    shop.account = "buyer-2";
+    shop.steps = [...steps];
+    const other = await open("general admission");
+    await passes(6_000);
+    // The second account sees nothing of the first one's purchase and can buy.
+    expect(notice()).toBeNull();
+    expect(button()).toBeEnabled();
+    expect(shop.keys).toHaveLength(1);
+    await other.press();
+    await waitFor(() => expect(kept("buyer-2")?.status).not.toBe("checking"));
+    expect(shop.keys.at(-1)).not.toBe(mine.key);
+    expect(kept("buyer-1")).toEqual(mine);
+    other.unmount();
+    const before = shop.orders.size;
+
+    shop.account = "buyer-1";
+    shop.steps = [];
+    await open("general admission");
+    await passes(6_000);
+    await waitFor(() => expect(kept("buyer-1").status).toBe("ordered"));
+    expect(shop.keys.at(-1)).toBe(mine.key);
+    expect(shop.orders.size).toBe(before + 1);
+  });
+
+  it("hides the first one's purchase once the page sees the second is signed in", async () => {
+    shop.steps = Array(60).fill("not saved yet, answer lost");
+    const { press } = await open("general admission");
+    await press();
+    await waitFor(() => expect(notice()).toBeInTheDocument());
+
+    shop.account = "buyer-2";
+    fireEvent(document, new Event("visibilitychange"));
+    await waitFor(() => expect(notice()).toBeNull());
+    expect(button()).toBeEnabled();
+    expect(kept("buyer-1").status).toBe("checking");
+  });
+});
+
+describe("two tabs pressing buy at the same instant", () => {
+  it("send one request between them", async () => {
+    const sent: string[] = [];
+    const answer = (key: string) => {
+      sent.push(key);
+      return { orderId: "order-1" };
+    };
+    // Two copies of the page's modules over one storage, as two tabs have.
+    const first = await pressing(answer);
+    const second = await pressing(answer);
+    // Neither tab sees the other's write in time, as between browser processes.
+    vi.spyOn(Storage.prototype, "getItem").mockReturnValue(null);
+
+    await Promise.all([first(), second()]);
+
+    expect(sent).toHaveLength(1);
   });
 });
 
@@ -403,7 +622,7 @@ describe("a second tab showing the same purchase", () => {
 
 describe("a refusal that is answered", () => {
   it.each(["Purchase limit exceeded", "Ticket is sold out"])(
-    "shows '%s' as before, and the next press is a new purchase",
+    "shows '%s' as before, and the next press can buy",
     async (refusal) => {
       shop.steps = [{ refuse: refusal }, { refuse: refusal }];
       const { press } = await open("general admission");
@@ -411,14 +630,13 @@ describe("a refusal that is answered", () => {
 
       expect(await screen.findByRole("alert")).toHaveTextContent(refusal);
       expect(notice()).toBeNull();
-      await waitFor(() =>
-        expect(screen.getByRole("button", { name: "Purchase Ticket" })).toBeEnabled()
-      );
+      expect(screen.queryByText(/couldn’t confirm/)).toBeNull();
+      await waitFor(() => expect(button()).toBeEnabled());
       await press();
       await waitFor(() => expect(push).toHaveBeenCalledWith("/orders/order-1"));
-      // Asked twice under one key in case the order had been saved; then a new key.
-      expect(shop.keys[1]).toBe(shop.keys[0]);
-      expect(shop.keys[2]).not.toBe(shop.keys[0]);
+      // One key throughout: with no order behind it, order-service tries afresh.
+      expect(new Set(shop.keys).size).toBe(1);
+      expect(shop.keys).toHaveLength(3);
     }
   );
 });

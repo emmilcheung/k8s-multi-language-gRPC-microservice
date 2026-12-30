@@ -68,6 +68,12 @@ export async function purchaseBuyer(ticketId: string, seated: boolean): Promise<
   return buyerOf(cookie) ?? "";
 }
 
+/** The signed-in account, or null. Unlike purchaseBuyer it sends nobody to sign in. */
+export async function currentBuyer(): Promise<string | null> {
+  const token = await getValidAccessToken();
+  return token && isTokenLive(token) ? (readCurrentUserIdFromToken(token) ?? "") : null;
+}
+
 function buyerOf(cookie: string): string | null {
   return readCurrentUserIdFromToken(cookie.slice(cookie.indexOf("=") + 1));
 }

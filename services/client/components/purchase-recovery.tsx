@@ -8,13 +8,18 @@ import {
   createAutoAssignSeatedOrder,
   createManualSeatedOrder,
   createOrder,
+  currentBuyer,
 } from "@/app/actions/orders";
 import { useStoredPurchase } from "@/components/use-purchase";
 import { Button } from "@/components/ui/button";
 import {
+  hasPurchases,
   isSending,
-  readPurchase,
+  refreshPurchases,
   sendPurchase,
+  setAccount,
+  shownPurchase,
+  startOver,
   subscribePurchases,
   type PlaceOrder,
   type Purchase,
@@ -47,8 +52,32 @@ export function PurchaseRecovery({ ticketId }: { ticketId: string }) {
   const asked = useRef<string>(undefined);
   const busy = useRef(false);
 
+  // Only the signed-in account's record is shown, checked or cleared. Who that is
+  // may have changed while the page was away or while another tab was in use.
+  useEffect(() => {
+    let retry: ReturnType<typeof setTimeout>;
+    const learn = () => {
+      if (document.visibilityState === "hidden" || !hasPurchases(ticketId)) return;
+      currentBuyer().then(setAccount, () => {
+        clearTimeout(retry);
+        retry = setTimeout(learn, CHECK_EVERY_MS);
+      });
+    };
+    setAccount(null);
+    learn();
+    window.addEventListener("storage", learn);
+    document.addEventListener("visibilitychange", learn);
+    return () => {
+      clearTimeout(retry);
+      window.removeEventListener("storage", learn);
+      document.removeEventListener("visibilitychange", learn);
+    };
+  }, [ticketId]);
+
   const check = useCallback(async () => {
-    const current = readPurchase(ticketId);
+    const current = shownPurchase(ticketId);
+    // Gone since it was drawn, so draw again.
+    if (!current) refreshPurchases();
     if (busy.current || current?.status !== "checking" || isSending(current.key)) return;
     busy.current = true;
     asked.current = current.key;
@@ -63,7 +92,7 @@ export function PurchaseRecovery({ ticketId }: { ticketId: string }) {
   useEffect(() => {
     if (!checking) return;
     const timer = setInterval(() => {
-      const current = readPurchase(ticketId);
+      const current = shownPurchase(ticketId);
       if (!current || Date.now() - current.sentAt < CHECK_EVERY_MS) return;
       // Every view asks at least once, however old the purchase is.
       if (asked.current === current.key && Date.now() - current.startedAt > STOP_AFTER_MS) {
@@ -98,10 +127,21 @@ export function PurchaseRecovery({ ticketId }: { ticketId: string }) {
       </>
     );
   } else if (purchase?.status === "refused" && purchase.settledAt! > openedAt) {
+    // Trying again asks about the same purchase; the button gives it up.
     message = (
-      <p>
-        We couldn’t confirm an order: {purchase.error}. Look in {myOrders} before you try again.
-      </p>
+      <>
+        <p>
+          We couldn’t confirm an order: {purchase.error}. Look in {myOrders} before you try again.
+        </p>
+        <Button
+          type="button"
+          size="sm"
+          variant="outline"
+          onClick={() => startOver(ticketId, purchase)}
+        >
+          Start a new order
+        </Button>
+      </>
     );
   } else if (purchase?.status === "ordered" && watched === key) {
     message = (

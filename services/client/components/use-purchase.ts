@@ -1,12 +1,14 @@
 "use client";
 
-import { useActionState, useMemo, useState, useSyncExternalStore } from "react";
+import { useActionState, useEffect, useMemo, useState, useSyncExternalStore } from "react";
 import { useRouter } from "next/navigation";
 import { purchaseBuyer, type PlaceOrderState } from "@/app/actions/orders";
 import {
   buy,
+  expiresIn,
   parsePurchase,
   purchaseSnapshot,
+  refreshPurchases,
   subscribePurchases,
   type PlaceOrder,
   type PurchaseKind,
@@ -18,7 +20,14 @@ export function useStoredPurchase(ticketId: string) {
     () => purchaseSnapshot(ticketId),
     () => null
   );
-  return useMemo(() => parsePurchase(raw), [raw]);
+  const purchase = useMemo(() => parsePurchase(raw), [raw]);
+  // Nothing is written when a record expires, so the page has to be told.
+  useEffect(() => {
+    if (!purchase) return;
+    const timer = setTimeout(refreshPurchases, expiresIn(purchase) + 50);
+    return () => clearTimeout(timer);
+  }, [purchase]);
+  return purchase;
 }
 
 /**
