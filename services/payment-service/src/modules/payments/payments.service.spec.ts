@@ -22,6 +22,7 @@ type RepoMock = Pick<
   | 'create'
   | 'findById'
   | 'findByOrderId'
+  | 'beginAttempt'
   | 'updateStatus'
   | 'findPaymentCustomerByUserId'
   | 'createPaymentCustomer'
@@ -88,6 +89,7 @@ function makeRepo() {
     create: vi.fn(),
     findById: vi.fn(),
     findByOrderId: vi.fn(),
+    beginAttempt: vi.fn((payment: Payment) => Promise.resolve(payment)),
     updateStatus: vi.fn(),
     findPaymentCustomerByUserId: vi.fn(),
     createPaymentCustomer: vi.fn(),
@@ -150,6 +152,7 @@ function makeStripe() {
     paymentIntents: {
       create: vi.fn(),
       confirm: vi.fn(),
+      retrieve: vi.fn((id: string) => Promise.resolve({ id, status: 'requires_payment_method' })),
     },
     webhooks: {
       constructEvent: vi.fn(),
@@ -315,6 +318,7 @@ describe('PaymentsService.charge', () => {
       stripePaymentIntentId: 'pi_pending',
     });
     repo.findByOrderId.mockResolvedValue(existingPending);
+    orderServiceClient.getOrderSnapshot.mockResolvedValue(makeOrderSnapshot());
     stripe.paymentIntents.confirm.mockResolvedValue({
       id: 'pi_pending',
       status: 'succeeded',
@@ -335,7 +339,7 @@ describe('PaymentsService.charge', () => {
       payment_method: 'pm_test',
     });
     expect(result).toEqual(completed);
-    expect(orderServiceClient.getOrderSnapshot).not.toHaveBeenCalled();
+    expect(orderServiceClient.getOrderSnapshot).toHaveBeenCalled();
   });
 
   it('should complete payment via mock path when STRIPE_SECRET_KEY contains test_mock', async () => {
@@ -578,6 +582,7 @@ describe('PaymentsService.charge', () => {
       pending.id,
       PAYMENT_STATUS.PENDING,
       'pi_pending',
+      pending.updatedAt,
     );
     expect(db.transaction).toHaveBeenCalledTimes(1);
     expect(result).toEqual(pendingWithIntent);
@@ -602,15 +607,22 @@ describe('PaymentsService.charge', () => {
       }),
     ).rejects.toThrow(InternalServerErrorException);
 
-    expect(repo.updateStatus).toHaveBeenCalledWith(pending.id, PAYMENT_STATUS.FAILED, 'pi_failed');
+    expect(repo.updateStatus).toHaveBeenCalledWith(
+      pending.id,
+      PAYMENT_STATUS.FAILED,
+      'pi_failed',
+      pending.updatedAt,
+    );
     expect(db.transaction).toHaveBeenCalledTimes(1);
   });
 
-  it('should mark payment as failed and throw when Stripe fails', async () => {
+  it('should mark payment as failed and throw on a Stripe card decline', async () => {
     const pending = makePayment();
     repo.findByOrderId.mockResolvedValue(null);
     repo.create.mockResolvedValue(pending);
-    stripe.paymentIntents.create.mockRejectedValue(new Error('Card declined'));
+    stripe.paymentIntents.create.mockRejectedValue(
+      new Stripe.errors.StripeCardError({ type: 'card_error', code: 'card_declined' }),
+    );
     repo.updateStatus.mockResolvedValue(makePayment({ status: PAYMENT_STATUS.FAILED }));
     orderServiceClient.getOrderSnapshot.mockResolvedValue(makeOrderSnapshot());
 
@@ -622,7 +634,12 @@ describe('PaymentsService.charge', () => {
       }),
     ).rejects.toThrow(InternalServerErrorException);
 
-    expect(repo.updateStatus).toHaveBeenCalledWith(pending.id, PAYMENT_STATUS.FAILED);
+    expect(repo.updateStatus).toHaveBeenCalledWith(
+      pending.id,
+      PAYMENT_STATUS.FAILED,
+      undefined,
+      pending.updatedAt,
+    );
   });
 
   it('should reject orders that are not in a payable state', async () => {
@@ -1349,7 +1366,11 @@ describe('PaymentsService Stripe webhook idempotency', () => {
 
   it('should audit an applied failed webhook transition', async () => {
     repo.findById.mockResolvedValue(
-      makePayment({ status: PAYMENT_STATUS.PENDING, stripePaymentIntentId: 'pi_failed' }),
+      makePayment({
+        status: PAYMENT_STATUS.PENDING,
+        updatedAt: new Date(0),
+        stripePaymentIntentId: 'pi_failed',
+      }),
     );
 
     await service.failStripePayment('pay-uuid-1', 'Card declined', 'pi_failed');
@@ -1394,7 +1415,11 @@ describe('PaymentsService Stripe webhook idempotency', () => {
   it('should ignore a failed webhook when the state changed concurrently before the update', async () => {
     repo.findById
       .mockResolvedValueOnce(
-        makePayment({ status: PAYMENT_STATUS.PENDING, stripePaymentIntentId: 'pi_failed' }),
+        makePayment({
+          status: PAYMENT_STATUS.PENDING,
+          updatedAt: new Date(0),
+          stripePaymentIntentId: 'pi_failed',
+        }),
       )
       .mockResolvedValueOnce(makePayment({ status: PAYMENT_STATUS.COMPLETED }));
     db._tx.update.mockReturnValue({
@@ -1427,12 +1452,12 @@ describe('PaymentsService Stripe webhook idempotency', () => {
     expect(db.transaction).not.toHaveBeenCalled();
   });
 
-  it('should ignore late succeeded webhooks for failed payments', async () => {
+  it('should capture late succeeded webhooks for failed payments', async () => {
     repo.findById.mockResolvedValue(makePayment({ status: PAYMENT_STATUS.FAILED }));
 
     await service.completeStripePayment('pay-uuid-1', 'pi_late');
 
-    expect(db.transaction).not.toHaveBeenCalled();
+    expect(db.transaction).toHaveBeenCalledTimes(1);
   });
 
   it('should ignore duplicate failed webhooks for failed payments', async () => {

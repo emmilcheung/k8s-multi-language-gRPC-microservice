@@ -159,7 +159,7 @@ export async function submitPayment(
   orderId: string,
   prev: OrderState,
   formData: FormData
-): Promise<OrderState> {
+): Promise<OrderState & { paymentStatus?: string }> {
   void prev;
   const paymentMethodId = String(formData.get("paymentMethodId") ?? "").trim();
   const savedPaymentMethodId = String(formData.get("savedPaymentMethodId") ?? "").trim();
@@ -174,9 +174,12 @@ export async function submitPayment(
     // Payments legitimately take longer than the 5s client default (PSP
     // round-trip); under load a tight timeout surfaces as "operation aborted due
     // to timeout" instead of the real charge result. Allow 20s for this op.
-    await executeMutation(CreatePaymentDocument, { input }, { timeoutMs: 20_000 });
+    const data = await executeMutation(CreatePaymentDocument, { input }, { timeoutMs: 20_000 });
     revalidatePath(`/orders/${orderId}`);
-    return {};
+    // A refusal can come back as a payment rather than as an error.
+    const paymentStatus = data.createPayment.status;
+    if (paymentStatus === "FAILED") return { error: "Payment failed." };
+    return { paymentStatus };
   } catch (error) {
     if (isRedirectError(error)) throw error;
     return { error: error instanceof Error ? error.message : "Payment failed." };

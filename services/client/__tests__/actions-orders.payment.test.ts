@@ -53,4 +53,21 @@ describe("submitPayment action", () => {
     );
     expect(revalidatePathMock).toHaveBeenCalledWith("/orders/order-2");
   });
+
+  async function payReturning(status: string) {
+    executeMutationMock.mockResolvedValue({
+      createPayment: { id: "pay-3", orderId: "order-3", status },
+    });
+    const formData = new FormData();
+    formData.set("paymentMethodId", "pm_card_visa");
+    return submitPayment("order-3", {}, formData);
+  }
+
+  it.each(["PENDING", "CAPTURED", "REFUNDED"])("passes on a %s payment", async (status) => {
+    expect(await payReturning(status)).toEqual({ paymentStatus: status });
+  });
+
+  it("reports a returned FAILED payment as an error", async () => {
+    expect(await payReturning("FAILED")).toEqual({ error: "Payment failed." });
+  });
 });
