@@ -250,6 +250,15 @@ export async function requestRefund(
     return { success: "Refund request submitted." };
   } catch (error) {
     if (isRedirectError(error)) throw error;
-    return { error: error instanceof Error ? error.message : "Failed to request refund." };
+    const message = error instanceof Error ? error.message : "";
+    // The production router replaces a service's refusal with this text, so the
+    // sentence must hold for a used pass as well as for a passing fault.
+    if (!message || message === "Subgraph errors redacted") {
+      return {
+        error:
+          "Your refund request was not accepted. An order cannot be refunded once one of its passes has been used to enter. Otherwise, try again later.",
+      };
+    }
+    return { error: message };
   }
 }

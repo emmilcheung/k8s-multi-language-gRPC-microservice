@@ -3,6 +3,7 @@ import { notFound, redirect } from "next/navigation";
 import Link from "next/link";
 import { ArrowLeft } from "lucide-react";
 import { executeQuery } from "@/lib/graphql/execute";
+import { holdsUsedPass, PASS_USED_REFUND_REASON } from "@/lib/admission-passes";
 import { OrderPageDocument, RefundEligibilityDocument } from "@/lib/graphql/generated";
 import { buttonVariants } from "@/components/ui/button-variants";
 import { Badge } from "@/components/ui/badge";
@@ -30,13 +31,18 @@ export default async function RefundPage({ params }: Props) {
     notFound();
   }
 
-  const eligibilityData = await executeQuery(
-    RefundEligibilityDocument,
-    { orderId },
-    { cookie: cookieStore.toString() }
-  ).catch(() => null);
+  const [eligibilityData, passUsed] = await Promise.all([
+    executeQuery(
+      RefundEligibilityDocument,
+      { orderId },
+      { cookie: cookieStore.toString() }
+    ).catch(() => null),
+    holdsUsedPass(data.order.ticket.id, orderId, cookieStore.toString()),
+  ]);
   const eligibility = eligibilityData?.refundEligibility ?? null;
-  const isEligible = Boolean(eligibility?.eligible);
+  // order-service does not know which passes were used.
+  const isEligible = Boolean(eligibility?.eligible) && !passUsed;
+  const blockedReason = passUsed ? PASS_USED_REFUND_REASON : eligibility?.reason;
   const refundableAmount =
     eligibility?.refundableAmount != null ? (eligibility.refundableAmount / 100).toFixed(2) : null;
 
@@ -73,8 +79,8 @@ export default async function RefundPage({ params }: Props) {
               </div>
               <Badge tone={isEligible ? "ok" : "bad"}>{isEligible ? "eligible" : "blocked"}</Badge>
             </div>
-            {eligibility?.reason && !isEligible ? (
-              <p className="mt-2 text-xs text-bad">{eligibility.reason}</p>
+            {blockedReason && !isEligible ? (
+              <p className="mt-2 text-xs text-bad">{blockedReason}</p>
             ) : null}
           </section>
 
