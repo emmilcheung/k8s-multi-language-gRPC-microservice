@@ -111,6 +111,16 @@ describe("ScannerClient", () => {
     return user;
   }
 
+  it("distinguishes a revoked pass from an earlier admission", async () => {
+    const user = await admitThenScanAgain();
+    scanCheckInMock.mockResolvedValueOnce({ result: "revoked", status: "REVOKED" });
+
+    await submitToken(user, "refunded");
+
+    await waitFor(() => expect(screen.getByRole("status")).toHaveTextContent("REVOKED"));
+    expect(screen.getByRole("status")).not.toHaveTextContent("ALREADY USED");
+  });
+
   it("clears the previous admission as soon as the next scan starts", async () => {
     const user = await admitThenScanAgain();
     scanCheckInMock.mockReturnValueOnce(new Promise(() => {}));
