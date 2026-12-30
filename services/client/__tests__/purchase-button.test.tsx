@@ -3,7 +3,7 @@ import { fireEvent, render, screen } from "@testing-library/react";
 import { PurchaseButton } from "@/components/purchase-button";
 
 const createOrder = vi.hoisted(() => vi.fn());
-vi.mock("@/app/actions/orders", () => ({ createOrder }));
+vi.mock("@/app/actions/orders", () => ({ createOrder, purchaseBuyer: async () => "buyer-1" }));
 
 describe("PurchaseButton", () => {
   it("should show why an order was refused when its total is too high", async () => {

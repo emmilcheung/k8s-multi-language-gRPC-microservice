@@ -80,29 +80,16 @@ describe("order server actions", () => {
     expect(result).toEqual({ error: "Ticket reserved" });
   });
 
-  it("createOrder revalidates and redirects on GraphQL success", async () => {
+  it("createOrder revalidates and returns the order on GraphQL success", async () => {
     executeMutationMock.mockResolvedValue({
       createOrder: { id: "order-1" },
     });
 
-    await createOrder("ticket-1", {}, new FormData());
+    await expect(createOrder("ticket-1", {}, new FormData())).resolves.toEqual({
+      orderId: "order-1",
+    });
     expect(executeMutationMock).toHaveBeenCalledTimes(1);
     expect(revalidatePathMock).toHaveBeenCalledWith("/orders");
-    expect(redirectMock).toHaveBeenCalledWith("/orders/order-1");
-  });
-
-  it("createOrder rethrows redirect after GraphQL success", async () => {
-    const redirectError = new Error("NEXT_REDIRECT");
-    executeMutationMock.mockResolvedValue({
-      createOrder: { id: "order-1" },
-    });
-    redirectMock.mockImplementationOnce(() => {
-      throw redirectError;
-    });
-
-    await expect(createOrder("ticket-1", {}, new FormData())).rejects.toBe(redirectError);
-    expect(revalidatePathMock).toHaveBeenCalledWith("/orders");
-    expect(redirectMock).toHaveBeenCalledWith("/orders/order-1");
   });
 
   it("cancelOrder redirects to /orders on GraphQL success", async () => {
@@ -157,10 +144,10 @@ describe("order server actions", () => {
     const formData = new FormData();
     formData.set("seatIds", JSON.stringify(["seat-a", "seat-b"]));
 
-    await createManualSeatedOrder("ticket-1", "plan-1", {}, formData);
+    const result = await createManualSeatedOrder("ticket-1", "plan-1", {}, formData);
 
     expect(executeMutationMock).toHaveBeenCalledTimes(1);
-    expect(redirectMock).toHaveBeenCalledWith("/orders/order-4");
+    expect(result).toEqual({ orderId: "order-4" });
   });
 
   it("createAutoAssignSeatedOrder uses the GraphQL seated-order mutation", async () => {
@@ -171,10 +158,10 @@ describe("order server actions", () => {
     formData.set("sectionId", "section-a");
     formData.set("quantity", "3");
 
-    await createAutoAssignSeatedOrder("ticket-1", "plan-1", {}, formData);
+    const result = await createAutoAssignSeatedOrder("ticket-1", "plan-1", {}, formData);
 
     expect(executeMutationMock).toHaveBeenCalledTimes(1);
-    expect(redirectMock).toHaveBeenCalledWith("/orders/order-5");
+    expect(result).toEqual({ orderId: "order-5" });
   });
 
   it("initiateTransfer requires recipient email", async () => {
