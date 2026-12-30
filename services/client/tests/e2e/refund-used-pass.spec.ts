@@ -111,18 +111,16 @@ test("an order with a used pass can no longer be refunded, while an unused one c
   await expect(page.getByText(REASON)).toBeVisible({ timeout: 15_000 });
   await expect(page.getByRole("radio")).toHaveCount(0);
 
-  // The page is not what stops the refund: asking directly is refused too.
-  const refusal = await page.evaluate(async (orderId) => {
-    const response = await fetch("/graphql", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        query: "mutation Refund($input: RequestRefundInput!) { requestRefund(input: $input) { refundId } }",
-        variables: { input: { orderId, reason: "Cannot attend" } },
-      }),
-    });
-    return (await response.json()) as { errors?: { message: string; extensions?: { code?: string } }[] };
-  }, usedOrderId);
+  // The page is not what stops the refund: asking the gateway directly is refused too.
+  const kong = process.env.NEXT_PUBLIC_API_URL ?? "http://localhost:8000";
+  const response = await page.request.post(`${kong}/graphql`, {
+    data: {
+      query: "mutation Refund($input: RequestRefundInput!) { requestRefund(input: $input) { refundId } }",
+      variables: { input: { orderId: usedOrderId, reason: "Cannot attend" } },
+    },
+  });
+  await expect(response).toBeOK();
+  const refusal = (await response.json()) as { errors?: { message: string; extensions?: { code?: string } }[] };
   expect(refusal.errors?.[0]?.extensions?.code).toBe("REFUND_PASS_USED");
   expect(refusal.errors?.[0]?.message).toBe(REASON);
 });
