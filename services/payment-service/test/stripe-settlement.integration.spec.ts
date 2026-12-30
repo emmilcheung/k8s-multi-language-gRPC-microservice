@@ -1,3 +1,4 @@
+import { createServer } from 'node:http';
 import { randomUUID } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -41,23 +42,28 @@ function unexpected(status: Stripe.PaymentIntent.Status) {
   });
 }
 
-function fixture() {
+function fixture(client?: Stripe) {
   const order = { orderId: randomUUID(), userId: 'buyer', amount: 1250, currency: 'usd' };
   const buyer = { orderId: order.orderId, userId: order.userId, token: 'pm_one' };
   const repo = new PaymentsRepository(db);
+  const retrieve = vi.fn().mockResolvedValue({ id: intentId, status: 'requires_payment_method' });
   const create = vi.fn();
   const confirm = vi.fn();
   const service = new PaymentsService(
     { info: vi.fn(), warn: vi.fn(), error: vi.fn() } as never,
     repo,
     { getOrderSnapshot: () => Promise.resolve({ ...order, status: 'created' }) } as never,
-    { paymentIntents: { create, confirm } } as unknown as Stripe,
+    client ?? ({ paymentIntents: { create, confirm, retrieve } } as unknown as Stripe),
     {} as never,
     { get: () => 'test_only' } as never,
     db,
   );
   const charge = () => service.charge(buyer);
-  const notice = (paymentId: string, kind: 'succeeded' | 'payment_failed', id = intentId) =>
+  const notice = (
+    paymentId: string,
+    kind: 'succeeded' | 'payment_failed' | 'canceled',
+    id = intentId,
+  ) =>
     service.handleStripeEvent({
       type: 'payment_intent.' + kind,
       data: { object: { id, metadata: { paymentId } } },
@@ -103,7 +109,7 @@ function fixture() {
     expect(rows).toHaveLength(expected.length);
     for (const row of expected) expect(rows).toContainEqual(row);
   }
-  return { order, buyer, repo, create, confirm, service, charge, notice, check };
+  return { order, buyer, repo, create, confirm, retrieve, service, charge, notice, check };
 }
 
 const outcomes = [
@@ -139,17 +145,29 @@ const outcomes = [
 ] as const;
 
 for (const initial of Object.values(schema.PAYMENT_STATUS)) {
-  for (const kind of ['succeeded', 'payment_failed'] as const) {
+  for (const kind of ['succeeded', 'payment_failed', 'canceled'] as const) {
     for (const first of ['attempt', 'notice'] as const) {
       it.each(outcomes)(
         initial + ', ' + kind + ', ' + first + ' first, %s',
         async (_, result, outcome) => {
-          const { repo, order, charge, confirm, notice, check } = fixture();
+          const { repo, order, charge, confirm, retrieve, notice, check } = fixture();
           const payment = await repo.create({
             ...order,
             status: initial,
+            updatedAt: new Date(0),
             stripePaymentIntentId: intentId,
           });
+          if (result instanceof Error && first === 'attempt' && initial === 'pending') {
+            retrieve.mockResolvedValueOnce({
+              id: intentId,
+              status:
+                outcome === 'failed'
+                  ? 'requires_payment_method'
+                  : outcome === 'completed'
+                    ? 'succeeded'
+                    : 'processing',
+            });
+          }
           if (result instanceof Error) confirm.mockRejectedValue(result);
           else confirm.mockResolvedValue(result);
           let status: string = initial;
@@ -169,11 +187,17 @@ for (const initial of Object.values(schema.PAYMENT_STATUS)) {
             }
           }
           async function webhook() {
+            if (kind !== 'succeeded' && status === 'pending') {
+              await pool.query(
+                "UPDATE payments SET updated_at=now() - interval '8 minutes' WHERE id=$1",
+                [payment.id],
+              );
+            }
             await notice(payment.id, kind);
             if (kind === 'succeeded' && (status === 'pending' || status === 'failed')) {
               status = 'completed';
               events.push('captured');
-            } else if (kind === 'payment_failed' && status === 'pending') {
+            } else if (kind !== 'succeeded' && status === 'pending') {
               status = 'failed';
               events.push('failed');
             }
@@ -193,9 +217,10 @@ for (const initial of Object.values(schema.PAYMENT_STATUS)) {
 }
 
 it('keeps processing on repeat pay and captures once on eventual success', async () => {
-  const { charge, create, confirm, notice, check } = fixture();
+  const { charge, create, confirm, retrieve, notice, check } = fixture();
   create.mockResolvedValue(processing);
   confirm.mockRejectedValue(unexpected('processing'));
+  retrieve.mockResolvedValue(processing);
   const payment = await charge();
   expect(payment.status).toBe('pending');
   expect(await charge()).toMatchObject({ status: 'pending', stripePaymentIntentId: intentId });
@@ -214,7 +239,10 @@ it('keeps the order key after timeout even with a different method', async () =>
     .mockRejectedValueOnce(new Stripe.errors.StripeIdempotencyError({ type: 'idempotency_error' }));
   const payment = await charge();
   expect(payment.status).toBe('pending');
-  expect(await service.charge({ ...buyer, token: 'pm_two' })).toEqual(payment);
+  expect(await service.charge({ ...buyer, token: 'pm_two' })).toMatchObject({
+    status: 'pending',
+    id: payment.id,
+  });
   expect(create).toHaveBeenCalledTimes(2);
   for (const method of ['pm_one', 'pm_two']) {
     expect(create).toHaveBeenCalledWith(expect.objectContaining({ payment_method: method }), {
@@ -222,6 +250,9 @@ it('keeps the order key after timeout even with a different method', async () =>
     });
   }
   await check('pending', null, ['initiated']);
+  await pool.query("UPDATE payments SET updated_at=now() - interval '8 minutes' WHERE id=$1", [
+    payment.id,
+  ]);
   await notice(payment.id, 'payment_failed');
   await notice(payment.id, 'succeeded', 'pi_other');
   await check('failed', intentId, ['initiated', 'failed']);
@@ -240,7 +271,11 @@ it.each(['processing', 'decline', 'failure notice', 'success notice', 'earlier f
   'serializes success against a concurrent %s',
   async (other) => {
     const { repo, order, charge, confirm, notice, check } = fixture();
-    const payment = await repo.create({ ...order, stripePaymentIntentId: intentId });
+    const payment = await repo.create({
+      ...order,
+      stripePaymentIntentId: intentId,
+      updatedAt: new Date(0),
+    });
     confirm.mockResolvedValue({
       id: intentId,
       status: other === 'decline' ? 'requires_payment_method' : 'processing',
@@ -283,7 +318,9 @@ it.each(['processing', 'decline', 'failure notice', 'success notice', 'earlier f
 );
 
 it.each(outcomes)('first charge with %s', async (_, result, outcome) => {
-  const { create, charge, check } = fixture();
+  const { create, charge, check, retrieve } = fixture();
+  if (result instanceof Stripe.errors.StripeError && result.payment_intent)
+    retrieve.mockResolvedValue(result.payment_intent);
   if (result instanceof Error) create.mockRejectedValue(result);
   else create.mockResolvedValue(result);
   const id =
@@ -296,4 +333,258 @@ it.each(outcomes)('first charge with %s', async (_, result, outcome) => {
     expect(await charge()).toMatchObject({ status: outcome, stripePaymentIntentId: id });
   }
   await check(outcome, id, outcome === 'completed' ? ['initiated', 'captured'] : ['initiated']);
+});
+
+it.each(['old failure during confirm', 'unexpected state without object'])(
+  'Stripe SDK over HTTP: %s',
+  async (scenario) => {
+    const calls: string[] = [];
+    const started = gate();
+
+    const server = createServer((req, res) => {
+      calls.push(req.method + ' ' + req.url);
+      res.setHeader('Content-Type', 'application/json');
+      if (req.method === 'GET') {
+        res.end(JSON.stringify({ id: intentId, object: 'payment_intent', status: 'succeeded' }));
+      } else if (scenario === 'old failure during confirm') {
+        started.resolve();
+        // Leave the response open until the SDK times out.
+      } else {
+        res.writeHead(400);
+        res.end(
+          JSON.stringify({
+            error: {
+              type: 'invalid_request_error',
+              code: 'payment_intent_unexpected_state',
+              message: 'Invalid state',
+            },
+          }),
+        );
+      }
+    });
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    try {
+      const address = server.address();
+      if (!address || typeof address === 'string') throw new Error('No TCP port');
+      const client = new Stripe('fixture_only', {
+        host: '127.0.0.1',
+        protocol: 'http',
+        port: address.port,
+        maxNetworkRetries: 0,
+        timeout: 500,
+      });
+      const { repo, order, charge, check, service } = fixture(client);
+      const payment = await repo.create({
+        ...order,
+        stripePaymentIntentId: intentId,
+        updatedAt: new Date(0),
+      });
+      const request = charge();
+      if (scenario === 'old failure during confirm') {
+        await started.promise;
+        const payload = JSON.stringify({
+          type: 'payment_intent.payment_failed',
+          data: {
+            object: {
+              id: intentId,
+              status: 'requires_payment_method',
+              metadata: { paymentId: payment.id },
+            },
+          },
+        });
+        const signature = client.webhooks.generateTestHeaderString({
+          payload,
+          secret: 'test_only',
+        });
+        const event = service.constructWebhookEvent(payload, signature);
+        const rejected = await service.handleStripeEvent(event).catch((err: unknown) => err);
+
+        const result = await request;
+        expect(result.status).toBe('completed');
+        expect(rejected).toMatchObject({ status: 503 });
+      } else {
+        expect((await request).status).toBe('completed');
+      }
+      expect((await charge()).status).toBe('completed');
+      expect(calls).toEqual([
+        'POST /v1/payment_intents/pi_test/confirm',
+        'GET /v1/payment_intents/pi_test',
+      ]);
+      await check('completed', intentId, ['captured']);
+    } finally {
+      server.closeAllConnections();
+      server.close();
+    }
+  },
+);
+
+function gate() {
+  let resolve!: () => void;
+  const promise = new Promise<void>((done) => {
+    resolve = done;
+  });
+  return { promise, resolve };
+}
+
+it.each(['payment_failed', 'canceled'] as const)(
+  'retries %s on read failure and settles a newer success',
+  async (kind) => {
+    const { repo, order, retrieve, notice, check } = fixture();
+    const payment = await repo.create({ ...order, updatedAt: new Date(0) });
+    retrieve
+      .mockRejectedValueOnce(new Error('offline'))
+      .mockResolvedValueOnce(processing)
+      .mockResolvedValueOnce({ id: intentId, status: 'succeeded' });
+    await expect(notice(payment.id, kind)).rejects.toMatchObject({ status: 503 });
+    await check('pending', null, []);
+    await notice(payment.id, kind);
+    await check('pending', intentId, []);
+    await notice(payment.id, kind);
+    await check('completed', intentId, ['captured']);
+  },
+);
+
+it('checks failed payments without creating or confirming another intent', async () => {
+  const { repo, order, retrieve, create, confirm, charge, check } = fixture();
+  await repo.create({ ...order, status: 'failed', stripePaymentIntentId: intentId });
+  retrieve.mockResolvedValue({ id: intentId, status: 'succeeded' });
+  expect((await charge()).status).toBe('completed');
+  expect(create).not.toHaveBeenCalled();
+  expect(confirm).not.toHaveBeenCalled();
+  await check('completed', intentId, ['captured']);
+});
+
+it('rejects an expired card without an intent but keeps a connection failure pending', async () => {
+  const { create, charge, check } = fixture();
+  create
+    .mockRejectedValueOnce(new Error('expired_card'))
+    .mockRejectedValueOnce(
+      new Stripe.errors.StripeCardError({ type: 'card_error', code: 'expired_card' }),
+    );
+  expect((await charge()).status).toBe('pending');
+  await expect(charge()).rejects.toMatchObject({ response: { error: { code: 'PAYMENT_FAILED' } } });
+  await check('failed', null, ['initiated']);
+});
+
+it.each(['notice', 'decline'] as const)(
+  'discards an old %s read if another Pay starts before the write',
+  async (source) => {
+    const { repo, order, retrieve, confirm, charge, notice, check } = fixture();
+    const payment = await repo.create({
+      ...order,
+      stripePaymentIntentId: intentId,
+      updatedAt: new Date(0),
+    });
+    const reading = gate();
+    const release = gate();
+    retrieve.mockImplementationOnce(async () => {
+      reading.resolve();
+      await release.promise;
+      return { id: intentId, status: 'requires_payment_method' };
+    });
+    if (source === 'decline') confirm.mockRejectedValueOnce(unexpected('requires_payment_method'));
+    confirm.mockResolvedValueOnce(processing);
+    const old = source === 'notice' ? notice(payment.id, 'payment_failed') : charge();
+    await reading.promise;
+    expect((await charge()).status).toBe('pending');
+    release.resolve();
+    if (source === 'notice') await expect(old).rejects.toMatchObject({ status: 503 });
+    else await expect(old).resolves.toMatchObject({ status: 'pending' });
+    await check('pending', intentId, []);
+    await notice(payment.id, 'succeeded');
+    await check('completed', intentId, ['captured']);
+  },
+);
+
+it('preserves the newer marker when an older processing response arrives', async () => {
+  const { repo, order, confirm, charge, check, notice } = fixture();
+  const payment = await repo.create({ ...order, stripePaymentIntentId: intentId });
+  const sent = gate();
+  const release = gate();
+  confirm
+    .mockImplementationOnce(async () => {
+      sent.resolve();
+      await release.promise;
+      return processing;
+    })
+    .mockResolvedValueOnce(processing);
+  const old = charge();
+  await sent.promise;
+  const newer = await charge();
+  release.resolve();
+  expect(await old).toEqual(newer);
+  await expect(notice(payment.id, 'canceled')).rejects.toMatchObject({ status: 503 });
+  await check('pending', intentId, []);
+});
+
+it('keeps a timed out confirmation pending across a negative read until success', async () => {
+  const { repo, order, confirm, charge, check, notice, retrieve } = fixture();
+  const payment = await repo.create({ ...order, stripePaymentIntentId: intentId });
+  confirm.mockRejectedValue(new Error('timeout'));
+  expect((await charge()).status).toBe('pending');
+  expect(retrieve).toHaveBeenCalledWith(intentId);
+  await expect(notice(payment.id, 'payment_failed')).rejects.toMatchObject({ status: 503 });
+  await check('pending', intentId, []);
+  await notice(payment.id, 'succeeded');
+  await check('completed', intentId, ['captured']);
+});
+
+it('uses the current intent over an attached failure and tolerates a failed lookup', async () => {
+  const { repo, order, confirm, charge, check, retrieve } = fixture();
+  await repo.create({ ...order, stripePaymentIntentId: intentId });
+  confirm.mockRejectedValue(unexpected('requires_payment_method'));
+  retrieve
+    .mockRejectedValueOnce(new Error('offline'))
+    .mockResolvedValueOnce({ id: intentId, status: 'succeeded' });
+  expect((await charge()).status).toBe('pending');
+  await check('pending', intentId, []);
+  expect((await charge()).status).toBe('completed');
+  await check('completed', intentId, ['captured']);
+});
+
+it.each(['processing', 'requires_payment_method', 'succeeded'])(
+  'returns the winner when a %s reply follows a success notice',
+  async (status) => {
+    const { repo, order, charge, check, confirm, notice } = fixture();
+    const payment = await repo.create({ ...order, stripePaymentIntentId: intentId });
+    const sent = gate();
+    const release = gate();
+    confirm.mockImplementationOnce(async () => {
+      sent.resolve();
+      await release.promise;
+      return { id: intentId, status };
+    });
+    const attempt = charge();
+    await sent.promise;
+    await notice(payment.id, 'succeeded');
+    release.resolve();
+    expect((await attempt).status).toBe('completed');
+    await check('completed', intentId, ['captured']);
+  },
+);
+
+it('allocates distinct millisecond markers even when the database clock is behind', async () => {
+  const { repo, order } = fixture();
+  const payment = await repo.create({ ...order, updatedAt: new Date(Date.now() + 60000) });
+  const first = await repo.beginAttempt(payment);
+  const second = await repo.beginAttempt(payment);
+  expect(first?.updatedAt.getTime()).toBe(payment.updatedAt.getTime() + 1);
+  expect(second?.updatedAt.getTime()).toBe(payment.updatedAt.getTime() + 2);
+});
+
+it('does not send a confirm when a failure won after Pay read pending', async () => {
+  const { repo, order, confirm, charge, notice, check } = fixture();
+  const payment = await repo.create({
+    ...order,
+    stripePaymentIntentId: intentId,
+    updatedAt: new Date(0),
+  });
+  const begin = repo.beginAttempt.bind(repo);
+  vi.spyOn(repo, 'beginAttempt').mockImplementationOnce(async (row) => {
+    await notice(payment.id, 'payment_failed');
+    return begin(row);
+  });
+  expect((await charge()).status).toBe('failed');
+  expect(confirm).not.toHaveBeenCalled();
+  await check('failed', intentId, ['failed']);
 });
