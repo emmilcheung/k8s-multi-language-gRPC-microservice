@@ -260,14 +260,18 @@ func (s *scanService) useHeldPass(
 		return outcome, nil
 	}
 
+	result, auditResult := ScanResultAlreadyUsed, repository.ScanResultAlreadyUsed
+	if consumedCred.Status == repository.CredentialStatusRevoked {
+		result, auditResult = ScanResultRevoked, repository.ScanResultDenied
+	}
 	outcome := &ScanOutcome{
-		Result:       ScanResultAlreadyUsed,
+		Result:       result,
 		CredentialID: consumedCred.ID,
 		EventID:      consumedCred.EventID,
 		Status:       consumedCred.Status,
 	}
 	observeScanByMode(true, outcome.Result)
-	_ = s.recordManualScan(ctx, consumedCred.ID, consumedCred.EventID, scannerUserID, deviceID, gateID, repository.ScanResultAlreadyUsed)
+	_ = s.recordManualScan(ctx, consumedCred.ID, consumedCred.EventID, scannerUserID, deviceID, gateID, auditResult)
 	return outcome, nil
 }
 
@@ -444,15 +448,18 @@ func (s *scanService) evaluate(
 		return outcome, nil
 	}
 
-	// Another request likely consumed first.
+	result, auditResult := ScanResultAlreadyUsed, repository.ScanResultAlreadyUsed
+	if consumedCred.Status == repository.CredentialStatusRevoked {
+		result, auditResult = ScanResultRevoked, repository.ScanResultDenied
+	}
 	outcome := &ScanOutcome{
-		Result:       ScanResultAlreadyUsed,
+		Result:       result,
 		CredentialID: consumedCred.ID,
 		EventID:      consumedCred.EventID,
 		Status:       consumedCred.Status,
 	}
 	observeScanByMode(consume, outcome.Result)
-	_ = s.recordScan(ctx, claims, scannerUserID, deviceID, gateID, token, repository.ScanResultAlreadyUsed)
+	_ = s.recordScan(ctx, claims, scannerUserID, deviceID, gateID, token, auditResult)
 	s.log.Info("attendance scan result",
 		zap.String("result", string(outcome.Result)),
 		zap.String("credentialId", outcome.CredentialID),
