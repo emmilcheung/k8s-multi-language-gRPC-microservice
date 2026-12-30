@@ -202,6 +202,20 @@ describe("a late answer in one tab while another starts a newer purchase", () =>
   });
 });
 
+describe("a repeat sent near the end of the time a purchase is kept", () => {
+  it("is still remembered after it, so its saved order is not made again", async () => {
+    await answer(await (await tab()).press(), "a refusal");
+    await passes(20 * 60_000 - 1_000);
+    const repeated = await (await tab()).press("1", Date.now());
+    const { key } = repeated.request!;
+    await answer(repeated, "no answer although it saved");
+    await passes(2_000);
+
+    expect(await buyAgain()).toEqual({ orderId: "order-1", key });
+    expect(orders.size).toBe(1);
+  });
+});
+
 /** What became of one request: whether order-service saved it, and what came back. */
 const replies = {
   "the order": { saves: true, reply: (key: string) => save(key) },

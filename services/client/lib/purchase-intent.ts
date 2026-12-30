@@ -8,8 +8,8 @@
  * Each request has its own, named after its account, its purchase's key and
  * itself, and what a purchase has come to is worked out from the records of its
  * requests. Only the tab that sent a request writes or removes its record, until
- * it expires, so however tabs are timed, one cannot overwrite what another
- * knows. A buyer who moves on only marks records, in names of their own.
+ * its purchase expires, so however tabs are timed, one cannot overwrite what
+ * another knows. A buyer who moves on only marks records, in names of their own.
  */
 import { z } from "zod";
 import type { PlaceOrderState } from "@/app/actions/orders";
@@ -55,7 +55,10 @@ export type PlaceOrder = (prev: PlaceOrderState, formData: FormData) => Promise<
 
 /** A request without an answer may still make its order for this long. */
 const IN_FLIGHT_MS = 60_000;
-/** Orders and the reservations behind them have expired by now. */
+/**
+ * This long after its latest request, any order a purchase made has expired, and
+ * so has the reservation behind it.
+ */
 const KEPT_MS = 20 * 60_000;
 /** Far longer than one tab's write takes to reach another. */
 const CLAIM_MS = 5_000;
@@ -96,7 +99,7 @@ export function subscribePurchases(listener: () => void): () => void {
 }
 
 /** How long until a purchase is forgotten. */
-export const expiresIn = ({ startedAt }: { startedAt: number }) => startedAt + KEPT_MS - Date.now();
+export const expiresIn = ({ sentAt }: { sentAt: number }) => sentAt + KEPT_MS - Date.now();
 
 function names(prefix: string): string[] {
   const found = new Set(unstored.keys());
@@ -164,12 +167,11 @@ function outcomeOf(requests: Sent[]): Purchase {
 function purchasesIn(slot: string): Purchase[] {
   const byKey = new Map<string, Sent[]>();
   for (const [, request] of requestsIn(slot)) {
-    if (expiresIn(request) <= 0) continue;
     byKey.set(request.key, [...(byKey.get(request.key) ?? []), request]);
   }
-  return Array.from(byKey.values(), outcomeOf).sort(
-    (a, b) => b.startedAt - a.startedAt || a.key.localeCompare(b.key)
-  );
+  return Array.from(byKey.values(), outcomeOf)
+    .filter((purchase) => expiresIn(purchase) > 0)
+    .sort((a, b) => b.startedAt - a.startedAt || a.key.localeCompare(b.key));
 }
 
 /** The stored text of the purchase this page may show: a stable snapshot for React. */
@@ -203,13 +205,15 @@ function write(name: string, value: Sent | true | null) {
   refreshPurchases();
 }
 
-/** Expired records are read by nobody, so any tab may clear them away. */
+/** An expired purchase is read by nobody, so any tab may clear its records away. */
 function clearExpired(slot: string) {
-  const expired = names(`${slot}:`).filter((name) => {
+  const kept = names(`${slot}:`).flatMap((name) => {
     const request = readRequest(name.replace(DISMISSED, ""));
-    return request !== null && expiresIn(request) <= 0;
+    return request ? [{ name, request }] : [];
   });
-  expired.forEach((name) => write(name, null));
+  // One recent request keeps every record of its purchase, an order id included.
+  const alive = new Set(kept.flatMap((k) => (expiresIn(k.request) > 0 ? [k.request.key] : [])));
+  kept.filter((k) => !alive.has(k.request.key)).forEach((k) => write(k.name, null));
 }
 
 /**
