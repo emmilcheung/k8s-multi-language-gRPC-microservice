@@ -16,6 +16,7 @@ const balances = { status: "ACTIVE", sections: [
 ] };
 vi.mock("urql", () => ({ useQuery: () => [{ data: reply.value === null ? { seatingPlan: balances } : reply.value === "null" ? null : reply.value === "waiting" ? undefined : reply.value }, refresh] }));
 vi.mock("@/app/actions/orders", () => ({
+  purchaseBuyer: async () => "buyer-1",
   createAutoAssignSeatedOrder: (...args: unknown[]) => order(...args),
 }));
 const plan = { id: "p", maxSeatsPerOrder: 5, sections: [

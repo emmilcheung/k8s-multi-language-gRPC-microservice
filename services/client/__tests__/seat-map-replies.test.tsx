@@ -8,7 +8,7 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { SeatMapClient } from "@/components/seat-map-client";
 
 const manual = vi.hoisted(() => vi.fn());
-vi.mock("@/app/actions/orders", () => ({ createManualSeatedOrder: manual, createAutoAssignSeatedOrder: vi.fn() }));
+vi.mock("@/app/actions/orders", () => ({ purchaseBuyer: async () => "buyer-1", createManualSeatedOrder: manual, createAutoAssignSeatedOrder: vi.fn() }));
 
 type Kind = "availability" | "hold" | "release";
 type Call = { kind: Kind; seatIds: string[]; reply: (body: object) => void; done: boolean };
