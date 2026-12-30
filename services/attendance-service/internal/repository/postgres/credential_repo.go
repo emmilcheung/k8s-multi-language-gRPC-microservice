@@ -68,7 +68,9 @@ func (r *CredentialRepo) FindByTicketID(ctx context.Context, ticketID string) (*
 	return cred, nil
 }
 
-// FindByTicketAndBuyer returns the most recently issued credential for a ticket owned by buyerUserID.
+// FindByTicketAndBuyer returns the most recently issued credential for a ticket
+// owned by buyerUserID. A revoked one is returned only if every one is revoked,
+// so a refunded order does not hide the buyer's pass from another order.
 func (r *CredentialRepo) FindByTicketAndBuyer(ctx context.Context, ticketID, buyerUserID string) (*repository.AdmissionCredential, error) {
 	const q = `
 		SELECT id, ticket_id, order_id, buyer_user_id, event_id, token_version, token_id, qr_token, issuance_key,
@@ -77,7 +79,7 @@ func (r *CredentialRepo) FindByTicketAndBuyer(ctx context.Context, ticketID, buy
 		       created_at, updated_at
 		FROM admission_credentials
 		WHERE ticket_id = $1 AND buyer_user_id = $2
-		ORDER BY issued_at DESC
+		ORDER BY status = 'REVOKED', issued_at DESC
 		LIMIT 1`
 
 	row := r.db.QueryRow(ctx, q, ticketID, buyerUserID)
