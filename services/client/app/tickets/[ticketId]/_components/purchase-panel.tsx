@@ -16,7 +16,8 @@ import type { EventTicket } from "@/lib/types";
 interface PurchasePanelProps {
   ticket: EventTicket;
   isSeated: boolean;
-  zoned?: boolean;
+  /** Null when the plan could not be read: nobody knows what kind of page follows. */
+  zoned?: boolean | null;
   paused?: boolean;
   gaMaxQuantity: number;
   purchaseGate: {
@@ -65,7 +66,7 @@ export function PurchasePanel({
       return (
         <Link href={`/tickets/${ticket.id}/seats`} className="w-full">
           <Button variant="primary" className="w-full">
-            {zoned ? "Choose a zone" : "Continue to seat map"}
+            {zoned === null ? "Choose your places" : zoned ? "Choose a zone" : "Continue to seat map"}
           </Button>
         </Link>
       );
@@ -112,9 +113,9 @@ export function PurchasePanel({
         <div className="flex flex-col gap-3.5 px-[18px] py-[18px]">
           {/* Ticket type badges */}
           <div className="flex flex-wrap gap-2">
-            <Badge tone="accent">{ticket.ticketType ?? "General"}</Badge>
+            {zoned !== null && <Badge tone="accent">{ticket.ticketType ?? "General"}</Badge>}
             {status && <Badge tone="neutral" dot>{status}</Badge>}
-            {isSeated && !zoned && (
+            {isSeated && zoned === false && (
               <Badge tone="accent">
                 <MapPin className="mr-1 h-3 w-3" />
                 Seated

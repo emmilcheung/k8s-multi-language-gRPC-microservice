@@ -165,6 +165,8 @@ export default async function TicketDetailPage({ params }: Props) {
   const basePrice = stored.price;
   let offer: ReturnType<typeof eventOffer> | null = null;
   let zones: z.infer<typeof zoneOverview>["sections"] | null = null;
+  // Whether the plan sells by zone. Null until the answer says.
+  let zoned: boolean | null = isSeated ? null : false;
   if (ownPlan) {
     try {
       const plan = await ownPlan;
@@ -173,7 +175,10 @@ export default async function TicketDetailPage({ params }: Props) {
       // A plan that is not for sale is that, whatever else is wrong with the answer.
       if (!overview.success && !read.paused) throw overview.error;
       offer = read;
-      if (overview.data?.assignmentMode === "AUTO" && overview.data.sections.some(s => s.type === "GA")) zones = overview.data.sections;
+      if (overview.success) {
+        zoned = overview.data.assignmentMode === "AUTO" && overview.data.sections.some(s => s.type === "GA");
+        if (zoned) zones = overview.data.sections;
+      }
     } catch {
       // The page then states neither price nor availability.
     }
@@ -280,12 +285,15 @@ export default async function TicketDetailPage({ params }: Props) {
                   {availabilityLabel}
                 </Badge>
               )}
-              <Badge
-                tone="neutral"
-                className="bg-black/40 text-white border-white/25"
-              >
-                {ticket.ticketType ?? "General Admission"}
-              </Badge>
+              {/* The stored type says seated also for a plan that sells by zone. */}
+              {zoned !== null && (
+                <Badge
+                  tone="neutral"
+                  className="bg-black/40 text-white border-white/25"
+                >
+                  {ticket.ticketType ?? "General Admission"}
+                </Badge>
+              )}
             </div>
 
             {/* Bottom-left text overlay */}
@@ -347,6 +355,21 @@ export default async function TicketDetailPage({ params }: Props) {
                   </div>
                 ))}
                 <Link href={`/tickets/${ticketId}/seats`} className={buttonVariants()}>Choose a zone</Link>
+              </CardContent>
+            </Card>
+          ) : zoned === null ? (
+            <Card>
+              <CardHeader>
+                <CardTitle className="text-base">Tickets</CardTitle>
+                <p className="text-xs text-mute mt-1">The details of this event’s places can’t be shown right now.</p>
+              </CardHeader>
+              <CardContent>
+                <Link
+                  href={`/tickets/${ticketId}/seats`}
+                  className={cn(buttonVariants({ variant: "default", size: "sm" }), "w-full")}
+                >
+                  Choose your places
+                </Link>
               </CardContent>
             </Card>
           ) : isSeated ? (
@@ -449,7 +472,7 @@ export default async function TicketDetailPage({ params }: Props) {
           <PurchasePanel
             ticket={ticket}
             isSeated={isSeated}
-            zoned={!!zones}
+            zoned={zoned}
             paused={paused}
             gaMaxQuantity={gaMaxQuantity}
             purchaseGate={purchaseGate}
