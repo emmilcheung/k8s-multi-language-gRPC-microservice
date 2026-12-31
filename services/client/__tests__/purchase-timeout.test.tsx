@@ -613,6 +613,42 @@ describe("a second tab showing the same purchase", () => {
   });
 });
 
+describe("an order the page says was placed", () => {
+  it("does not hold back the next purchase in that tab", async () => {
+    const openedAt = Date.now();
+    const { PurchaseRecovery } = await import("@/components/purchase-recovery");
+    const { buy } = await import("@/lib/purchase-intent");
+    const request = {
+      key: "a",
+      buyer: "buyer-1",
+      kind: "ga",
+      fields: [["quantity", "1"]],
+      startedAt: openedAt,
+      sentAt: openedAt,
+    };
+    window.localStorage.setItem("purchase:t:buyer-1:a:1", JSON.stringify(request));
+    render(<PurchaseRecovery ticketId="t" />);
+    await waitFor(() => expect(notice()).toBeInTheDocument());
+
+    // Another tab's repeat gets the order.
+    await passes(1_000);
+    const made = { ...request, sentAt: Date.now(), answeredAt: Date.now(), orderId: "order-placed" };
+    window.localStorage.setItem("purchase:t:buyer-1:a:2", JSON.stringify(made));
+    fireEvent(window, new StorageEvent("storage"));
+    await screen.findByText(/Your order was placed/);
+    await passes(6_000);
+
+    const form = new FormData();
+    form.set("quantity", "2");
+    const place = async () => ({ orderId: "order-2" });
+    const abandon = async () => ({ abandoned: true });
+    const identify = async () => "buyer-1";
+    await expect(
+      buy("t", { kind: "ga", place, abandon, identify }, form, openedAt)
+    ).resolves.toEqual({ orderId: "order-2" });
+  });
+});
+
 describe("a refusal that is answered", () => {
   it.each(["Purchase limit exceeded", "Ticket is sold out"])(
     "shows '%s' as before, and the next press can buy",

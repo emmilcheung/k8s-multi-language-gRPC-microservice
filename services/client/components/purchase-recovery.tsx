@@ -15,6 +15,7 @@ import { Button } from "@/components/ui/button";
 import {
   hasPurchases,
   isSending,
+  orderShown,
   refreshPurchases,
   sendPurchase,
   setAccount,
@@ -104,6 +105,12 @@ export function PurchaseRecovery({ ticketId }: { ticketId: string }) {
     return () => clearInterval(timer);
   }, [checking, ticketId, check]);
 
+  const placed =
+    purchase?.status === "ordered" && watched === key ? purchase.orderId : undefined;
+  useEffect(() => {
+    if (placed) orderShown(placed);
+  }, [placed]);
+
   const myOrders = (
     <Link href="/orders" className="font-semibold underline">
       My orders
@@ -143,11 +150,11 @@ export function PurchaseRecovery({ ticketId }: { ticketId: string }) {
         </Button>
       </>
     );
-  } else if (purchase?.status === "ordered" && watched === key) {
+  } else if (placed) {
     message = (
       <p>
         Your order was placed.{" "}
-        <Link href={`/orders/${purchase.orderId}`} className="font-semibold underline">
+        <Link href={`/orders/${placed}`} className="font-semibold underline">
           View order
         </Link>
       </p>
