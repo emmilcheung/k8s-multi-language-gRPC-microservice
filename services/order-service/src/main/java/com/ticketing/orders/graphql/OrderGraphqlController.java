@@ -58,7 +58,8 @@ public class OrderGraphqlController {
         CreateOrderRequest req = new CreateOrderRequest();
         req.setTicketId((String) input.get("ticketId"));
         req.setQuantity((Integer) input.getOrDefault("quantity", 1));
-        return orderService.createOrder(UUID.fromString(userId), req);
+        return orderService.createOrder(
+                UUID.fromString(userId), req, (String) input.get("idempotencyKey")).order();
     }
 
     @MutationMapping
@@ -102,7 +103,8 @@ public class OrderGraphqlController {
             req.setAttendees(attendees);
         }
         
-        return orderService.createSeatedOrder(UUID.fromString(userId), req);
+        return orderService.createSeatedOrder(
+                UUID.fromString(userId), req, (String) input.get("idempotencyKey")).order();
     }
 
     @SchemaMapping(typeName = "Order", field = "payment")

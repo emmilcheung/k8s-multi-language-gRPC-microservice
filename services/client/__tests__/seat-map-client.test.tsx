@@ -57,6 +57,7 @@ vi.mock("urql", async () => {
   };
 });
 vi.mock("@/app/actions/orders", () => ({
+  purchaseBuyer: async () => "buyer-1",
   createManualSeatedOrder: (...args: unknown[]) => manual(...args),
   createAutoAssignSeatedOrder: (...args: unknown[]) => auto(...args),
 }));
@@ -115,7 +116,9 @@ it("offers the same numbered map in automatic mode and submits only section and 
   fireEvent.change(screen.getByLabelText("Number of seats"), { target: { value: "2" } });
   fireEvent.click(screen.getByRole("button", { name: "Find Best Seats" }));
   await waitFor(() => expect(auto).toHaveBeenCalledOnce());
-  expect(Object.fromEntries(auto.mock.calls[0][3])).toEqual({ sectionId: "floor", quantity: "2" });
+  expect(Object.fromEntries(auto.mock.calls[0][3])).toEqual({
+    sectionId: "floor", quantity: "2", buyer: "buyer-1", idempotencyKey: expect.any(String),
+  });
 });
 
 it.each([true, false])("groups blank seats in numeric rows (mixed labels: %s)", async (mixed) => {

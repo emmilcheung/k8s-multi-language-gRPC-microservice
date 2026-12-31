@@ -171,7 +171,7 @@ func main() {
 	// Kafka consumer
 	consumer, err := appkafka.NewOrderConsumer(
 		cfg.KafkaBrokers, "attendance-service",
-		issuanceSvc,
+		issuanceSvc, credRepo.RefundOrder,
 		producer, log, kafkaSecurity,
 	)
 	if err != nil {

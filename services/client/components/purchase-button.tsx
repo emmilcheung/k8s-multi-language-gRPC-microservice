@@ -4,14 +4,14 @@
 // Supports an optional `maxQuantity` prop for GA tickets with quota; when > 1,
 // shows a quantity stepper so the buyer can purchase multiple units at once.
 
-import { useActionState, useId } from "react";
+import { useId } from "react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { cn } from "@/lib/utils";
 import { ShoppingCart, Loader2, AlertCircle } from "lucide-react";
 import { createOrder } from "@/app/actions/orders";
-import type { OrderState } from "@/app/actions/orders";
+import { usePurchase } from "@/components/use-purchase";
 
 interface PurchaseButtonProps {
   ticketId: string;
@@ -24,14 +24,12 @@ interface PurchaseButtonProps {
   compact?: boolean;
 }
 
-const initialState: OrderState = {};
-
 export function PurchaseButton({ ticketId, maxQuantity = 1, compact = false }: PurchaseButtonProps) {
   // The page renders this twice (side panel and mobile bar); ids must not clash.
   const quantityId = useId();
   const limitId = useId();
   const boundAction = createOrder.bind(null, ticketId);
-  const [state, formAction, pending] = useActionState(boundAction, initialState);
+  const [state, formAction, pending] = usePurchase(ticketId, "ga", boundAction);
 
   return (
     <form

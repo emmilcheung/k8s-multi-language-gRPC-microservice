@@ -3,8 +3,9 @@
 
 import { redirect } from "next/navigation";
 import { revalidatePath } from "next/cache";
+import { ApiError } from "@/lib/api-error";
 import { executeMutation } from "@/lib/graphql/execute";
-import { getValidAccessToken, isTokenLive } from "@/lib/server-utils";
+import { getValidAccessToken, isTokenLive, readCurrentUserIdFromToken } from "@/lib/server-utils";
 import { ACCESS_TOKEN_COOKIE } from "@/lib/session-cookies";
 import {
   CancelOrderDocument,
@@ -20,6 +21,22 @@ export interface OrderState {
   error?: string;
   success?: string;
 }
+
+/** What the page learns from one order request. At most one of the outcomes is set. */
+export interface PlaceOrderState {
+  /** The order was refused, in the words the service used. */
+  error?: string;
+  orderId?: string;
+  /** With `error`: the gateway refused, so this says nothing about an earlier request. */
+  blocked?: boolean;
+  /** No answer: the order may or may not exist. */
+  unanswered?: boolean;
+  /** The purchase being sent again belongs to another account. Nothing was sent. */
+  otherBuyer?: boolean;
+}
+
+/** Statuses the gateway answers with before a request reaches order-service. */
+const GATEWAY_REFUSALS = [401, 403, 429];
 
 function isRedirectError(error: unknown): error is Error & { digest?: string } {
   if (!(error instanceof Error)) return false;
@@ -42,11 +59,69 @@ async function requireSession(returnTo: string): Promise<string> {
   redirect(`/auth/signin?next=${encodeURIComponent(returnTo)}`);
 }
 
+/**
+ * The account a purchase is about to be made for. The page remembers it with
+ * the purchase, so that it is never sent again under another account.
+ */
+export async function purchaseBuyer(ticketId: string, seated: boolean): Promise<string> {
+  const cookie = await requireSession(`/tickets/${ticketId}${seated ? "/seats" : ""}`);
+  return buyerOf(cookie) ?? "";
+}
+
+/** The signed-in account, or null. Unlike purchaseBuyer it sends nobody to sign in. */
+export async function currentBuyer(): Promise<string | null> {
+  const token = await getValidAccessToken();
+  return token && isTokenLive(token) ? (readCurrentUserIdFromToken(token) ?? "") : null;
+}
+
+function buyerOf(cookie: string): string | null {
+  return readCurrentUserIdFromToken(cookie.slice(cookie.indexOf("=") + 1));
+}
+
+async function attempt(send: () => Promise<string>): Promise<PlaceOrderState> {
+  try {
+    return { orderId: await send() };
+  } catch (error) {
+    // Without a status the gateway never answered; 408 and 5xx do not say what became of the order.
+    if (!(error instanceof ApiError) || error.status === 408 || error.status >= 500) {
+      return { unanswered: true };
+    }
+    return GATEWAY_REFUSALS.includes(error.status)
+      ? { error: error.message, blocked: true }
+      : { error: error.message };
+  }
+}
+
+/**
+ * Sends one order. The form may carry the purchase's idempotency key and buyer:
+ * the key makes order-service answer a repeat with the order it already made.
+ */
+async function placeOrder(
+  cookie: string,
+  formData: FormData,
+  send: (idempotencyKey: string | undefined) => Promise<string>
+): Promise<PlaceOrderState> {
+  const buyer = formData.get("buyer");
+  if (buyer !== null && buyer !== (buyerOf(cookie) ?? "")) return { otherBuyer: true };
+  const key = String(formData.get("idempotencyKey") ?? "") || undefined;
+
+  let outcome = await attempt(() => send(key));
+  // An error can arrive although the order was saved (a lost commit reply, or the router
+  // losing order-service's answer). Asking once more with the same key finds that order.
+  if (key && outcome.error && !outcome.blocked) {
+    const again = await attempt(() => send(key));
+    if (again.orderId) outcome = again;
+    else if (again.unanswered || again.blocked) outcome = { unanswered: true };
+  }
+  if (outcome.orderId) revalidatePath("/orders");
+  return outcome;
+}
+
 export async function createOrder(
   ticketId: string,
-  _prev: OrderState,
+  _prev: PlaceOrderState,
   formData: FormData
-): Promise<OrderState> {
+): Promise<PlaceOrderState> {
   const quantityRaw = formData.get("quantity");
   const quantity = quantityRaw ? parseInt(String(quantityRaw), 10) : 1;
   if (isNaN(quantity) || quantity < 1) {
@@ -54,16 +129,12 @@ export async function createOrder(
   }
   const cookie = await requireSession(`/tickets/${ticketId}`);
 
-  try {
+  return placeOrder(cookie, formData, async (idempotencyKey) => {
     const data = await executeMutation(CreateOrderDocument, {
-      input: { ticketId, quantity },
+      input: { ticketId, quantity, idempotencyKey },
     }, { cookie });
-    revalidatePath("/orders");
-    redirect(`/orders/${data.createOrder.id}`);
-  } catch (error) {
-    if (isRedirectError(error)) throw error;
-    return { error: error instanceof Error ? error.message : "Failed to create order." };
-  }
+    return data.createOrder.id;
+  });
 }
 
 export async function cancelOrder(
@@ -88,7 +159,7 @@ export async function submitPayment(
   orderId: string,
   prev: OrderState,
   formData: FormData
-): Promise<OrderState> {
+): Promise<OrderState & { paymentStatus?: string }> {
   void prev;
   const paymentMethodId = String(formData.get("paymentMethodId") ?? "").trim();
   const savedPaymentMethodId = String(formData.get("savedPaymentMethodId") ?? "").trim();
@@ -103,9 +174,12 @@ export async function submitPayment(
     // Payments legitimately take longer than the 5s client default (PSP
     // round-trip); under load a tight timeout surfaces as "operation aborted due
     // to timeout" instead of the real charge result. Allow 20s for this op.
-    await executeMutation(CreatePaymentDocument, { input }, { timeoutMs: 20_000 });
+    const data = await executeMutation(CreatePaymentDocument, { input }, { timeoutMs: 20_000 });
     revalidatePath(`/orders/${orderId}`);
-    return {};
+    // A refusal can come back as a payment rather than as an error.
+    const paymentStatus = data.createPayment.status;
+    if (paymentStatus === "FAILED") return { error: "Payment failed." };
+    return { paymentStatus };
   } catch (error) {
     if (isRedirectError(error)) throw error;
     return { error: error instanceof Error ? error.message : "Payment failed." };
@@ -114,11 +188,7 @@ export async function submitPayment(
 
 // ─── Seated order actions ─────────────────────────────────────────────────────
 
-export interface SeatedOrderState {
-  error?: string;
-  /** Set when the order was created but a redirect is needed (client-side navigation). */
-  orderId?: string;
-}
+export type SeatedOrderState = PlaceOrderState;
 
 /**
  * Creates a seated order for manually-selected seats.
@@ -144,21 +214,18 @@ export async function createManualSeatedOrder(
   }
   const cookie = await requireSession(`/tickets/${ticketId}/seats`);
 
-  try {
+  return placeOrder(cookie, formData, async (idempotencyKey) => {
     const data = await executeMutation(CreateSeatedOrderDocument, {
       input: {
         ticketId,
         planId,
         seatIds,
         quantity: seatIds.length,
+        idempotencyKey,
       },
     }, { cookie });
-    revalidatePath("/orders");
-    redirect(`/orders/${data.createSeatedOrder.id}`);
-  } catch (error) {
-    if (isRedirectError(error)) throw error;
-    return { error: error instanceof Error ? error.message : "Failed to create seated order." };
-  }
+    return data.createSeatedOrder.id;
+  });
 }
 
 /**
@@ -179,16 +246,12 @@ export async function createAutoAssignSeatedOrder(
   if (isNaN(quantity) || quantity < 1) return { error: "Quantity must be at least 1." };
   const cookie = await requireSession(`/tickets/${ticketId}/seats`);
 
-  try {
+  return placeOrder(cookie, formData, async (idempotencyKey) => {
     const data = await executeMutation(CreateSeatedOrderDocument, {
-      input: { ticketId, planId, sectionId, quantity },
+      input: { ticketId, planId, sectionId, quantity, idempotencyKey },
     }, { cookie });
-    revalidatePath("/orders");
-    redirect(`/orders/${data.createSeatedOrder.id}`);
-  } catch (error) {
-    if (isRedirectError(error)) throw error;
-    return { error: error instanceof Error ? error.message : "Failed to create auto-assign order." };
-  }
+    return data.createSeatedOrder.id;
+  });
 }
 
 /** Why a pass was not sent, in the words the customer reads. */

@@ -18,6 +18,9 @@ var ErrNotFound = errors.New("repository: record not found")
 // record that already satisfies the requested uniqueness constraint.
 var ErrDuplicate = errors.New("repository: duplicate record")
 
+// ErrOrderRefunded prevents issuance, including its outbox event.
+var ErrOrderRefunded = errors.New("repository: order refunded")
+
 // CredentialStatus mirrors the database constraint enum.
 type CredentialStatus string
 
