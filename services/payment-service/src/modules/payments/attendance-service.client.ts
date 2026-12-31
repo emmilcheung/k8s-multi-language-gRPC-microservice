@@ -11,6 +11,59 @@ const passUsageSchema = z.object({
   passUsed: z.boolean(),
 });
 
+/**
+ * GETs a JSON body, giving up `timeoutMs` after the call starts.
+ *
+ * AbortSignal.timeout is not enough: with `redirect: 'error'`, garbage collection
+ * after the response headers can cut fetch off from the signal, and reading the
+ * body then has no limit. So the deadline is our own, and it cancels the body.
+ */
+async function fetchJsonWithin(
+  url: string,
+  headers: Record<string, string>,
+  timeoutMs: number,
+): Promise<unknown> {
+  const startedAt = performance.now();
+  const expired = () => new DOMException(`No answer within ${timeoutMs} ms`, 'TimeoutError');
+  const controller = new AbortController();
+  let body: ReadableStreamDefaultReader<Uint8Array> | undefined;
+  const cancelBody = () => void body?.cancel().catch(() => undefined);
+
+  const read = async (): Promise<unknown> => {
+    const response = await fetch(url, { headers, redirect: 'error', signal: controller.signal });
+    body = response.body?.getReader();
+    if (!response.ok) {
+      throw new Error(`Pass usage lookup returned status ${response.status}`);
+    }
+    const chunks: Uint8Array[] = [];
+    for (let part = await body?.read(); part && !part.done; part = await body?.read()) {
+      chunks.push(part.value);
+    }
+    return JSON.parse(new TextDecoder().decode(Buffer.concat(chunks))) as unknown;
+  };
+
+  let timer: NodeJS.Timeout | undefined;
+  const deadline = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => {
+      reject(expired());
+      controller.abort();
+      cancelBody();
+    }, timeoutMs);
+  });
+
+  try {
+    const answer = await Promise.race([read(), deadline]);
+    // A busy process can finish reading before the overdue timer gets to run.
+    if (performance.now() - startedAt >= timeoutMs) {
+      throw expired();
+    }
+    return answer;
+  } finally {
+    clearTimeout(timer);
+    cancelBody();
+  }
+}
+
 @Injectable()
 export class AttendanceServiceClient {
   constructor(
@@ -35,14 +88,13 @@ export class AttendanceServiceClient {
     }
 
     try {
-      const response = await fetch(
-        `${baseUrl}/internal/orders/${encodeURIComponent(orderId)}/pass-usage`,
-        { headers, redirect: 'error', signal: AbortSignal.timeout(timeoutMs) },
+      const usage = passUsageSchema.parse(
+        await fetchJsonWithin(
+          `${baseUrl}/internal/orders/${encodeURIComponent(orderId)}/pass-usage`,
+          headers,
+          timeoutMs,
+        ),
       );
-      if (!response.ok) {
-        throw new Error(`Pass usage lookup returned status ${response.status}`);
-      }
-      const usage = passUsageSchema.parse(await response.json());
       if (usage.orderId !== orderId) {
         throw new Error('Pass usage answer is about another order');
       }

@@ -2,6 +2,8 @@ import { ServiceUnavailableException } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { createServer, type IncomingHttpHeaders, type ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
+import { setFlagsFromString } from 'node:v8';
+import { runInNewContext } from 'node:vm';
 import { PinoLogger } from 'nestjs-pino';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { AttendanceServiceClient } from './attendance-service.client';
@@ -96,6 +98,62 @@ describe('AttendanceServiceClient.hasUsedPass', () => {
     const client = await clientFor(() => {});
 
     await expect(client.hasUsedPass(ORDER_ID, USER_ID)).rejects.toMatchObject(UNAVAILABLE);
+  });
+
+  // Garbage collection is what detached AbortSignal.timeout from the body.
+  it.each<[string, (res: ServerResponse) => void]>([
+    ['stalls', () => undefined],
+    [
+      'drips',
+      (res) => {
+        const drip = setInterval(() => res.write(' '), 20);
+        res.on('close', () => clearInterval(drip));
+      },
+    ],
+    [
+      'completes late',
+      (res) => {
+        const late = setTimeout(() => res.end(`"${ORDER_ID}","passUsed":false}`), 1_000);
+        res.on('close', () => clearTimeout(late));
+      },
+    ],
+  ])(
+    'hasUsedPass should give up at its limit when the body %s after garbage collection',
+    async (_, rest) => {
+      setFlagsFromString('--expose-gc');
+      const collectGarbage = runInNewContext('gc') as () => void;
+      let hungUp: () => void;
+      const connectionClosed = new Promise<void>((resolve) => (hungUp = resolve));
+      const client = await clientFor((res) => {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.write('{"orderId":');
+        res.on('close', () => hungUp());
+        rest(res);
+      });
+      const collecting = setInterval(collectGarbage, 20);
+
+      try {
+        await expect(client.hasUsedPass(ORDER_ID, USER_ID)).rejects.toMatchObject(UNAVAILABLE);
+        await connectionClosed;
+      } finally {
+        clearInterval(collecting);
+      }
+    },
+    3_000,
+  );
+
+  it('hasUsedPass should refuse an answer that is read after the limit', async () => {
+    const client = await clientFor(
+      reply(200, JSON.stringify({ orderId: ORDER_ID, passUsed: false })),
+    );
+    // The process is busy past the limit, so the overdue timer has not run yet.
+    const now = vi.spyOn(performance, 'now').mockReturnValueOnce(0).mockReturnValue(10_000);
+
+    try {
+      await expect(client.hasUsedPass(ORDER_ID, USER_ID)).rejects.toMatchObject(UNAVAILABLE);
+    } finally {
+      now.mockRestore();
+    }
   });
 
   it('hasUsedPass should fail when attendance-service is down', async () => {
