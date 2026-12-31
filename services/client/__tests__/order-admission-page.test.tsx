@@ -71,6 +71,32 @@ describe("Order admission entry point", () => {
     expect(container.querySelector("form")).toBeNull();
   });
 
+  it.each([
+    ["1", true],
+    [undefined, false],
+  ])("says that nothing new was ordered when led here with earlier=%s", async (earlier, said) => {
+    orderQueryMock.mockResolvedValue({
+      data: {
+        order: {
+          id: "order-3", userId: "buyer-1", status: "COMPLETE", quantity: 1,
+          expiresAt: "2026-01-01T00:00:00Z", createdAt: "2026-01-01T00:00:00Z",
+          ticket: { id: "ticket-1", title: "Show", price: "10.00" },
+        },
+        currentUser: { id: "buyer-1", paymentMethods: [] },
+      },
+    });
+
+    const { default: OrderDetailPage } = await import("@/app/orders/[orderId]/page");
+    const { container } = render(
+      await OrderDetailPage({
+        params: Promise.resolve({ orderId: "order-3" }),
+        searchParams: Promise.resolve({ earlier }),
+      })
+    );
+
+    expect(container.textContent?.includes("Your new selection was not ordered")).toBe(said);
+  });
+
   it("shows admission pass link for completed orders", async () => {
     orderQueryMock.mockResolvedValue({
       data: {

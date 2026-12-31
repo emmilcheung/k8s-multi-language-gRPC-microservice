@@ -34,6 +34,7 @@ vi.mock("@/lib/graphql-client", () => ({
 }));
 
 import {
+  abandonPurchase,
   createAutoAssignSeatedOrder,
   createManualSeatedOrder,
   createOrder,
@@ -137,5 +138,34 @@ describe.each(actions)("%s session", (_name, returnTo, act) => {
       new Response(null, { headers: { "set-cookie": `token=${fresh}; Path=/; HttpOnly` } }),
     );
     await expectOrderSentWith(fresh);
+  });
+});
+
+describe("abandonPurchase", () => {
+  const mutation = vi.fn();
+  const abandon = (buyer: string) => abandonPurchase("t1", false, "key-of-an-earlier-one", buyer);
+
+  beforeEach(() => {
+    const exp = Math.floor(Date.now() / 1000) + 600;
+    const claims = Buffer.from(JSON.stringify({ exp, sub: "buyer-1" })).toString("base64url");
+    jar.set("token", `h.${claims}.s`);
+    createGraphQLClientMock.mockReturnValue({ mutation: () => ({ toPromise: mutation }) });
+  });
+
+  it.each([
+    ["the order the key made", { data: { abandonPurchase: { orderId: "o1" } } }, { orderId: "o1" }],
+    ["that no order can be made", { data: { abandonPurchase: { orderId: null } } }, { abandoned: true }],
+    ["nothing when the service gives no answer", { error: new Error("timeout") }, {}],
+  ])("tells the page %s", async (_case, reply, told) => {
+    mutation.mockResolvedValue(reply);
+
+    expect(await abandon("buyer-1")).toEqual(told);
+  });
+
+  it("asks nothing for another account's purchase", async () => {
+    mutation.mockClear();
+
+    expect(await abandon("buyer-2")).toEqual({ otherBuyer: true });
+    expect(mutation).not.toHaveBeenCalled();
   });
 });

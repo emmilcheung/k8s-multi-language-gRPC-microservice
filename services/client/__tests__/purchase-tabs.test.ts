@@ -24,7 +24,22 @@ interface Request {
 
 /** What order-service keeps. */
 const orders = new Map<string, string>();
+/** Keys order-service will never make an order under. */
+const abandoned = new Set<string>();
+/** The keys asked to be given up, in order. */
+let askedToAbandon: string[] = [];
+/** Stands in for order-service's answer while a test sets it. */
+let abandonment: (() => Promise<object>) | undefined;
+const abandon = async (key: string) => {
+  askedToAbandon.push(key);
+  if (abandonment) return abandonment();
+  const orderId = orders.get(key);
+  if (orderId) return { orderId };
+  abandoned.add(key);
+  return { abandoned: true };
+};
 const save = (key: string): PlaceOrderState => {
+  if (abandoned.has(key)) return { error: "Given up" };
   if (!orders.has(key)) orders.set(key, `order-${orders.size + 1}`);
   return { orderId: orders.get(key)! };
 };
@@ -74,7 +89,9 @@ async function tab(buyer = "buyer-1") {
       const form = new FormData();
       form.set("quantity", quantity);
       const identify = async () => buyer;
-      return untilSent(() => page.buy("t", { kind: "ga", place, identify }, form, openedAt));
+      return untilSent(() =>
+        page.buy("t", { kind: "ga", place, abandon, identify }, form, openedAt)
+      );
     },
     /** What the page's background check does. */
     check() {
@@ -155,6 +172,9 @@ beforeEach(() => {
   vi.useFakeTimers({ toFake: ["Date"] });
   vi.stubGlobal("indexedDB", fakeIndexedDB());
   orders.clear();
+  abandoned.clear();
+  abandonment = undefined;
+  askedToAbandon = [];
   requests = [];
   localStorage.clear();
 });
@@ -349,7 +369,7 @@ const who = (step: Step) => step.name.split(/ (?=gets|presses|starts)/)[0];
 /** The request records, and the marks of those a buyer has moved on from. */
 const stored = () =>
   [...snapshot()]
-    .filter(([name]) => !name.endsWith(":dismissed"))
+    .filter(([name]) => !/:(dismissed|abandoned)$/.test(name))
     .map(([name, value]) => ({
       ...(JSON.parse(value) as { key: string; orderId?: string }),
       dismissed: localStorage.getItem(`${name}:dismissed`) !== null,
@@ -367,7 +387,11 @@ async function runPair(world: string, one: string, two: string, stale: boolean) 
   const context = `${one}, then ${two}${stale ? " from what it read before" : ""}`;
 
   const before = snapshot();
+  askedToAbandon = [];
+  const sentAtStart = requests.length;
   const firstWrote = await paused(before, first.run);
+  const firstGaveUp = askedToAbandon;
+  askedToAbandon = [];
   const sentBefore = requests.length;
   let unresolved = false;
   const secondWrote = await paused(stale ? before : snapshot(), async () => {
@@ -375,22 +399,30 @@ async function runPair(world: string, one: string, two: string, stale: boolean) 
     await second.run();
   });
 
-  // Neither step wrote or removed anything but what belonged to its own purchase.
+  // Neither step wrote or removed anything but what belonged to its own purchase,
+  // or to an earlier one it gave up.
   const isExpired = (name: string) => expired.some((key) => name.includes(`:${key}:`));
-  for (const [step, wrote] of [[first, firstWrote], [second, secondWrote]] as const) {
+  for (const [step, wrote, gaveUp] of [
+    [first, firstWrote, firstGaveUp],
+    [second, secondWrote, askedToAbandon],
+  ] as const) {
+    const own = [...step.keys(), ...gaveUp];
     for (const name of wrote.filter((name) => !isExpired(name))) {
-      expect(step.keys().some((key) => key && name.includes(`:${key}:`)), context).toBe(true);
+      expect(own.some((key) => key && name.includes(`:${key}:`)), context).toBe(true);
     }
   }
+  // Two tabs may set the same mark, but never write the same record.
+  const isMark = (name: string) => /:(dismissed|abandoned)$/.test(name);
   const both = firstWrote.filter((name) => secondWrote.includes(name));
-  expect(both.filter((name) => !isExpired(name)), context).toEqual([]);
+  expect(both.filter((name) => !isExpired(name) && !isMark(name)), context).toEqual([]);
 
   // A press that read an unresolved purchase asked for nothing new.
   if (unresolved && two.includes("presses")) expect(requests.length, context).toBe(sentBefore);
 
-  // Two presses at the same instant send one request between them.
+  // Two presses at the same instant send at most one request between them: none
+  // from the one that was taken to an earlier order instead.
   if (stale && one.includes("presses") && two.includes("presses")) {
-    expect(requests.length, context).toBe(sentBefore);
+    expect(requests.length - sentAtStart, context).toBeLessThanOrEqual(1);
   }
 
   const told = [one, two].some((name) => name.endsWith("gets the order"));
@@ -559,5 +591,126 @@ describe.each([
     await (await tab()).press("2", Date.now());
 
     expect(requests).toHaveLength(2);
+  });
+});
+
+describe("giving up an earlier purchase", () => {
+  /** A purchase the buyer was told of as refused, whether or not it was saved. */
+  async function refused(saved: boolean) {
+    const reply = saved ? "an error although it saved" : "a refusal";
+    await answer(await (await tab()).press("1"), reply);
+    await passes(6_000);
+    return requests[0].key;
+  }
+  const changed = async () => (await tab()).press("2", Date.now());
+
+  it("sends the new selection once the earlier key is given up", async () => {
+    const key = await refused(false);
+
+    const next = await changed();
+
+    expect(askedToAbandon.at(-1)).toBe(key);
+    expect(abandoned.has(key)).toBe(true);
+    expect(next.request!.key).not.toBe(key);
+  });
+
+  it.each([
+    ["no answer comes", async () => ({})],
+    ["the request fails", () => Promise.reject(new Error("offline"))],
+  ])("sends nothing when %s, and asks again at the next press", async (_case, lost) => {
+    const key = await refused(true);
+    abandonment = lost;
+
+    const blocked = await changed();
+    expect(blocked.request).toBeUndefined();
+    expect(blocked.outcome?.error).toMatch(/nothing new was ordered/);
+
+    // Back to the first selection: its key is not sent again, but asked about.
+    abandonment = undefined;
+    const again = await (await tab()).press("1", Date.now());
+    expect(again.outcome).toEqual({ orderId: "order-1", earlier: true });
+    expect(requests).toHaveLength(1);
+    expect(askedToAbandon.at(-1)).toBe(key);
+  });
+
+  it("gives up the key that Start a new order set aside", async () => {
+    await answer(await (await tab()).press(), "no answer");
+    await passes(61_000);
+    await answer(await (await tab()).check(), "a refusal");
+    const page = await tab();
+    await page.startOver();
+
+    await page.press();
+
+    expect(abandoned.has(requests[0].key)).toBe(true);
+    expect(requests.at(-1)!.key).not.toBe(requests[0].key);
+  });
+
+  it("gives up an expired purchase before buying again, and only once", async () => {
+    await answer(await (await tab()).press(), "no answer");
+    await passes(20 * 60_000 + 1);
+
+    await answer(await (await tab()).press("2", Date.now()), "the order");
+    await passes(6_000);
+    await answer(await (await tab()).press("2", Date.now()), "the order");
+
+    expect(askedToAbandon.filter((key) => key === requests[0].key)).toHaveLength(1);
+    expect(orders.size).toBe(2);
+  });
+
+  it("asks nothing about a purchase whose order the buyer knows", async () => {
+    await answer(await (await tab()).press(), "the order");
+    await passes(6_000);
+    askedToAbandon = [];
+
+    await answer(await changed(), "the order");
+
+    expect(askedToAbandon).toEqual([]);
+    expect(orders.size).toBe(2);
+  });
+
+  it("removes a purchase's records a day after it expired", async () => {
+    await refused(false);
+    await (await changed()).request!.reply({ unanswered: true });
+    const [first] = requests;
+    const left = () => Object.keys(localStorage).filter((name) => name.includes(first.key));
+
+    await passes(24 * 60 * 60_000);
+    await changed();
+    expect(left()).not.toEqual([]);
+
+    await passes(21 * 60_000);
+    await changed();
+    expect(left()).toEqual([]);
+  });
+
+  it("makes one order when the selection changes after errors hid a saved one", async () => {
+    await answer(await (await tab()).press("1"), "an error although it saved");
+    await passes(6_000);
+
+    const next = await (await tab()).press("2", Date.now());
+    if (next.request) await answer(next, "the order");
+
+    expect(orders.size).toBe(1);
+    expect(await next.done).toEqual({ orderId: "order-1", earlier: true });
+  });
+
+  it("keeps an order id when a repeat lands while expired records are cleared", async () => {
+    await answer(await (await tab()).press(), "the order");
+    const [[name, value]] = [...snapshot()];
+    await passes(20 * 60_000 + 1);
+    const { removeItem } = Storage.prototype;
+    // Sent just before the deadline, this repeat's record only now reaches the clearing tab.
+    const repeat = { ...JSON.parse(value), sentAt: Date.now() - 2, answeredAt: undefined };
+    delete repeat.orderId;
+    vi.spyOn(Storage.prototype, "removeItem").mockImplementationOnce(function (this: Storage, n) {
+      localStorage.setItem(`${name}-repeat`, JSON.stringify(repeat));
+      removeItem.call(this, n);
+    });
+
+    await (await tab()).press("2", Date.now());
+    localStorage.setItem(`${name}-repeat`, JSON.stringify(repeat));
+
+    expect(recordsOf(repeat.key).map((r) => r.orderId)).toContain("order-1");
   });
 });

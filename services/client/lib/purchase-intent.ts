@@ -10,9 +10,13 @@
  * requests. Only the tab that sent a request writes or removes its record, until
  * its purchase expires, so however tabs are timed, one cannot overwrite what
  * another knows. A buyer who moves on only marks records, in names of their own.
+ *
+ * Before a purchase goes out under a new key, every earlier key that may hide an
+ * order is given up at order-service, which answers with that order or makes
+ * sure that none can be made under the key any more.
  */
 import { z } from "zod";
-import type { PlaceOrderState } from "@/app/actions/orders";
+import type { AbandonState, PlaceOrderState } from "@/app/actions/orders";
 
 export type PurchaseKind = "ga" | "seats" | "auto";
 
@@ -52,6 +56,7 @@ export interface Purchase
 }
 
 export type PlaceOrder = (prev: PlaceOrderState, formData: FormData) => Promise<PlaceOrderState>;
+export type Abandon = (key: string, buyer: string) => Promise<AbandonState>;
 
 /** A request without an answer may still make its order for this long. */
 const IN_FLIGHT_MS = 60_000;
@@ -60,6 +65,12 @@ const IN_FLIGHT_MS = 60_000;
  * so has the reservation behind it.
  */
 const KEPT_MS = 20 * 60_000;
+/**
+ * How long records outlive their purchase. A repeat is only ever sent for a
+ * purchase that has not expired, so no tab can be renewing one as another removes
+ * its records.
+ */
+const REMOVE_AFTER_MS = 24 * 60 * 60_000;
 /** Far longer than one tab's write takes to reach another. */
 const CLAIM_MS = 5_000;
 /** How long another tab's record is given to arrive where nothing can be claimed. */
@@ -70,6 +81,8 @@ const ticketPrefix = (ticketId: string) => `purchase:${ticketId}:`;
 const slotOf = (ticketId: string, buyer: string) => ticketPrefix(ticketId) + buyer;
 /** Added to a record's name to mark that its buyer has moved on from it. */
 const DISMISSED = ":dismissed";
+/** The name of the mark that order-service has given up a key for good. */
+const abandonedMark = (slot: string, key: string) => `${slot}:${key}:abandoned`;
 /** Used when the browser refuses storage: the purchase then does not outlive the page. */
 const unstored = new Map<string, string>();
 const listeners = new Set<() => void>();
@@ -128,7 +141,10 @@ function requestsIn(slot: string): [string, Sent][] {
   const found = new Set(names(`${slot}:`));
   return [...found].flatMap((name): [string, Sent][] => {
     const request = readRequest(name);
-    const counts = request && (request.orderId || !found.has(name + DISMISSED));
+    const counts =
+      request &&
+      (request.orderId ||
+        !(found.has(name + DISMISSED) || found.has(abandonedMark(slot, request.key))));
     return counts ? [[name, request]] : [];
   });
 }
@@ -205,15 +221,80 @@ function write(name: string, value: Sent | true | null) {
   refreshPurchases();
 }
 
-/** An expired purchase is read by nobody, so any tab may clear its records away. */
+/** Removes all records of the purchases that expired long ago. */
 function clearExpired(slot: string) {
-  const kept = names(`${slot}:`).flatMap((name) => {
-    const request = readRequest(name.replace(DISMISSED, ""));
-    return request ? [{ name, request }] : [];
+  const byKey = new Map<string, string[]>();
+  for (const name of names(`${slot}:`)) {
+    const [key] = name.slice(slot.length + 1).split(":");
+    byKey.set(key, [...(byKey.get(key) ?? []), name]);
+  }
+  byKey.forEach((named) => {
+    const requests = named.flatMap((name) => readRequest(name.replace(DISMISSED, "")) ?? []);
+    // One recent request keeps every record of its purchase, an order id included.
+    // Records that cannot be read are left alone.
+    const old = (request: Sent) => expiresIn(request) <= -REMOVE_AFTER_MS;
+    if (requests.length > 0 && requests.every(old)) named.forEach((name) => write(name, null));
   });
-  // One recent request keeps every record of its purchase, an order id included.
-  const alive = new Set(kept.flatMap((k) => (expiresIn(k.request) > 0 ? [k.request.key] : [])));
-  kept.filter((k) => !alive.has(k.request.key)).forEach((k) => write(k.name, null));
+}
+
+/**
+ * The keys that may have made an order nobody was told of, or may still make one:
+ * those without a known order that order-service has not given up. Purchases the
+ * buyer has moved on from count, and so do expired ones.
+ */
+function unsettledKeys(slot: string): string[] {
+  const found = names(`${slot}:`);
+  const ordered = new Map<string, boolean>();
+  for (const name of found) {
+    const request = readRequest(name);
+    if (request) ordered.set(request.key, !!request.orderId || !!ordered.get(request.key));
+  }
+  return [...ordered]
+    .filter(([key, made]) => !made && !found.includes(abandonedMark(slot, key)))
+    .map(([key]) => key);
+}
+
+/**
+ * Gives up an earlier purchase. The result is null once it can never become an
+ * order, and otherwise what the press comes to instead of a new purchase.
+ */
+async function giveUp(
+  slot: string,
+  buyer: string,
+  key: string,
+  abandon: Abandon
+): Promise<PlaceOrderState | null> {
+  const records = names(`${slot}:${key}:`).flatMap((name): [string, Sent][] => {
+    const request = readRequest(name);
+    return request ? [[name, request]] : [];
+  });
+  // Set aside first: should the answer be lost, the key must not be sent again.
+  records.forEach(([name]) => write(name + DISMISSED, true));
+
+  let answer: AbandonState;
+  try {
+    answer = await abandon(key, buyer);
+  } catch (error) {
+    if (isRedirect(error)) return {};
+    answer = {};
+  }
+  if (answer.otherBuyer) {
+    setAccount(null);
+    return {};
+  }
+  if (answer.orderId) {
+    const latest = records.map(([, request]) => request).sort((a, b) => b.sentAt - a.sentAt)[0];
+    const made = { ...latest, orderId: answer.orderId, answeredAt: Date.now() };
+    write(`${slot}:${key}:${newKey()}`, made);
+    return { orderId: answer.orderId, earlier: true };
+  }
+  if (!answer.abandoned) {
+    return {
+      error: "We couldn’t check your earlier purchase, so nothing new was ordered. Please try again.",
+    };
+  }
+  write(abandonedMark(slot, key), true);
+  return null;
 }
 
 /**
@@ -416,6 +497,7 @@ interface Intent {
   kind: PurchaseKind;
   planId?: string;
   place: PlaceOrder;
+  abandon: Abandon;
   /** Resolves to the signed-in account. */
   identify: () => Promise<string>;
 }
@@ -426,7 +508,7 @@ interface Intent {
  */
 export async function buy(
   ticketId: string,
-  { kind, planId, place, identify }: Intent,
+  { kind, planId, place, abandon, identify }: Intent,
   formData: FormData,
   openedAt: number
 ): Promise<PlaceOrderState> {
@@ -457,11 +539,21 @@ export async function buy(
   // Where there is none, order-service treats it as a new attempt.
   const refused = same && earlier.status === "refused" ? earlier : undefined;
 
+  const seen = new Set(purchases.map((p) => p.key));
+  // Before claiming: a claim would run out while order-service is being asked.
+  for (const old of unsettledKeys(slot)) {
+    if (old === refused?.key) continue;
+    const instead = await giveUp(slot, buyer, old, abandon);
+    if (instead) return instead;
+    // A claim left by a purchase set aside earlier must not hold off this one. That
+    // of a purchase just read stays: another tab may have sent it again since.
+    if (!seen.has(old)) await unclaim(slot, old);
+  }
+
   const key = refused?.key ?? newKey();
   const claimed = await claim(slot, key, purchases);
   if (claimed === "taken") return {};
-  // Another tab may have started something while the claim was being made.
-  const seen = new Set(purchases.map((p) => p.key));
+  // Another tab may have started something since the purchases were read.
   if (purchasesIn(slot).some((p) => p.status === "checking" || !seen.has(p.key))) {
     await unclaim(slot, key);
     return {};

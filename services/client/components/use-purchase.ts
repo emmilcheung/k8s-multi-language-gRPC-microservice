@@ -2,7 +2,7 @@
 
 import { useActionState, useEffect, useMemo, useState, useSyncExternalStore } from "react";
 import { useRouter } from "next/navigation";
-import { purchaseBuyer, type PlaceOrderState } from "@/app/actions/orders";
+import { abandonPurchase, purchaseBuyer, type PlaceOrderState } from "@/app/actions/orders";
 import {
   buy,
   expiresIn,
@@ -47,11 +47,19 @@ export function usePurchase(
     async (_previous: PlaceOrderState, formData: FormData): Promise<PlaceOrderState> => {
       const outcome = await buy(
         ticketId,
-        { kind, planId, place, identify: () => purchaseBuyer(ticketId, kind !== "ga") },
+        {
+          kind,
+          planId,
+          place,
+          abandon: (key, buyer) => abandonPurchase(ticketId, kind !== "ga", key, buyer),
+          identify: () => purchaseBuyer(ticketId, kind !== "ga"),
+        },
         formData,
         openedAt
       );
-      if (outcome.orderId) router.push(`/orders/${outcome.orderId}`);
+      if (outcome.orderId) {
+        router.push(`/orders/${outcome.orderId}${outcome.earlier ? "?earlier=1" : ""}`);
+      }
       return outcome.error ? { error: outcome.error } : {};
     },
     {}

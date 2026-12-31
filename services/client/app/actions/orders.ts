@@ -8,6 +8,7 @@ import { executeMutation } from "@/lib/graphql/execute";
 import { getValidAccessToken, isTokenLive, readCurrentUserIdFromToken } from "@/lib/server-utils";
 import { ACCESS_TOKEN_COOKIE } from "@/lib/session-cookies";
 import {
+  AbandonPurchaseDocument,
   CancelOrderDocument,
   CreateOrderDocument,
   CreatePaymentDocument,
@@ -32,6 +33,18 @@ export interface PlaceOrderState {
   /** No answer: the order may or may not exist. */
   unanswered?: boolean;
   /** The purchase being sent again belongs to another account. Nothing was sent. */
+  otherBuyer?: boolean;
+  /** `orderId` is that of an earlier purchase; what was just selected was not ordered. */
+  earlier?: boolean;
+}
+
+/** What came of giving up a purchase. Nothing set: it is not known. */
+export interface AbandonState {
+  /** It had already made this order. */
+  orderId?: string;
+  /** No order was made, and none can be. */
+  abandoned?: boolean;
+  /** The purchase belongs to another account. Nothing was asked. */
   otherBuyer?: boolean;
 }
 
@@ -115,6 +128,29 @@ async function placeOrder(
   }
   if (outcome.orderId) revalidatePath("/orders");
   return outcome;
+}
+
+/**
+ * Gives up a purchase's idempotency key before another purchase replaces it, so
+ * that the two can never both become orders.
+ */
+export async function abandonPurchase(
+  ticketId: string,
+  seated: boolean,
+  idempotencyKey: string,
+  buyer: string
+): Promise<AbandonState> {
+  const cookie = await requireSession(`/tickets/${ticketId}${seated ? "/seats" : ""}`);
+  if (buyer !== (buyerOf(cookie) ?? "")) return { otherBuyer: true };
+  try {
+    const data = await executeMutation(AbandonPurchaseDocument, { idempotencyKey }, { cookie });
+    const { orderId } = data.abandonPurchase;
+    if (!orderId) return { abandoned: true };
+    revalidatePath("/orders");
+    return { orderId };
+  } catch {
+    return {};
+  }
 }
 
 export async function createOrder(

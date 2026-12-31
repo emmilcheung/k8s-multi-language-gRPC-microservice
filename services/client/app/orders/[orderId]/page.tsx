@@ -30,6 +30,7 @@ import {
 
 interface Props {
   params: Promise<{ orderId: string }>;
+  searchParams?: Promise<{ earlier?: string }>;
 }
 
 export async function generateMetadata({ params }: Props) {
@@ -93,8 +94,10 @@ const STEP_ORDER: Record<Order["status"], number> = {
   complete: 2,
 };
 
-export default async function OrderDetailPage({ params }: Props) {
+export default async function OrderDetailPage({ params, searchParams }: Props) {
   const { orderId } = await params;
+  // Set when a buy button led here instead of ordering what was selected.
+  const earlier = (await searchParams)?.earlier === "1";
 
   const cookieStore = await cookies();
   if (!cookieStore.get("token")?.value) {
@@ -149,6 +152,12 @@ export default async function OrderDetailPage({ params }: Props) {
         <ArrowLeft className="w-3.5 h-3.5" />
         My Orders
       </Link>
+
+      {earlier && (
+        <p role="status" className="rounded-xl border border-line bg-card px-4 py-3 text-sm">
+          This is your earlier order. Your new selection was not ordered.
+        </p>
+      )}
 
       {/* Hold Timer Ribbon (top-mounted for created/awaiting_payment) */}
       {showHoldTimer && (

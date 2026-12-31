@@ -19,6 +19,8 @@ const shop = vi.hoisted(() => ({
   /** Ends the requests that were left hanging, so that no test inherits one. */
   hanging: [] as (() => void)[],
   account: "buyer-1",
+  /** Keys no order will ever be made under. */
+  abandoned: new Set<string>(),
 }));
 const push = vi.hoisted(() => vi.fn());
 
@@ -40,10 +42,20 @@ vi.mock("@/lib/graphql/execute", () => ({
   executeQuery: async () => ({
     ticket: { id: "t", title: "Show", priceDecimal: "20", seatingPlan: { id: "p" } },
   }),
-  executeMutation: async (_document: unknown, { input }: { input: { idempotencyKey?: string } }) => {
+  executeMutation: async (
+    _document: unknown,
+    variables: { input?: { idempotencyKey?: string }; idempotencyKey?: string }
+  ) => {
+    const { input } = variables;
+    if (!input) {
+      const orderId = shop.orders.get(variables.idempotencyKey!) ?? null;
+      if (!orderId) shop.abandoned.add(variables.idempotencyKey!);
+      return { abandonPurchase: { orderId } };
+    }
     const key = input.idempotencyKey ?? `unkeyed-${shop.keys.length}`;
     shop.keys.push(key);
     const save = () => {
+      if (shop.abandoned.has(key)) throw new Error("given up");
       if (!shop.orders.has(key)) shop.orders.set(key, `order-${shop.orders.size + 1}`);
       const order = { id: shop.orders.get(key)! };
       return { createOrder: order, createSeatedOrder: order };
@@ -171,7 +183,13 @@ async function pressing(answer: (key: string) => Promise<object> | object) {
     form.set("quantity", quantity);
     const place = async (_previous: unknown, data: FormData) =>
       answer(String(data.get("idempotencyKey")));
-    return buy("t", { kind: "ga", place, identify: async () => shop.account }, form, Date.now());
+    const abandon = async () => ({ abandoned: true });
+    return buy(
+      "t",
+      { kind: "ga", place, abandon, identify: async () => shop.account },
+      form,
+      Date.now()
+    );
   };
 }
 
@@ -203,6 +221,7 @@ beforeEach(() => {
   vi.useFakeTimers({ shouldAdvanceTime: true });
   shop.steps = [];
   shop.orders.clear();
+  shop.abandoned.clear();
   shop.keys = [];
   shop.unfinished = [];
   shop.hanging = [];
@@ -326,6 +345,20 @@ describe("an unanswered purchase", () => {
     expect(shop.keys.at(-1)).not.toBe(shop.keys[0]);
   });
 
+  it("leads Start a new order to the saved order instead of making a second", async () => {
+    shop.steps = ["saved, answer lost", ...Array(40).fill("saved, answered with an error")];
+    const { press } = await open(way);
+    await press();
+    await passes(75_000);
+
+    fireEvent.click(await screen.findByRole("button", { name: "Start a new order" }));
+    await waitFor(() => expect(button()).toBeEnabled());
+    await press();
+
+    await waitFor(() => expect(push).toHaveBeenCalledWith("/orders/order-1?earlier=1"));
+    expect(shop.orders.size).toBe(1);
+  });
+
   it("stops checking by itself and leaves a button when no answer comes", async () => {
     shop.steps = Array(60).fill("not saved yet, answer lost");
     const { press } = await open(way);
@@ -356,7 +389,9 @@ describe("an unanswered purchase", () => {
         sent.push(`${data.get("quantity")} under ${data.get("idempotencyKey")}`);
         return answer;
       };
-      return buy("t", { kind: "ga", place, identify: async () => "buyer-1" }, form, Date.now());
+      const abandon = async () => ({ abandoned: true });
+      const identify = async () => "buyer-1";
+      return buy("t", { kind: "ga", place, abandon, identify }, form, Date.now());
     };
 
     await press("1", { error: "Ticket is sold out" });
