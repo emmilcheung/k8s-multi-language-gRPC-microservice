@@ -333,7 +333,7 @@ export async function requestRefund(
       if (error.message === "Subgraph errors redacted") {
         return {
           error:
-            "Your refund request was not accepted. An order cannot be refunded once one of its passes has been used to enter. Otherwise, try again later.",
+            "We couldn't confirm your refund request. Check your order before trying again. An order cannot be refunded once one of its passes has been used to enter.",
         };
       }
       const code = error.body?.graphQLErrors?.[0]?.extensions?.code;

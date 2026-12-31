@@ -171,7 +171,7 @@ describe("a refused refund request", () => {
 
     await expect(requestRefund("o1", {}, form)).resolves.toEqual({
       error:
-        "Your refund request was not accepted. An order cannot be refunded once one of its passes has been used to enter. Otherwise, try again later.",
+        "We couldn't confirm your refund request. Check your order before trying again. An order cannot be refunded once one of its passes has been used to enter.",
     });
   });
 });
