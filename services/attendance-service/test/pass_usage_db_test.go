@@ -149,6 +149,27 @@ func TestPassUsage_Postgres(t *testing.T) {
 		assert.True(t, passUsed(orderID))
 	})
 
+	t.Run("revoking a refunded order's passes does not make them used", func(t *testing.T) {
+		statuses := func(orderID string) []string {
+			var out []string
+			require.NoError(t, pool.QueryRow(ctx,
+				`SELECT array_agg(status::text ORDER BY status::text) FROM admission_credentials WHERE order_id = $1`,
+				orderID).Scan(&out))
+			return out
+		}
+
+		unused, _ := order(2)
+		require.NoError(t, credRepo.RefundOrder(ctx, unused))
+		require.Equal(t, []string{"REVOKED", "REVOKED"}, statuses(unused))
+		assert.False(t, passUsed(unused))
+
+		partly, passes := order(2)
+		enter(passes[0])
+		require.NoError(t, credRepo.RefundOrder(ctx, partly))
+		require.Equal(t, []string{"REVOKED", "USED"}, statuses(partly))
+		assert.True(t, passUsed(partly))
+	})
+
 	// The limit of this check: it sees entries that have happened, not one in progress.
 	t.Run("a scan still being written is not waited for and counts once written", func(t *testing.T) {
 		orderID, passes := order(1)
