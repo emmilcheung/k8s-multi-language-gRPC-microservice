@@ -84,6 +84,14 @@ type Mutation {
   createOrder(input: CreateOrderInput!): Order!
   cancelOrder(id: ID!): Order!
   createSeatedOrder(input: CreateSeatedOrderInput!): Order!
+  # Gives up a purchase before another replaces it. Answers with the order made under
+  # the key, or else makes sure that no request with the key can ever make one.
+  abandonPurchase(idempotencyKey: String!): PurchaseOutcome!
+}
+
+type PurchaseOutcome {
+  # Null: no order was made under the key, and none can be.
+  orderId: ID
 }
 
 input CreateOrderInput {

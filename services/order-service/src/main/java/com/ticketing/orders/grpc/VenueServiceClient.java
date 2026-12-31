@@ -165,6 +165,11 @@ public class VenueServiceClient {
                     .releaseSeatReservation(request);
             log.info("Venue seat reservation released reservationId={}", reservationId);
         } catch (StatusRuntimeException e) {
+            if (e.getStatus().getCode() == Status.Code.NOT_FOUND) {
+                // Expected when an abandoned purchase took nothing here.
+                log.debug("No seat reservation to release reservationId={}", reservationId);
+                return;
+            }
             log.warn("Venue releaseSeatReservation failed reservationId={} gRPC status={}",
                     reservationId, e.getStatus(), e);
         } catch (Exception e) {

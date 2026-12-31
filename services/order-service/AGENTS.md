@@ -123,8 +123,16 @@ src/
 
 - An order keeps the price it was made at. `OrderAmounts` (`pricing/`) works out every amount shown or charged, from `orders.unit_price` for general admission and `order_seats.price` for seats and zones. Both come from the answer to the reservation. Never price an order from `order_tickets`, which follows later edits.
 - Once a payment is captured, `captured_amount` is the total and the parts are made to add up to it.
-- `OrderAmounts.MAX_ORDER_TOTAL` ($999,999.99) is the highest total an order may have, because Stripe cannot charge more. Above it the order is refused (422 `ORDER_TOTAL_TOO_HIGH`) and the reservation released, also for a request with an `Idempotency-Key`. Seated requests with one key all get the prices stored on the reservation, so all are refused. A repeated GA reservation is answered with the ticket's price now, so after a reprice one request can be refused while another with the same key commits its order: that order can no longer be finalized and, if paid, is refunded (`orders.order.unfulfillable`), so nothing is oversold. No other failure releases the reservation of a keyed request.
+- `OrderAmounts.MAX_ORDER_TOTAL` ($999,999.99) is the highest total an order may have, because Stripe cannot charge more. Above it the order is refused (422 `ORDER_TOTAL_TOO_HIGH`) and the reservation released, also for a request with an `Idempotency-Key`. Seated requests with one key all get the prices stored on the reservation, so all are refused. A repeated GA reservation is answered with the ticket's price now, so after a reprice one request can be refused while another with the same key commits its order: that order can no longer be finalized and, if paid, is refunded (`orders.order.unfulfillable`), so nothing is oversold. No other failure releases the reservation of a keyed request; giving the purchase up does (below).
 - Paid general-admission orders from before `unit_price` have it null. With a `captured_amount` the price is worked back from that. With neither, the amounts still follow the ticket's current price; filling `captured_amount` (below) fixes them.
+
+### Abandoned purchases
+
+- The GraphQL mutation `abandonPurchase(idempotencyKey)` answers with the order the signed-in buyer's key made, or gives the key up for good (`orderId: null`). The shop calls it before it starts a purchase under a new key.
+- The database holds the rule (V16): a `BEFORE INSERT` trigger on `orders` and `abandon_purchase()` take the same advisory lock on the reservation id until they commit. So it covers every replica and pods of the previous release. Do not replace it with a check before the insert, and keep both under READ COMMITTED.
+- A keyed request saves its order only within `order.expiration.minutes + 1` of arriving. Given-up purchases are kept for 7 days (`PurchaseAbandonment.KEPT`), far beyond that and beyond the 20 minutes the shop sends a key for.
+- Giving a purchase up releases its reservation in ticket-service and venue-service (the only case besides `ORDER_TOTAL_TOO_HIGH` where a keyed reservation is released). The release is best-effort and waits at most 2 s; a failed one leaves the places held until the reservation expires.
+- Rollout: order-service, then the router's supergraph, then the client. Rollback: client, router, then order-service. An older order-service still refuses given-up purchases through the trigger (as an internal error), so V16 stays.
 
 ### Refund amount
 

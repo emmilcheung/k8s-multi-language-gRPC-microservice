@@ -31,6 +31,7 @@ import com.ticketing.orders.grpc.ReserveQuotaResponse;
 import com.ticketing.orders.grpc.TicketServiceClient;
 import com.ticketing.orders.grpc.VenueServiceClient;
 import com.ticketing.orders.kafka.KafkaTraceContext;
+import com.ticketing.orders.repository.AbandonedPurchases;
 import com.ticketing.orders.repository.OrderRepository;
 import com.ticketing.orders.repository.OrderSeatRepository;
 import com.ticketing.orders.repository.OutboxRepository;
@@ -101,6 +102,7 @@ public class OrderService {
     private final SeatedOrderTransactionService seatedOrderTransactionService;
     private final MeterRegistry meterRegistry;
     private final TicketReplicaSync ticketReplicaSync;
+    private final AbandonedPurchases abandonedPurchases;
     private final Duration paymentGrace;
 
     /**
@@ -116,6 +118,9 @@ public class OrderService {
      * before the order's, so the real buffer is a little under {@link #RESERVATION_BUFFER}.
      */
     static final Duration RESERVATION_SAFETY_MARGIN = Duration.ofSeconds(15);
+
+    private static final String ABANDONED_MESSAGE =
+            "This purchase was given up, so no order was made for it";
 
     private static final String SECTION_SOLD_OUT_MESSAGE =
             "Not enough seats are available in this section";
@@ -134,6 +139,7 @@ public class OrderService {
             SeatedOrderTransactionService seatedOrderTransactionService,
             MeterRegistry meterRegistry,
             TicketReplicaSync ticketReplicaSync,
+            AbandonedPurchases abandonedPurchases,
             @Value("${order.payment-grace-seconds:45}") long paymentGraceSeconds) {
         if (paymentGraceSeconds < 0 || paymentGraceSeconds > MAX_PAYMENT_GRACE_SECONDS) {
             throw new IllegalStateException("order.payment-grace-seconds must be between 0 and "
@@ -152,6 +158,7 @@ public class OrderService {
         this.seatedOrderTransactionService = seatedOrderTransactionService;
         this.meterRegistry = meterRegistry;
         this.ticketReplicaSync = ticketReplicaSync;
+        this.abandonedPurchases = abandonedPurchases;
     }
 
     /**
@@ -220,6 +227,10 @@ public class OrderService {
             if (replay.isPresent()) {
                 return new CreateOrderResult(replay.get(), true);
             }
+            // Only to take no places for it: the database refuses its order anyway.
+            if (abandonedPurchases.contains(reservationId)) {
+                throw new ConflictException(ABANDONED_MESSAGE);
+            }
         }
         final UUID resId = reservationId;
 
@@ -245,6 +256,7 @@ public class OrderService {
 
         // Step 2: create order + outbox in a single DB transaction.
         try {
+            requireInTime(idempotencyKey, reservationExpiresAt);
             return new CreateOrderResult(orderTransactionService.createOrderTransactional(
                     userId, ticketId, reserveResponse, resId, quantity, fingerprint), false);
         } catch (Exception e) {
@@ -253,7 +265,7 @@ public class OrderService {
                 if (winner.isPresent()) {
                     return winner.get();
                 }
-                if (!(e instanceof OrderTotalTooHighException)) {
+                if (!(e instanceof OrderTotalTooHighException) && !isAbandoned(resId)) {
                     keyedFailureUncompensated("ga", resId);
                     throw e; // a keyed request keeps its reservation, see keyedWinner
                 }
@@ -263,6 +275,7 @@ public class OrderService {
                     resId, ticketId, e);
             compensate("ga", resId,
                     () -> ticketServiceClient.releaseReservation(resId, "COMPENSATION"));
+            throwIfAbandoned(idempotencyKey, resId);
             throw e;
         }
     }
@@ -307,6 +320,10 @@ public class OrderService {
             Optional<OrderResponse> replay = findReplay(userId, reservationId, fingerprint);
             if (replay.isPresent()) {
                 return new CreateOrderResult(replay.get(), true);
+            }
+            // Only to take no places for it: the database refuses its order anyway.
+            if (abandonedPurchases.contains(reservationId)) {
+                throw new ConflictException(ABANDONED_MESSAGE);
             }
         }
         final UUID resId = reservationId;
@@ -379,6 +396,7 @@ public class OrderService {
             }
 
             try {
+                requireInTime(idempotencyKey, reservationExpiresAt);
                 return new CreateOrderResult(seatedOrderTransactionService.createSeatedOrderTransactional(
                         userId, ticketId, UUID.fromString(planId),
                         resId, quantity, reserveResponse.getSeatsList(),
@@ -389,7 +407,7 @@ public class OrderService {
                     if (winner.isPresent()) {
                         return winner.get();
                     }
-                    if (!(e instanceof OrderTotalTooHighException)) {
+                    if (!(e instanceof OrderTotalTooHighException) && !isAbandoned(resId)) {
                         keyedFailureUncompensated("seated_manual", resId);
                         throw e; // a keyed request keeps its reservation, see keyedWinner
                     }
@@ -398,6 +416,7 @@ public class OrderService {
                         + "reservationId={} ticketId={}", resId, ticketId, e);
                 compensate("seated_manual", resId,
                         () -> venueServiceClient.releaseSeatReservation(resId, "COMPENSATION"));
+                throwIfAbandoned(idempotencyKey, resId);
                 throw e;
             }
         }
@@ -430,6 +449,7 @@ public class OrderService {
                         assignResponse.getSeatsCount(), quantity, resId, ticketId);
                 throw new ConflictException(SECTION_SOLD_OUT_MESSAGE);
             }
+            requireInTime(idempotencyKey, reservationExpiresAt);
             return new CreateOrderResult(seatedOrderTransactionService.createSeatedOrderTransactional(
                     userId, ticketId, UUID.fromString(planId),
                     resId, quantity, assignResponse.getSeatsList(),
@@ -440,7 +460,7 @@ public class OrderService {
                 if (winner.isPresent()) {
                     return winner.get();
                 }
-                if (!(e instanceof OrderTotalTooHighException)) {
+                if (!(e instanceof OrderTotalTooHighException) && !isAbandoned(resId)) {
                     keyedFailureUncompensated("seated_auto", resId);
                     throw e; // a keyed request keeps its reservation, see keyedWinner
                 }
@@ -449,6 +469,7 @@ public class OrderService {
                     + "reservationId={} ticketId={}", resId, ticketId, e);
             compensate("seated_auto", resId,
                     () -> venueServiceClient.releaseSeatReservation(resId, "COMPENSATION"));
+            throwIfAbandoned(idempotencyKey, resId);
             throw e;
         }
     }
@@ -529,6 +550,38 @@ public class OrderService {
                     + "reservationId={} lookupError={}", reservationId, lookupFailure.toString());
         }
         return Optional.empty();
+    }
+
+    /**
+     * A keyed request saves its order within its reservation's lifetime or not at all.
+     * That bounds how long a request can still be running, and so how long a given-up
+     * purchase must be remembered.
+     */
+    private void requireInTime(String idempotencyKey, Instant reservationExpiresAt) {
+        if (idempotencyKey != null && Instant.now().isAfter(reservationExpiresAt)) {
+            throw new ConflictException("This purchase took too long, so no order was made for it");
+        }
+    }
+
+    /**
+     * Whether no request with this key can save an order any more. Its reservation
+     * then has no sibling to strand and is released. A failed lookup says no.
+     */
+    private boolean isAbandoned(UUID reservationId) {
+        try {
+            return abandonedPurchases.contains(reservationId);
+        } catch (RuntimeException lookupFailure) {
+            log.warn("Abandoned-purchase lookup failed reservationId={} lookupError={}",
+                    reservationId, lookupFailure.toString());
+            return false;
+        }
+    }
+
+    /** Says why the order could not be saved, rather than passing on the database's refusal. */
+    private void throwIfAbandoned(String idempotencyKey, UUID reservationId) {
+        if (idempotencyKey != null && isAbandoned(reservationId)) {
+            throw new ConflictException(ABANDONED_MESSAGE);
+        }
     }
 
     // ── Read ──────────────────────────────────────────────────────────────────

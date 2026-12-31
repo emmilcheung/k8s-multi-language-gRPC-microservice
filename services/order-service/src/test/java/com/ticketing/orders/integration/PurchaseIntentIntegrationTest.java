@@ -11,6 +11,8 @@ import com.ticketing.orders.grpc.SeatDetail;
 import com.ticketing.orders.grpc.TicketServiceClient;
 import com.ticketing.orders.grpc.VenueServiceClient;
 import com.ticketing.orders.repository.OrderRepository;
+import com.ticketing.orders.service.IdempotencyKeys;
+import com.ticketing.orders.service.PurchaseAbandonment;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.EnumSource;
@@ -19,6 +21,7 @@ import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.test.web.server.LocalServerPort;
 import org.springframework.http.HttpStatus;
+import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.test.annotation.DirtiesContext;
 import org.springframework.test.context.ActiveProfiles;
 import org.springframework.test.context.DynamicPropertyRegistry;
@@ -34,6 +37,7 @@ import org.testcontainers.utility.DockerImageName;
 import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.ObjectMapper;
 
+import javax.sql.DataSource;
 import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
@@ -129,6 +133,15 @@ class PurchaseIntentIntegrationTest {
 
     @Autowired
     OrderRepository orderRepository;
+
+    @Autowired
+    JdbcTemplate jdbc;
+
+    @Autowired
+    DataSource dataSource;
+
+    @Autowired
+    PurchaseAbandonment purchaseAbandonment;
 
     @LocalServerPort
     int port;
@@ -228,12 +241,27 @@ class PurchaseIntentIntegrationTest {
         String field = way == Way.GENERAL_ADMISSION ? "createOrder" : "createSeatedOrder";
         String type = way == Way.GENERAL_ADMISSION ? "CreateOrderInput" : "CreateSeatedOrderInput";
         String query = "mutation($input: %s!) { %s(input: $input) { id } }".formatted(type, field);
+        return graphql(userId, query, Map.of("input", input));
+    }
+
+    /** The order the key made, or null once the key can never make one. */
+    private String abandon(UUID buyer, String key) {
+        JsonNode response = graphql(buyer,
+                "mutation($key: String!) { abandonPurchase(idempotencyKey: $key) { orderId } }",
+                Map.of("key", key));
+        assertThat(response.path("errors").size()).as("errors in %s", response).isZero();
+        JsonNode outcome = response.path("data").path("abandonPurchase");
+        assertThat(outcome.has("orderId")).as("outcome in %s", response).isTrue();
+        return outcome.path("orderId").isNull() ? null : outcome.path("orderId").asString();
+    }
+
+    private JsonNode graphql(UUID buyer, String query, Map<String, Object> variables) {
         try {
             var request = HttpRequest.newBuilder(URI.create("http://localhost:" + port + "/graphql"))
                     .header("Content-Type", "application/json")
-                    .header("X-User-Id", userId.toString())
+                    .header("X-User-Id", buyer.toString())
                     .POST(HttpRequest.BodyPublishers.ofString(mapper.writeValueAsString(
-                            Map.of("query", query, "variables", Map.of("input", input)))))
+                            Map.of("query", query, "variables", variables))))
                     .build();
             return mapper.readTree(http.send(request, HttpResponse.BodyHandlers.ofString()).body());
         } catch (Exception e) {
@@ -355,6 +383,164 @@ class PurchaseIntentIntegrationTest {
         orderId(send(way, input(way, null)));
 
         assertThat(orders()).isEqualTo(4);
+    }
+
+    // ── Abandoning a purchase ─────────────────────────────────────────────────
+
+    @ParameterizedTest
+    @EnumSource(Way.class)
+    void anAbandonedPurchaseNeverBecomesAnOrder(Way way) {
+        shop(way, invocation -> accept(way));
+
+        assertThat(abandon(userId, "intent-given-up")).isNull();
+        assertThat(abandon(userId, "intent-given-up")).isNull();
+        JsonNode late = send(way, input(way, "intent-given-up"));
+
+        assertGivenUp(late);
+        assertThat(reserves).hasValue(0);
+        assertThat(orders()).isZero();
+        // The buyer's next purchase is not affected.
+        orderId(send(way, input(way, "intent-the-next-1")));
+        assertThat(orders()).isEqualTo(1);
+    }
+
+    @ParameterizedTest
+    @EnumSource(Way.class)
+    void abandoningAPurchaseThatMadeAnOrderAnswersWithThatOrder(Way way) {
+        shop(way, invocation -> accept(way));
+        String made = orderId(send(way, input(way, "intent-was-made")));
+
+        assertThat(abandon(userId, "intent-was-made")).isEqualTo(made);
+        assertThat(abandon(userId, "intent-was-made")).isEqualTo(made);
+
+        assertThat(orderId(send(way, input(way, "intent-was-made")))).isEqualTo(made);
+        assertThat(orders()).isEqualTo(1);
+    }
+
+    @Test
+    void aBuyerCanOnlyAbandonTheirOwnPurchases() {
+        Way way = Way.GENERAL_ADMISSION;
+        shop(way, invocation -> accept(way));
+        UUID stranger = UUID.randomUUID();
+        orderId(send(way, input(way, "intent-mine-made")));
+
+        // The answer is the same as for a key nobody has used.
+        assertThat(abandon(stranger, "intent-mine-made")).isNull();
+        assertThat(abandon(stranger, "intent-mine-next")).isNull();
+
+        orderId(send(way, input(way, "intent-mine-next")));
+        assertThat(orders()).isEqualTo(2);
+    }
+
+    /** The request is already past every check when the purchase is abandoned. */
+    @ParameterizedTest
+    @EnumSource(Way.class)
+    void aRequestStillRunningWhenItsPurchaseIsAbandonedMakesNoOrder(Way way) throws Exception {
+        var taking = new CountDownLatch(1);
+        var abandoned = new CountDownLatch(1);
+        shop(way, invocation -> {
+            taking.countDown();
+            assertThat(abandoned.await(20, TimeUnit.SECONDS)).isTrue();
+            return accept(way);
+        });
+        try (var executor = Executors.newSingleThreadExecutor()) {
+            var running = executor.submit(() -> send(way, input(way, "intent-running1")));
+            assertThat(taking.await(20, TimeUnit.SECONDS)).isTrue();
+
+            assertThat(abandon(userId, "intent-running1")).isNull();
+            abandoned.countDown();
+
+            assertGivenUp(running.get(20, TimeUnit.SECONDS));
+        }
+        assertThat(orders()).isZero();
+    }
+
+    /** The abandonment has not committed when the order is inserted. */
+    @ParameterizedTest
+    @EnumSource(Way.class)
+    void anOrderInsertedWhileItsAbandonmentCommitsIsRefused(Way way) throws Exception {
+        shop(way, invocation -> accept(way));
+        UUID reservationId = IdempotencyKeys.reservationId(userId, "intent-commit-1");
+        // Closed in reverse order: the connection first, so a failure cannot leave a request waiting.
+        try (var executor = Executors.newSingleThreadExecutor();
+             var other = dataSource.getConnection()) {
+            other.setAutoCommit(false);
+            try (var abandonment = other.prepareStatement("SELECT abandon_purchase(?, ?)")) {
+                abandonment.setObject(1, reservationId);
+                abandonment.setObject(2, userId);
+                abandonment.execute();
+            }
+            var running = executor.submit(() -> send(way, input(way, "intent-commit-1")));
+            awaitLockWaiters(1);
+            other.commit();
+
+            assertGivenUp(running.get(20, TimeUnit.SECONDS));
+        }
+        assertThat(orders()).isZero();
+    }
+
+    /** The order has been inserted, and has not committed, when it is abandoned. */
+    @ParameterizedTest
+    @EnumSource(Way.class)
+    void abandoningWhileTheOrderCommitsAnswersWithThatOrder(Way way) throws Exception {
+        shop(way, invocation -> accept(way));
+        // Holds this buyer's order transaction open after its insert.
+        jdbc.execute("""
+                CREATE OR REPLACE FUNCTION test_pause_order() RETURNS trigger LANGUAGE plpgsql AS $$
+                BEGIN PERFORM pg_advisory_xact_lock(4242); RETURN NEW; END $$""");
+        jdbc.execute("CREATE TRIGGER trg_test_pause_order AFTER INSERT ON orders FOR EACH ROW "
+                + "WHEN (NEW.user_id = '" + userId + "') EXECUTE FUNCTION test_pause_order()");
+        try (var executor = Executors.newFixedThreadPool(2);
+             var gate = dataSource.getConnection()) {
+            gate.setAutoCommit(false);
+            try (var lock = gate.createStatement()) {
+                lock.execute("SELECT pg_advisory_xact_lock(4242)");
+            }
+            var running = executor.submit(() -> send(way, input(way, "intent-commit-2")));
+            awaitLockWaiters(1);
+            var abandoning = executor.submit(() -> abandon(userId, "intent-commit-2"));
+            awaitLockWaiters(2);
+            assertThat(abandoning.isDone()).isFalse();
+            gate.commit();
+
+            assertThat(abandoning.get(20, TimeUnit.SECONDS))
+                    .isEqualTo(orderId(running.get(20, TimeUnit.SECONDS)));
+        } finally {
+            jdbc.execute("DROP TRIGGER trg_test_pause_order ON orders");
+        }
+        assertThat(orders()).isEqualTo(1);
+    }
+
+    @Test
+    void abandonedPurchasesAreForgottenAfterAWeek() {
+        UUID old = UUID.randomUUID();
+        UUID recent = UUID.randomUUID();
+        String insert = "INSERT INTO abandoned_purchases (reservation_id, user_id, abandoned_at) "
+                + "VALUES (?, ?, now() - ?::interval)";
+        jdbc.update(insert, old, userId, "8 days");
+        jdbc.update(insert, recent, userId, "6 days");
+
+        purchaseAbandonment.forgetOld();
+
+        assertThat(jdbc.queryForList("SELECT reservation_id FROM abandoned_purchases WHERE user_id = ?",
+                UUID.class, userId)).containsExactly(recent);
+    }
+
+    private void awaitLockWaiters(int waiters) throws InterruptedException {
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(20);
+        String waiting = "SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' AND NOT granted";
+        while (jdbc.queryForObject(waiting, Integer.class) < waiters) {
+            assertThat(System.nanoTime()).as("waiting for %s lock waiters", waiters).isLessThan(deadline);
+            Thread.sleep(20);
+        }
+    }
+
+    private static void assertGivenUp(JsonNode response) {
+        assertThat(response.path("errors").size()).as("errors in %s", response).isEqualTo(1);
+        JsonNode error = response.path("errors").path(0);
+        assertThat(error.path("extensions").path("code").asString()).as("code in %s", response)
+                .isEqualTo("CONFLICT");
+        assertThat(error.path("message").asString()).contains("given up");
     }
 
     private static void assertRefused(JsonNode response, Refusal refusal) {

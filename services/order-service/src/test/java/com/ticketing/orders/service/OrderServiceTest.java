@@ -93,6 +93,7 @@ class OrderServiceTest {
     @Mock TicketServiceClient ticketServiceClient;
     @Mock VenueServiceClient venueServiceClient;
     @Mock TicketReplicaSync ticketReplicaSync;
+    @Mock com.ticketing.orders.repository.AbandonedPurchases abandonedPurchases;
 
     // The two collaborating services — constructed manually so we can wire them together
     private OrderTransactionService orderTransactionService;
@@ -123,7 +124,8 @@ class OrderServiceTest {
         orderService = new OrderService(
                 orderRepository, orderSeatRepository, outboxRepository, ticketServiceClient,
                 venueServiceClient, objectMapper, orderTransactionService,
-                seatedOrderTransactionService, meterRegistry, ticketReplicaSync, 45);
+                seatedOrderTransactionService, meterRegistry, ticketReplicaSync,
+                abandonedPurchases, 45);
         ReflectionTestUtils.setField(orderService, "expirationMinutes", 15);
         ReflectionTestUtils.setField(orderService, "entityManager", entityManager);
 
@@ -578,7 +580,8 @@ class OrderServiceTest {
         assertThatThrownBy(() -> new OrderService(
                 orderRepository, orderSeatRepository, outboxRepository, ticketServiceClient,
                 venueServiceClient, new ObjectMapper(), orderTransactionService,
-                seatedOrderTransactionService, meterRegistry, ticketReplicaSync, 46))
+                seatedOrderTransactionService, meterRegistry, ticketReplicaSync,
+                abandonedPurchases, 46))
                 .isInstanceOf(IllegalStateException.class)
                 .hasMessageContaining("order.payment-grace-seconds")
                 .hasMessageContaining("45");
@@ -589,7 +592,8 @@ class OrderServiceTest {
         new OrderService(
                 orderRepository, orderSeatRepository, outboxRepository, ticketServiceClient,
                 venueServiceClient, new ObjectMapper(), orderTransactionService,
-                seatedOrderTransactionService, meterRegistry, ticketReplicaSync, 45);
+                seatedOrderTransactionService, meterRegistry, ticketReplicaSync,
+                abandonedPurchases, 45);
     }
 
     @Test
@@ -597,7 +601,8 @@ class OrderServiceTest {
         assertThatThrownBy(() -> new OrderService(
                 orderRepository, orderSeatRepository, outboxRepository, ticketServiceClient,
                 venueServiceClient, new ObjectMapper(), orderTransactionService,
-                seatedOrderTransactionService, meterRegistry, ticketReplicaSync, -1))
+                seatedOrderTransactionService, meterRegistry, ticketReplicaSync,
+                abandonedPurchases, -1))
                 .isInstanceOf(IllegalStateException.class)
                 .hasMessageContaining("order.payment-grace-seconds");
     }
@@ -1286,6 +1291,50 @@ class OrderServiceTest {
 
         verify(orderRepository, never()).findByReservationIdAndUserId(any(UUID.class), any(UUID.class));
         verify(ticketServiceClient).releaseReservation(any(UUID.class), eq("COMPENSATION"));
+    }
+
+    // ── Abandoned purchases ────────────────────────────────────
+
+    @Test
+    void keyedRequestForAnAbandonedPurchaseTakesNothing() {
+        when(abandonedPurchases.contains(IdempotencyKeys.reservationId(userId, KEY))).thenReturn(true);
+
+        assertThatThrownBy(() -> orderService.createOrder(userId, gaRequest(), KEY))
+                .isInstanceOf(com.ticketing.orders.exception.ConflictException.class)
+                .hasMessageContaining("given up");
+
+        org.mockito.Mockito.verifyNoInteractions(ticketServiceClient, venueServiceClient);
+        verify(orderRepository, never()).save(any(Order.class));
+    }
+
+    @Test
+    void keyedFailureOnAPurchaseAbandonedMeanwhileReturnsThePlaces() {
+        stubGaReserveThenTxFailure();
+        UUID reservationId = IdempotencyKeys.reservationId(userId, KEY);
+        when(abandonedPurchases.contains(reservationId)).thenReturn(false, true);
+        when(orderRepository.findByReservationIdAndUserId(any(UUID.class), eq(userId)))
+                .thenReturn(Optional.empty());
+
+        assertThatThrownBy(() -> orderService.createOrder(userId, gaRequest(), KEY))
+                .isInstanceOf(com.ticketing.orders.exception.ConflictException.class)
+                .hasMessageContaining("given up");
+
+        verify(ticketServiceClient).releaseReservation(reservationId, "COMPENSATION");
+        assertThat(meterRegistry.counter("order.keyed.uncompensated", "flow", "ga").count()).isZero();
+    }
+
+    /** What bounds how long an abandoned purchase has to be remembered. */
+    @ParameterizedTest
+    @ValueSource(strings = {"ga", "seated_manual", "seated_auto"})
+    void keyedRequestOlderThanItsReservationIsNotSaved(String kind) {
+        CreateOrderRequest req = pricedRequest(kind, List.of("10.00"));
+        ReflectionTestUtils.setField(orderService, "expirationMinutes", -2);
+
+        assertThatThrownBy(() -> place(kind, req, KEY))
+                .isInstanceOf(com.ticketing.orders.exception.ConflictException.class)
+                .hasMessageContaining("took too long");
+
+        verify(orderRepository, never()).save(any(Order.class));
     }
 
     private CreateOrderRequest seatedManualRequest(UUID planId, UUID seatId) {

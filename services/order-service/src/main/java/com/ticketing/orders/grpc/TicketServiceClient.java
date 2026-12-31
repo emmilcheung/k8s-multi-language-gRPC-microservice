@@ -151,6 +151,11 @@ public class TicketServiceClient {
                     .releaseReservation(request);
             log.info("Compensation release succeeded reservationId={}", reservationId);
         } catch (StatusRuntimeException e) {
+            if (e.getStatus().getCode() == Status.Code.NOT_FOUND) {
+                // Expected when an abandoned purchase took nothing here.
+                log.debug("No reservation to release reservationId={}", reservationId);
+                return;
+            }
             // Best-effort: log at WARN so an alert fires, but do not surface to the caller.
             log.warn("Compensation release failed for reservationId={}: gRPC status={}",
                     reservationId, e.getStatus(), e);
