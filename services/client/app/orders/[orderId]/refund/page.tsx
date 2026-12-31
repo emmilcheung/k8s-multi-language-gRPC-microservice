@@ -31,6 +31,29 @@ export default async function RefundPage({ params }: Props) {
     notFound();
   }
 
+  // order-service shows a completed refund as REFUNDED. An order the system could
+  // not fulfil stays cancelled, with its refund on the way.
+  const refunded =
+    data.order.status === "REFUNDED"
+      ? "This order has been refunded."
+      : data.order.cancelReason === "UNFULFILLABLE_REFUNDED"
+        ? "This order could not be completed, so your payment is being refunded."
+        : null;
+  if (refunded) {
+    return (
+      <div className="mx-auto flex max-w-6xl flex-col gap-6">
+        <Link href={`/orders/${orderId}`} className={cn(buttonVariants({ variant: "ghost", size: "sm" }), "gap-1.5 self-start -ml-2")}>
+          <ArrowLeft className="size-3.5" />
+          Back to order
+        </Link>
+        <div className="rounded-xl border border-line bg-card p-5">
+          <h1 className="text-2xl font-semibold tracking-tight text-ink">Refund</h1>
+          <p className="mt-2 text-sm text-mute">{refunded}</p>
+        </div>
+      </div>
+    );
+  }
+
   const [eligibilityData, passUsed] = await Promise.all([
     executeQuery(
       RefundEligibilityDocument,

@@ -43,14 +43,14 @@ const unused = { status: "ISSUED", usedAt: null };
 const used = { status: "USED", usedAt: "2026-01-01T00:00:00Z" };
 
 /** Answers each page query; `passes` answers the pass lookup. */
-function serve(passes: () => Promise<unknown>) {
+function serve(passes: () => Promise<unknown>, order: { status?: string; cancelReason?: string } = {}) {
   executeQueryMock.mockImplementation((document: unknown) => {
     if (document === AdmissionPassesDocument) return passes();
     if (document === RefundEligibilityDocument) {
       return Promise.resolve({ refundEligibility: { orderId: "o1", eligible: true, reason: null, refundableAmount: 2000, cutoffAt: null } });
     }
     return Promise.resolve({
-      order: { id: "o1", userId: "buyer", status: "COMPLETE", quantity: 2, expiresAt: null, ticket: { id: "t1", title: "Show", price: "10.00" } },
+      order: { id: "o1", userId: "buyer", status: "COMPLETE", quantity: 2, expiresAt: null, ticket: { id: "t1", title: "Show", price: "10.00" }, ...order },
       currentUser: { id: "buyer", paymentMethods: [] },
     });
   });
@@ -82,6 +82,25 @@ describe("a paid order with a used pass", () => {
 
     expect(container).toHaveTextContent(REASON);
     expect(container).not.toHaveTextContent(/you're eligible/i);
+    expect(container.querySelector("form")).toBeNull();
+  });
+});
+
+describe("an order that was already refunded", () => {
+  it.each([
+    ["by a refund that completed", { status: "REFUNDED" }, "This order has been refunded."],
+    [
+      "because it could not be completed",
+      { status: "CANCELLED", cancelReason: "UNFULFILLABLE_REFUNDED" },
+      "This order could not be completed, so your payment is being refunded.",
+    ],
+  ])("says so on the refund page, even with a used pass, when %s", async (_, order, sentence) => {
+    serve(async () => heldPasses(used), order);
+
+    const { container } = render(await RefundPage({ params }));
+
+    expect(container).toHaveTextContent(sentence);
+    expect(container).not.toHaveTextContent(/cannot be refunded|not currently eligible|unavailable/i);
     expect(container.querySelector("form")).toBeNull();
   });
 });
@@ -119,10 +138,32 @@ describe("a refused refund request", () => {
   const form = new FormData();
   form.set("reason", "Cannot attend");
 
-  it("shows the service's sentence", async () => {
-    executeMutationMock.mockRejectedValue(new ApiError(409, REASON));
+  const failure = (status: number, message: string, code?: string) =>
+    new ApiError(status, message, { graphQLErrors: code ? [{ message, extensions: { code } }] : [] });
 
-    await expect(requestRefund("o1", {}, form)).resolves.toEqual({ error: REASON });
+  it.each([
+    ["REFUND_PASS_USED", REASON],
+    ["PASS_CHECK_UNAVAILABLE", "We cannot check your passes right now. Try again later."],
+    ["REFUND_ALREADY_EXISTS", "Refund already requested for this order"],
+  ])("shows the service's sentence for %s", async (code, sentence) => {
+    executeMutationMock.mockRejectedValue(failure(400, sentence, code));
+
+    await expect(requestRefund("o1", {}, form)).resolves.toEqual({ error: sentence });
+  });
+
+  it.each([
+    ["the client stops waiting", failure(502, "The operation was aborted due to timeout")],
+    ["the connection fails", failure(502, "fetch failed")],
+    ["a gateway answers", failure(429, "Too Many Requests")],
+    ["a service fails inside", failure(400, "An unexpected error occurred", "INTERNAL_ERROR")],
+    ["the error has no code", failure(400, "Invalid user identity signature")],
+    ["something else throws", new Error("GraphQL mutation returned no data")],
+  ])("says the result is unconfirmed when %s", async (_, error) => {
+    executeMutationMock.mockRejectedValue(error);
+
+    await expect(requestRefund("o1", {}, form)).resolves.toEqual({
+      error: "We couldn't confirm your refund request. Check your order before trying again.",
+    });
   });
 
   it("shows its own sentence when the router has removed the service's", async () => {

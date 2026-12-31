@@ -295,6 +295,20 @@ export async function initiateTransfer(
   }
 }
 
+/** Refusals whose message the services write for the buyer. */
+const REFUND_REFUSALS = new Set([
+  "REFUND_REASON_REQUIRED",
+  "REFUND_REASON_TOO_LONG",
+  "ORDER_NOT_FOUND",
+  "ORDER_NOT_REFUNDABLE",
+  "ORDER_LOOKUP_FAILED",
+  "PAYMENT_NOT_FOUND",
+  "REFUND_NOT_ALLOWED",
+  "REFUND_ALREADY_EXISTS",
+  "REFUND_PASS_USED",
+  "PASS_CHECK_UNAVAILABLE",
+]);
+
 export async function requestRefund(
   orderId: string,
   _prev: OrderState,
@@ -313,15 +327,19 @@ export async function requestRefund(
     return { success: "Refund request submitted." };
   } catch (error) {
     if (isRedirectError(error)) throw error;
-    const message = error instanceof Error ? error.message : "";
-    // The production router replaces a service's refusal with this text, so the
-    // sentence must hold for a used pass as well as for a passing fault.
-    if (!message || message === "Subgraph errors redacted") {
-      return {
-        error:
-          "Your refund request was not accepted. An order cannot be refunded once one of its passes has been used to enter. Otherwise, try again later.",
-      };
+    if (error instanceof ApiError) {
+      // The production router replaces a service's refusal with this text, so the
+      // sentence must hold for a used pass as well as for a passing fault.
+      if (error.message === "Subgraph errors redacted") {
+        return {
+          error:
+            "Your refund request was not accepted. An order cannot be refunded once one of its passes has been used to enter. Otherwise, try again later.",
+        };
+      }
+      const code = error.body?.graphQLErrors?.[0]?.extensions?.code;
+      if (REFUND_REFUSALS.has(code)) return { error: error.message };
     }
-    return { error: message };
+    // Anything else may have failed after the refund was recorded.
+    return { error: "We couldn't confirm your refund request. Check your order before trying again." };
   }
 }

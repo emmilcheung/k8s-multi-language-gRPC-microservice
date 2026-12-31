@@ -3,6 +3,7 @@ query OrderPage($id: ID!) {
     id
     userId
     status
+    cancelReason
     quantity
     expiresAt
     createdAt
