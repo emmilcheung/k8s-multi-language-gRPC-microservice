@@ -1,5 +1,8 @@
 package com.ticketing.orders.integration;
 
+import java.time.Duration;
+import com.ticketing.orders.repository.AbandonedPurchases;
+import com.ticketing.orders.grpc.ReleaseResult;
 import com.ticketing.orders.exception.PurchaseLimitException;
 import com.ticketing.orders.exception.SeatContentionException;
 import com.ticketing.orders.grpc.AutoAssignAndReserveResponse;
@@ -54,6 +57,8 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 
+import static org.mockito.Mockito.times;
+import static org.mockito.Mockito.verify;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyInt;
@@ -94,6 +99,8 @@ class PurchaseIntentIntegrationTest {
         registry.add("spring.datasource.password", postgres::getPassword);
         registry.add("spring.datasource.driver-class-name", () -> "org.postgresql.Driver");
         registry.add("spring.kafka.bootstrap-servers", kafka::getBootstrapServers);
+        // The retry is run by the tests themselves.
+        registry.add("order.abandoned-release.interval-ms", () -> "3600000");
         registry.add("redis.url", () -> "redis://" + redis.getHost() + ":" + redis.getMappedPort(6379));
     }
 
@@ -142,6 +149,9 @@ class PurchaseIntentIntegrationTest {
 
     @Autowired
     PurchaseAbandonment purchaseAbandonment;
+
+    @Autowired
+    AbandonedPurchases abandonedPurchases;
 
     @LocalServerPort
     int port;
@@ -524,6 +534,119 @@ class PurchaseIntentIntegrationTest {
 
         assertThat(jdbc.queryForList("SELECT reservation_id FROM abandoned_purchases WHERE user_id = ?",
                 UUID.class, userId)).containsExactly(recent);
+    }
+
+    // ── Releases that did not happen ──────────────────────────────────────────
+
+    private void ticketAnswers(UUID reservationId, ReleaseResult result) {
+        when(ticketServiceClient.releaseReservation(reservationId, "ABANDONED")).thenReturn(result);
+    }
+
+    private void venueAnswers(UUID reservationId, ReleaseResult result) {
+        when(venueServiceClient.releaseSeatReservation(reservationId, "ABANDONED")).thenReturn(result);
+    }
+
+    /** Gives up a purchase for which both services answer as given, and lets its retry come due. */
+    private UUID givenUp(String key, ReleaseResult ticket, ReleaseResult venue) {
+        UUID reservationId = IdempotencyKeys.reservationId(userId, key);
+        ticketAnswers(reservationId, ticket);
+        venueAnswers(reservationId, venue);
+        purchaseAbandonment.abandon(userId, key);
+        makeDue(reservationId);
+        return reservationId;
+    }
+
+    private void makeDue(UUID reservationId) {
+        jdbc.update("UPDATE abandoned_purchases SET release_at = now() WHERE reservation_id = ? "
+                + "AND release_at IS NOT NULL", reservationId);
+    }
+
+    private boolean pending(UUID reservationId) {
+        return jdbc.queryForObject("SELECT release_at IS NOT NULL FROM abandoned_purchases "
+                + "WHERE reservation_id = ?", Boolean.class, reservationId);
+    }
+
+    /** A new instance knows only what is stored, as after a restart. */
+    private PurchaseAbandonment restarted() {
+        return new PurchaseAbandonment(abandonedPurchases, ticketServiceClient, venueServiceClient, 15);
+    }
+
+    @ParameterizedTest
+    @EnumSource(Way.class)
+    void aReleaseThatFailedIsRetriedUntilConfirmed(Way way) {
+        boolean ga = way == Way.GENERAL_ADMISSION;
+        UUID reservationId = givenUp("intent-retry-1",
+                ga ? ReleaseResult.UNREACHABLE : ReleaseResult.NOTHING_HELD,
+                ga ? ReleaseResult.NOTHING_HELD : ReleaseResult.UNREACHABLE);
+        assertThat(pending(reservationId)).isTrue();
+
+        if (ga) {
+            ticketAnswers(reservationId, ReleaseResult.RELEASED);
+        } else {
+            venueAnswers(reservationId, ReleaseResult.RELEASED);
+        }
+        restarted().retryReleases();
+
+        assertThat(pending(reservationId)).isFalse();
+        restarted().retryReleases();
+        verify(ticketServiceClient, times(2)).releaseReservation(reservationId, "ABANDONED");
+        verify(venueServiceClient, times(2)).releaseSeatReservation(reservationId, "ABANDONED");
+    }
+
+    @Test
+    void aConfirmedReleaseIsNotRetried() {
+        UUID reservationId = givenUp("intent-retry-2", ReleaseResult.RELEASED, ReleaseResult.NOTHING_HELD);
+
+        assertThat(pending(reservationId)).isFalse();
+    }
+
+    /** A request still running reserves after the purchase was given up and nothing was found. */
+    @Test
+    void aLateReservationIsReleased() {
+        UUID reservationId = givenUp("intent-retry-3",
+                ReleaseResult.NOTHING_HELD, ReleaseResult.NOTHING_HELD);
+        restarted().retryReleases();
+        assertThat(pending(reservationId)).isTrue();
+
+        ticketAnswers(reservationId, ReleaseResult.RELEASED);
+        makeDue(reservationId);
+        restarted().retryReleases();
+
+        assertThat(pending(reservationId)).isFalse();
+    }
+
+    @Test
+    void retryingStopsOnceTheReservationHasExpired() {
+        UUID reservationId = givenUp("intent-retry-4", ReleaseResult.FAILED, ReleaseResult.FAILED);
+        jdbc.update("UPDATE abandoned_purchases SET abandoned_at = now() - interval '17 minutes' "
+                + "WHERE reservation_id = ?", reservationId);
+
+        restarted().retryReleases();
+
+        verify(ticketServiceClient, times(1)).releaseReservation(reservationId, "ABANDONED");
+    }
+
+    @Test
+    void twoProcessesDoNotTakeTheSameRetry() throws Exception {
+        UUID reservationId = givenUp("intent-retry-5", ReleaseResult.FAILED, ReleaseResult.FAILED);
+        try (var other = dataSource.getConnection()) {
+            other.setAutoCommit(false);
+            try (var claim = other.prepareStatement(
+                    "SELECT 1 FROM abandoned_purchases WHERE reservation_id = ? FOR UPDATE")) {
+                claim.setObject(1, reservationId);
+                claim.execute();
+            }
+            // It passes over the locked one rather than waiting for it.
+            assertThat(CompletableFuture.supplyAsync(() -> abandonedPurchases
+                    .claimDueReleases(Duration.ofMinutes(16), Duration.ofSeconds(30), 100))
+                    .get(10, TimeUnit.SECONDS)).doesNotContain(reservationId);
+            other.rollback();
+        }
+
+        assertThat(abandonedPurchases.claimDueReleases(Duration.ofMinutes(16), Duration.ofSeconds(30), 100))
+                .contains(reservationId);
+        assertThat(abandonedPurchases.claimDueReleases(Duration.ofMinutes(16), Duration.ofSeconds(30), 100))
+                .doesNotContain(reservationId);
     }
 
     private void awaitLockWaiters(int waiters) throws InterruptedException {

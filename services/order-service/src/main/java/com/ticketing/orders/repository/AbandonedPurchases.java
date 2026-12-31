@@ -5,6 +5,7 @@ import org.springframework.stereotype.Repository;
 
 import java.time.Duration;
 import java.time.OffsetDateTime;
+import java.util.List;
 import java.util.Optional;
 import java.util.UUID;
 
@@ -36,6 +37,30 @@ public class AbandonedPurchases {
         return Boolean.TRUE.equals(jdbc.queryForObject(
                 "SELECT EXISTS (SELECT 1 FROM abandoned_purchases WHERE reservation_id = ?)",
                 Boolean.class, reservationId));
+    }
+
+    /**
+     * Takes the purchases that are due another release attempt, so that no other
+     * process takes them for {@code retryAfter}.
+     *
+     * @param window how long after it is given up a purchase may still hold anything
+     */
+    public List<UUID> claimDueReleases(Duration window, Duration retryAfter, int limit) {
+        return jdbc.queryForList("""
+                UPDATE abandoned_purchases SET release_at = now() + make_interval(secs => ?)
+                WHERE reservation_id IN (
+                    SELECT reservation_id FROM abandoned_purchases
+                    WHERE abandoned_at > now() - make_interval(secs => ?) AND release_at <= now()
+                    ORDER BY release_at
+                    LIMIT ?
+                    FOR UPDATE SKIP LOCKED)
+                RETURNING reservation_id""",
+                UUID.class, retryAfter.toSeconds(), window.toSeconds(), limit);
+    }
+
+    public void markReleased(UUID reservationId) {
+        jdbc.update("UPDATE abandoned_purchases SET release_at = NULL WHERE reservation_id = ?",
+                reservationId);
     }
 
     public int deleteOlderThan(Duration age) {

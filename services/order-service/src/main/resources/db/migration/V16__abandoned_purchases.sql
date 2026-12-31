@@ -5,6 +5,9 @@ CREATE TABLE abandoned_purchases (
     reservation_id UUID        NOT NULL,
     user_id        UUID        NOT NULL,
     abandoned_at   TIMESTAMPTZ NOT NULL DEFAULT now(),
+    -- When to next try releasing what the purchase holds; null once that is confirmed.
+    -- The default leaves the first try to the request that gives the purchase up.
+    release_at     TIMESTAMPTZ          DEFAULT now() + interval '30 seconds',
     CONSTRAINT pk_abandoned_purchases PRIMARY KEY (reservation_id)
 );
 

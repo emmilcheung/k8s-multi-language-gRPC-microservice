@@ -130,6 +130,7 @@ src/
 
 - The GraphQL mutation `abandonPurchase(idempotencyKey)` answers with the order the signed-in buyer's key made, or gives the key up for good (`orderId: null`). The shop calls it before it starts a purchase under a new key.
 - The database holds the rule (V16): a `BEFORE INSERT` trigger on `orders` and `abandon_purchase()` take the same advisory lock on the reservation id until they commit. So it covers every replica and pods of the previous release. Do not replace it with a check before the insert, and keep both under READ COMMITTED.
+- A release that is not confirmed is stored (`abandoned_purchases.release_at`) and retried every 30 s by any replica, until a service confirms it or the reservation lifetime has passed. "Holds nothing" does not finish it: a request still running may reserve late.
 - A keyed request saves its order only within `order.expiration.minutes + 1` of arriving. Given-up purchases are kept for 7 days (`PurchaseAbandonment.KEPT`), far beyond that and beyond the 20 minutes the shop sends a key for.
 - Giving a purchase up releases its reservation in ticket-service and venue-service (the only case besides `ORDER_TOTAL_TOO_HIGH` where a keyed reservation is released). The release is best-effort and waits at most 2 s; a failed one leaves the places held until the reservation expires.
 - Rollout: order-service, then the router's supergraph, then the client. Rollback: client, router, then order-service. An older order-service still refuses given-up purchases through the trigger (as an internal error), so V16 stays.

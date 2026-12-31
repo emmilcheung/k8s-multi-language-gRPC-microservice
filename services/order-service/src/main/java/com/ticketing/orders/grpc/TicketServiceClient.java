@@ -141,7 +141,7 @@ public class TicketServiceClient {
      * @param reservationId the reservation to release
      * @param reason        human-readable reason (e.g. "COMPENSATION")
      */
-    public void releaseReservation(UUID reservationId, String reason) {
+    public ReleaseResult releaseReservation(UUID reservationId, String reason) {
         try {
             ReleaseReservationRequest request = ReleaseReservationRequest.newBuilder()
                     .setReservationId(reservationId.toString())
@@ -150,17 +150,22 @@ public class TicketServiceClient {
             stub.withDeadlineAfter(WRITE_DEADLINE_SECONDS, TimeUnit.SECONDS)
                     .releaseReservation(request);
             log.info("Compensation release succeeded reservationId={}", reservationId);
+            return ReleaseResult.RELEASED;
         } catch (StatusRuntimeException e) {
             if (e.getStatus().getCode() == Status.Code.NOT_FOUND) {
                 // Expected when an abandoned purchase took nothing here.
                 log.debug("No reservation to release reservationId={}", reservationId);
-                return;
+                return ReleaseResult.NOTHING_HELD;
             }
             // Best-effort: log at WARN so an alert fires, but do not surface to the caller.
             log.warn("Compensation release failed for reservationId={}: gRPC status={}",
                     reservationId, e.getStatus(), e);
+            Status.Code code = e.getStatus().getCode();
+            return code == Status.Code.UNAVAILABLE || code == Status.Code.DEADLINE_EXCEEDED
+                    ? ReleaseResult.UNREACHABLE : ReleaseResult.FAILED;
         } catch (Exception e) {
             log.warn("Compensation release failed for reservationId={}: {}", reservationId, e.getMessage(), e);
+            return ReleaseResult.FAILED;
         }
     }
 
