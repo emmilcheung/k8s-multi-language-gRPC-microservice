@@ -530,7 +530,8 @@ public class OrderService {
      * while the other commits its order. Nothing is oversold: a released reservation cannot be
      * finalized, so if that order is paid it is refunded, see {@link #markComplete}.
      *
-     * <p>Cost: a failed keyed order holds its quota until the reservation expires. The expiry
+     * <p>Cost: a failed keyed order holds its quota until the reservation expires, unless the
+     * buyer gives the purchase up first (see PurchaseAbandonment). The expiry
      * is order.expiration.minutes + 1 (default 16 min, set in this class); ticket-service
      * reclaims it on its next reconciler sweep (reconciler/quota_reconciler.go, 5 min
      * interval), so up to ~21 min. venue-service stores the same expiresAt on the seat

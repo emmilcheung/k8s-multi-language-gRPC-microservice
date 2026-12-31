@@ -136,7 +136,9 @@ public class TicketServiceClient {
      *
      * Called when the DB transaction fails after a successful {@link #reserveQuota} so
      * that inventory is returned to ticket-service immediately rather than waiting for
-     * expiry.  This call is best-effort: if it fails, the expiry worker will clean up.
+     * expiry, and when a buyer gives a purchase up. Never throws; the result says what
+     * came of it. A compensation that fails is left to the expiry worker, while the
+     * release of a given-up purchase is tried again, see PurchaseAbandonment.
      *
      * @param reservationId the reservation to release
      * @param reason        human-readable reason (e.g. "COMPENSATION")
@@ -157,7 +159,7 @@ public class TicketServiceClient {
                 log.debug("No reservation to release reservationId={}", reservationId);
                 return ReleaseResult.NOTHING_HELD;
             }
-            // Best-effort: log at WARN so an alert fires, but do not surface to the caller.
+            // Best-effort: log at WARN so an alert fires, and report it without throwing.
             log.warn("Compensation release failed for reservationId={}: gRPC status={}",
                     reservationId, e.getStatus(), e);
             Status.Code code = e.getStatus().getCode();

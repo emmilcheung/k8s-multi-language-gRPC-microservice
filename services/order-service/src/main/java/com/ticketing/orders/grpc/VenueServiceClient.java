@@ -150,7 +150,8 @@ public class VenueServiceClient {
 
     /**
      * Releases a seat reservation — best-effort, never throws.
-     * Called when the DB transaction fails after a successful gRPC reservation.
+     * Called when the DB transaction fails after a successful gRPC reservation, and when
+     * a buyer gives a purchase up, whose release is tried again if not confirmed.
      *
      * @param reservationId the reservation to release
      * @param reason        human-readable reason (e.g. "COMPENSATION")
