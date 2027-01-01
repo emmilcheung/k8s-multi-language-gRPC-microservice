@@ -647,6 +647,44 @@ describe("an order the page says was placed", () => {
       buy("t", { kind: "ga", place, abandon, identify }, form, openedAt)
     ).resolves.toEqual({ orderId: "order-2" });
   });
+
+  it("was not shown by a notice that had expired when the buyer came back to it", async () => {
+    let visibility: DocumentVisibilityState = "visible";
+    vi.spyOn(document, "visibilityState", "get").mockImplementation(() => visibility);
+    const { PurchaseRecovery } = await import("@/components/purchase-recovery");
+    const { buy } = await import("@/lib/purchase-intent");
+    const sentAt = Date.now();
+    const request = {
+      key: "b",
+      buyer: "buyer-1",
+      kind: "ga",
+      fields: [["quantity", "1"]],
+      startedAt: sentAt,
+      sentAt,
+    };
+    window.localStorage.setItem("purchase:t:buyer-1:b:1", JSON.stringify(request));
+    render(<PurchaseRecovery ticketId="t" />);
+    await waitFor(() => expect(notice()).toBeInTheDocument());
+
+    // The order is found while the tab is in the background.
+    visibility = "hidden";
+    const made = { ...request, answeredAt: sentAt, orderId: "order-late" };
+    window.localStorage.setItem("purchase:t:buyer-1:b:2", JSON.stringify(made));
+    fireEvent(window, new StorageEvent("storage"));
+    await screen.findByText(/Your order was placed/);
+    vi.setSystemTime(Date.now() + 21 * 60_000);
+    visibility = "visible";
+    await act(async () => void fireEvent(document, new Event("visibilitychange")));
+
+    const form = new FormData();
+    form.set("quantity", "2");
+    const place = async () => ({ orderId: "order-2" });
+    const abandon = async () => ({ abandoned: true });
+    const identify = async () => "buyer-1";
+    await expect(
+      buy("t", { kind: "ga", place, abandon, identify }, form, Date.now())
+    ).resolves.toEqual({ orderId: "order-late", earlier: true });
+  });
 });
 
 describe("a refusal that is answered", () => {

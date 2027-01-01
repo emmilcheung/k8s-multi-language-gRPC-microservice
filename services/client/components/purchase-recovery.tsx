@@ -107,7 +107,12 @@ export function PurchaseRecovery({ ticketId }: { ticketId: string }) {
 
   const placed =
     purchase?.status === "ordered" && watched === key ? purchase.orderId : undefined;
-  useOrderShown(placed);
+  // The notice goes once the purchase has expired or another has taken its place.
+  const stillPlaced = useCallback(
+    (orderId: string) => shownPurchase(ticketId)?.orderId === orderId,
+    [ticketId]
+  );
+  useOrderShown(placed, stillPlaced);
 
   const myOrders = (
     <Link href="/orders" className="font-semibold underline">
