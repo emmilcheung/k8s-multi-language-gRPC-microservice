@@ -619,3 +619,44 @@ func TestPassReturn_ShouldPutAFailingNoticeBack_WithoutHoldingUpOthers(t *testin
 	require.NoError(t, err, "the failing notice is not due again yet")
 	require.Zero(t, n)
 }
+
+// A claim that reaches MongoDB after its caller gave up must not land: its entry
+// is gone from the ticket by then, so the row would carry a token that lowers
+// nothing and the places would never come back. The server refuses the first
+// send; the same command is then sent again, as a late arrival would be.
+func TestPassReturn_ShouldRefuseAClaimThatArrivesAfterItsCallerGaveUp(t *testing.T) {
+	e := seedReturn(t)
+	ctx := context.Background()
+	require.NoError(t, e.finalise())
+
+	var claim bson.Raw
+	matches := stepClaim.match()
+	e.faultCommand(t, stepClaim.command, func(name string, cmd []byte) bool {
+		if !matches(name, cmd) {
+			return false
+		}
+		claim = append(bson.Raw(nil), cmd...) // the driver reuses the buffer
+		return true
+	}, faultReject)
+	require.Error(t, e.refund(0, false))
+	require.NotEmpty(t, claim)
+
+	var sent bson.D
+	require.NoError(t, bson.Unmarshal(claim, &sent))
+	var late bson.D
+	for _, field := range sent {
+		switch field.Key {
+		case "lsid", "txnNumber", "$clusterTime", "$db", "$readPreference": // of the first send's session
+		default:
+			late = append(late, field)
+		}
+	}
+	var reply bson.M
+	require.NoError(t, e.resv.Database().RunCommand(ctx, late).Decode(&reply))
+	require.Nil(t, reply["value"], "the late claim matched the reservation")
+	e.requireNotOversold(t)
+	require.Equal(t, countsSold, e.returnCounts(t))
+
+	e.recoverReturns(t)
+	e.requireSettled(t, countsReturned)
+}
