@@ -52,7 +52,7 @@ For this release, `eventId` is derived from ticket metadata and uses the ticket 
 
 ### Refunds
 
-The first time `orders.order.refunded` arrives for an order, the service revokes the order's unused passes and, in the same transaction, queues one `attendance.order.passes_revoked` event (partition key `orderId`):
+When this version first records an order's refund from `orders.order.refunded`, it revokes the order's unused passes and, in the same transaction, queues one `attendance.order.passes_revoked` event (partition key `orderId`):
 
 | `data` field | Meaning |
 |---|---|
@@ -63,7 +63,7 @@ The first time `orders.order.refunded` arrives for an order, the service revokes
 
 Once the event is out, no unused pass of the order can enter. Delivery is at least once, so consumers must be idempotent on `orderId`. Refunds processed before this event existed, or by pods without it during a rolling update or after a rollback, have none.
 
-A record that cannot be delivered, such as when its topic is missing, is retried with no attempt limit and holds back newer records (all of them with one replica). The relay ticks every 2 s. With the topic missing, each send first waits out its 10 s message timeout, so attempts are about 10 s apart.
+A record that cannot be delivered, such as when its topic is missing, is retried with no attempt limit and holds back newer records (all of them with one replica). The relay ticks every 2 s and the producer uses a 10 s message timeout. While the topic is missing, a send can time out or fail sooner with an unknown-topic error, so retry intervals can vary.
 
 Where `kafkaTopics.enabled` is true (the chart default), a `post-install,post-upgrade` hook Job creates `attendance.order.passes_revoked` and its dead-letter topic. New pods can run before the Job has.
 
