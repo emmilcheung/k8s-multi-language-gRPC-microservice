@@ -52,18 +52,18 @@ For this release, `eventId` is derived from ticket metadata and uses the ticket 
 
 ### Refunds
 
-When `orders.order.refunded` arrives, the service revokes the order's unused passes and, in the same transaction, queues one `attendance.order.passes_revoked` event (partition key `orderId`):
+The first time `orders.order.refunded` arrives for an order, the service revokes the order's unused passes and, in the same transaction, queues one `attendance.order.passes_revoked` event (partition key `orderId`):
 
 | `data` field | Meaning |
 |---|---|
 | `orderId` | The refunded order |
 | `usedQuantity` | How many of its passes had already been used to enter |
 | `usedSeatIds` | Seats of those used passes, priced-zone places included; empty for general admission |
-| `usedUnknown` | A used pass cannot be tied to its seat or unit; consumers return none of the order's places |
+| `usedUnknown` | A used pass cannot be tied to its seat or unit; consumers must return none of the order's places |
 
 Once the event is out, no unused pass of the order can enter. Delivery is at least once, so consumers must be idempotent on `orderId`. Refunds processed before this event existed, or by pods without it during a rolling update or after a rollback, have none.
 
-A record that cannot be delivered, such as when its topic is missing, is retried with no attempt limit and holds back newer records (all of them with one replica). The relay ticks every 2 s, but each send first waits out its 10 s message timeout, so with the topic missing attempts are about 10 s apart.
+A record that cannot be delivered, such as when its topic is missing, is retried with no attempt limit and holds back newer records (all of them with one replica). The relay ticks every 2 s. With the topic missing, each send first waits out its 10 s message timeout, so attempts are about 10 s apart.
 
 Where `kafkaTopics.enabled` is true (the chart default), a `post-install,post-upgrade` hook Job creates `attendance.order.passes_revoked` and its dead-letter topic. New pods can run before the Job has.
 
