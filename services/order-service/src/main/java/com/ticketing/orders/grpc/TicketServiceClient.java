@@ -3,6 +3,9 @@ package com.ticketing.orders.grpc;
 import com.google.protobuf.Timestamp;
 import io.github.resilience4j.circuitbreaker.CallNotPermittedException;
 import io.github.resilience4j.circuitbreaker.annotation.CircuitBreaker;
+import io.grpc.Channel;
+import io.grpc.ConnectivityState;
+import io.grpc.ManagedChannel;
 import io.grpc.Status;
 import io.grpc.StatusRuntimeException;
 import org.slf4j.Logger;
@@ -48,6 +51,32 @@ public class TicketServiceClient {
 
     public TicketServiceClient(TicketServiceGrpc.TicketServiceBlockingStub stub) {
         this.stub = stub;
+    }
+
+    /** Connects to ticket-service now if it was unreachable, see {@link #connectNow}. */
+    public void reconnect() {
+        connectNow(stub.getChannel());
+    }
+
+    /**
+     * gRPC waits longer after each failed connection, up to about two minutes, and
+     * fails every call at once until it tries again. This connects now, and returns
+     * once connected or after a second. It does nothing to a connection that works.
+     */
+    static void connectNow(Channel channel) {
+        if (!(channel instanceof ManagedChannel managed)) {
+            return;
+        }
+        managed.resetConnectBackoff();
+        long until = System.nanoTime() + TimeUnit.SECONDS.toNanos(1);
+        while (managed.getState(true) != ConnectivityState.READY && System.nanoTime() < until) {
+            try {
+                Thread.sleep(20);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                return;
+            }
+        }
     }
 
     // ── Legacy / deprecated ──────────────────────────────────────────────────────

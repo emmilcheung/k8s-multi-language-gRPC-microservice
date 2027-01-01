@@ -41,6 +41,11 @@ public class VenueServiceClient {
         this.stub = stub;
     }
 
+    /** Connects to venue-service now if it was unreachable, see {@link TicketServiceClient#connectNow}. */
+    public void reconnect() {
+        TicketServiceClient.connectNow(stub.getChannel());
+    }
+
     // ── Plan metadata ────────────────────────────────────────────────────────
 
     /**
