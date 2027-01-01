@@ -7,6 +7,7 @@ import { ApiError } from "@/lib/api-error";
 import { executeQuery } from "@/lib/graphql/execute";
 import { AdmissionPassesDocument, type AdmissionPassesQuery } from "@/lib/graphql/generated";
 import { coerceOrderStatus } from "@/lib/order-status";
+import { withTimeLimit } from "@/lib/time-limit";
 import type { Order } from "@/lib/types";
 
 export type OrderLookup =
@@ -41,6 +42,25 @@ export async function loadHeldPasses(
     return data.admissionPasses;
   } catch {
     return null;
+  }
+}
+
+export const PASS_USED_REFUND_REASON =
+  "A pass from this order has been used to enter, so it cannot be refunded.";
+
+/**
+ * Whether a pass the viewer holds for this order was used to enter. False when
+ * that could not be looked up in time: the page then offers the refund, and the
+ * request itself is checked, including passes since sent to someone else.
+ */
+export async function holdsUsedPass(ticketId: string, orderId: string, cookie: string): Promise<boolean> {
+  try {
+    const { admissionPasses } = await withTimeLimit(2_000, (signal) =>
+      executeQuery(AdmissionPassesDocument, { ticketId, orderId }, { cookie, signal })
+    );
+    return admissionPasses.passes.some(({ pass }) => pass.status === "USED" || Boolean(pass.usedAt));
+  } catch {
+    return false;
   }
 }
 

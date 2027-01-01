@@ -10,6 +10,7 @@ import type { Order, SavedPaymentMethod } from "@/lib/types";
 import { STATUS_LABEL, STATUS_BADGE, coerceOrderStatus } from "@/lib/order-status";
 import { compareSeatLabels, seatParts, standingPlace } from "@/lib/seat-label";
 import { loadSeatNames } from "@/lib/seat-names";
+import { holdsUsedPass, PASS_USED_REFUND_REASON } from "@/lib/admission-passes";
 import { formatCents, formatPrice } from "@/lib/money";
 import { calculateOrderTotal } from "@/lib/order-utils";
 import { Badge } from "@/components/ui/badge";
@@ -126,9 +127,12 @@ export default async function OrderDetailPage({ params }: Props) {
     redirect(`/checkout/recover?orderId=${order.id}`);
   }
 
-  const nameFor = order.seats?.length
-    ? await loadSeatNames(order.ticket.id, order.seats, cookieStore.toString())
-    : null;
+  const [nameFor, passUsed] = await Promise.all([
+    order.seats?.length
+      ? loadSeatNames(order.ticket.id, order.seats, cookieStore.toString())
+      : null,
+    order.status === "complete" && holdsUsedPass(order.ticket.id, order.id, cookieStore.toString()),
+  ]);
 
   return (
     <div className="flex flex-col gap-8 max-w-4xl mx-auto">
@@ -405,12 +409,16 @@ export default async function OrderDetailPage({ params }: Props) {
               >
                 Send to friend
               </Link>
-              <Link
-                href={`/orders/${order.id}/refund`}
-                className={cn(buttonVariants({ variant: "ghost", size: "default" }), "w-full")}
-              >
-                Request refund
-              </Link>
+              {passUsed ? (
+                <p className="text-sm text-mute">{PASS_USED_REFUND_REASON}</p>
+              ) : (
+                <Link
+                  href={`/orders/${order.id}/refund`}
+                  className={cn(buttonVariants({ variant: "ghost", size: "default" }), "w-full")}
+                >
+                  Request refund
+                </Link>
+              )}
             </CardContent>
           </Card>
         )}

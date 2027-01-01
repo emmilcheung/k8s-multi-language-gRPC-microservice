@@ -4,6 +4,7 @@ import {
   ConflictException,
   InternalServerErrorException,
   NotFoundException,
+  ServiceUnavailableException,
 } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { PinoLogger } from 'nestjs-pino';
@@ -177,6 +178,12 @@ function makeOrderServiceClient() {
   };
 }
 
+function makeAttendanceServiceClient() {
+  return {
+    hasUsedPass: vi.fn().mockResolvedValue(false),
+  };
+}
+
 function makeLogger() {
   return {
     info: vi.fn(),
@@ -216,8 +223,16 @@ function makeDb(txInsertReturn: Payment | null = null) {
     insert: vi.fn().mockReturnValue(insertChain),
     update: vi.fn().mockReturnValue(updateChain),
   };
+  // Live refunds already recorded for the order.
+  const selectChain = {
+    from: vi.fn().mockReturnThis(),
+    where: vi.fn().mockReturnThis(),
+    limit: vi.fn().mockResolvedValue([]),
+  };
 
   return {
+    select: vi.fn().mockReturnValue(selectChain),
+    _selectChain: selectChain,
     // Execute the callback synchronously with the mock tx
     transaction: vi.fn().mockImplementation(async (cb: (tx: MockTx) => Promise<unknown>) => {
       return cb(tx);
@@ -236,8 +251,9 @@ function createService(params: {
   paymentVaultProvider: PaymentVaultProviderMock;
   config: ConfigMock;
   db: DbMock;
+  attendance?: ReturnType<typeof makeAttendanceServiceClient>;
 }): PaymentsService {
-  return new PaymentsService(
+  const service = new PaymentsService(
     params.logger as unknown as PinoLogger,
     params.repo as unknown as PaymentsRepository,
     params.orderServiceClient as unknown as OrderServiceClient,
@@ -246,6 +262,10 @@ function createService(params: {
     params.config as unknown as ConfigService,
     params.db as unknown as DrizzleDB,
   );
+  // Nest injects this one as a property.
+  return Object.assign(service, {
+    attendanceServiceClient: params.attendance ?? makeAttendanceServiceClient(),
+  });
 }
 
 // ── Tests ─────────────────────────────────────────────────────────────────────
@@ -862,6 +882,7 @@ describe('PaymentsService.requestRefund', () => {
   let config: ReturnType<typeof makeConfig>;
   let db: ReturnType<typeof makeDb>;
   let orderServiceClient: ReturnType<typeof makeOrderServiceClient>;
+  let attendance: ReturnType<typeof makeAttendanceServiceClient>;
   let service: PaymentsService;
 
   beforeEach(() => {
@@ -872,8 +893,10 @@ describe('PaymentsService.requestRefund', () => {
     config = makeConfig();
     db = makeDb();
     orderServiceClient = makeOrderServiceClient();
+    attendance = makeAttendanceServiceClient();
 
     service = createService({
+      attendance,
       logger,
       repo,
       orderServiceClient,
@@ -1008,6 +1031,93 @@ describe('PaymentsService.requestRefund', () => {
         userId: '22222222-2222-4222-8222-222222222222',
       }),
     ).rejects.toThrow(ConflictException);
+  });
+
+  function requestBy(payment: Payment) {
+    return service.requestRefund({
+      orderId: payment.orderId,
+      reason: 'Cannot attend',
+      userId: payment.userId,
+      userIdSig: 'sig-1',
+    });
+  }
+
+  it('requestRefund should refuse and record nothing when a pass from the order was used', async () => {
+    const payment = makePayment({ status: PAYMENT_STATUS.COMPLETED });
+    refundableOrder(payment);
+    attendance.hasUsedPass.mockResolvedValue(true);
+
+    await expect(requestBy(payment)).rejects.toMatchObject({
+      status: 409,
+      response: { error: { code: 'REFUND_PASS_USED' } },
+    });
+
+    expect(attendance.hasUsedPass).toHaveBeenCalledWith(payment.orderId, payment.userId, 'sig-1');
+    expect(db.transaction).not.toHaveBeenCalled();
+  });
+
+  it('requestRefund should record nothing when attendance-service cannot answer', async () => {
+    const payment = makePayment({ status: PAYMENT_STATUS.COMPLETED });
+    refundableOrder(payment);
+    attendance.hasUsedPass.mockRejectedValue(new ServiceUnavailableException());
+
+    await expect(requestBy(payment)).rejects.toThrow(ServiceUnavailableException);
+
+    expect(db.transaction).not.toHaveBeenCalled();
+  });
+
+  // Its passes may already be revoked, and the answer must not depend on attendance-service.
+  it('requestRefund should report a refund under way without asking about passes', async () => {
+    const payment = makePayment({ status: PAYMENT_STATUS.COMPLETED });
+    refundableOrder(payment);
+    db._selectChain.limit.mockResolvedValue([{ id: 'ref-1' }]);
+    attendance.hasUsedPass.mockRejectedValue(new ServiceUnavailableException());
+
+    await expect(requestBy(payment)).rejects.toMatchObject({
+      response: { error: { code: 'REFUND_ALREADY_EXISTS' } },
+    });
+
+    expect(attendance.hasUsedPass).not.toHaveBeenCalled();
+    expect(db.transaction).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['another user', PAYMENT_STATUS.COMPLETED, 'someone-else', 'PAYMENT_NOT_FOUND'],
+    ['an already refunded payment', PAYMENT_STATUS.REFUNDED, null, 'REFUND_ALREADY_EXISTS'],
+    ['an unpaid order', PAYMENT_STATUS.PENDING, null, 'REFUND_NOT_ALLOWED'],
+  ])(
+    'requestRefund should not ask about passes when refusing %s',
+    async (_, status, requester, code) => {
+      const payment = makePayment({ status });
+      refundableOrder(payment);
+
+      await expect(
+        service.requestRefund({
+          orderId: payment.orderId,
+          reason: 'Cannot attend',
+          userId: requester ?? payment.userId,
+        }),
+      ).rejects.toMatchObject({ response: { error: { code } } });
+
+      expect(attendance.hasUsedPass).not.toHaveBeenCalled();
+    },
+  );
+
+  it('processOrderUnfulfillableEvent should refund without asking about passes', async () => {
+    const payment = makePayment({ status: PAYMENT_STATUS.COMPLETED });
+    repo.findByOrderId.mockResolvedValue(payment);
+    attendance.hasUsedPass.mockResolvedValue(true);
+    db._insertChain.returning.mockResolvedValueOnce([{ id: 'ref-1' }]);
+
+    await service.processOrderUnfulfillableEvent({
+      orderId: payment.orderId,
+      reason: 'SEATS_UNAVAILABLE',
+    });
+
+    expect(db._insertChain.values).toHaveBeenCalledWith(
+      expect.objectContaining({ topic: 'payments.refund.requested' }),
+    );
+    expect(attendance.hasUsedPass).not.toHaveBeenCalled();
   });
 });
 
