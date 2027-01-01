@@ -15,7 +15,6 @@ import { calculateOrderTotal } from "@/lib/order-utils";
 import { Badge } from "@/components/ui/badge";
 import { buttonVariants } from "@/components/ui/button-variants";
 import { OrderPaymentForm } from "@/components/order-payment-form";
-import { OrderShown } from "@/components/order-shown";
 import { Card, CardContent } from "@/components/ui/card";
 import { HoldTimerRibbon, Divider } from "@/components/system";
 import { cn } from "@/lib/utils";
@@ -31,7 +30,6 @@ import {
 
 interface Props {
   params: Promise<{ orderId: string }>;
-  searchParams?: Promise<{ earlier?: string }>;
 }
 
 export async function generateMetadata({ params }: Props) {
@@ -95,10 +93,8 @@ const STEP_ORDER: Record<Order["status"], number> = {
   complete: 2,
 };
 
-export default async function OrderDetailPage({ params, searchParams }: Props) {
+export default async function OrderDetailPage({ params }: Props) {
   const { orderId } = await params;
-  // Set when a buy button led here instead of ordering what was selected.
-  const earlier = (await searchParams)?.earlier === "1";
 
   const cookieStore = await cookies();
   if (!cookieStore.get("token")?.value) {
@@ -153,14 +149,6 @@ export default async function OrderDetailPage({ params, searchParams }: Props) {
         <ArrowLeft className="w-3.5 h-3.5" />
         My Orders
       </Link>
-
-      <OrderShown orderId={order.id} />
-
-      {earlier && (
-        <p role="status" className="rounded-xl border border-line bg-card px-4 py-3 text-sm">
-          This is your earlier order. Your new selection was not ordered.
-        </p>
-      )}
 
       {/* Hold Timer Ribbon (top-mounted for created/awaiting_payment) */}
       {showHoldTimer && (

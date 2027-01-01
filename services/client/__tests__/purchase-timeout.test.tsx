@@ -144,7 +144,7 @@ const ways = {
   "general admission": {
     open: async () => {
       const PurchaseButton = await purchaseButton();
-      return <PurchaseButton ticketId="t" />;
+      return <PurchaseButton ticketId="t" maxQuantity={4} />;
     },
     press: async () => fireEvent.click(screen.getByRole("button", { name: "Purchase Ticket" })),
     busy: /Processing/,
@@ -291,6 +291,183 @@ describe.each(Object.keys(ways) as (keyof typeof ways)[])("buying %s", (way) => 
   });
 });
 
+/** The quantity field of each way that has one. */
+const quantities = {
+  "general admission": "Quantity",
+  "chosen seats": undefined,
+  "priced zones": "Quantity",
+  "automatically assigned seats": "Number of seats",
+} as const;
+
+describe.each(Object.keys(ways) as (keyof typeof ways)[])(
+  "an order that was not simply confirmed, buying %s",
+  (way) => {
+    const field = () =>
+      quantities[way] ? screen.getByLabelText<HTMLInputElement>(quantities[way]) : undefined;
+    const dialog = () => screen.queryByRole("alertdialog");
+    const choose = (name: string) => fireEvent.click(screen.getByRole("button", { name }));
+
+    /**
+     * A saved order hidden by an error, which the next press got; then the buyer
+     * is back on the buy view and has pressed for three places.
+     */
+    async function asked() {
+      // Twice, as the action itself asks once more after an error.
+      shop.steps = Array(2).fill("saved, answered with an error");
+      const first = await open(way);
+      await first.press();
+      await waitFor(() => expect(shop.keys).toHaveLength(2));
+      await passes(6_000);
+      await first.press();
+      await waitFor(() => expect(push).toHaveBeenCalledWith("/orders/order-1"));
+      first.unmount();
+      push.mockClear();
+      await passes(6_000);
+
+      const view = await open(way);
+      if (field()) fireEvent.change(field()!, { target: { value: "3" } });
+      await view.press();
+      await screen.findByRole("alertdialog");
+      return view;
+    }
+
+    it("asks instead of ordering", async () => {
+      await asked();
+
+      expect(dialog()).toHaveTextContent(
+        "An earlier purchase did become an order (ORDER-1). Nothing has been ordered now."
+      );
+      await waitFor(() =>
+        expect(screen.getByRole("button", { name: "View that order" })).toHaveFocus()
+      );
+      expect(push).not.toHaveBeenCalled();
+      expect(shop.orders.size).toBe(1);
+      expect(shop.keys).toHaveLength(3);
+    });
+
+    it.each(["the close button", "the Escape key"])(
+      "orders nothing and keeps the selection when closed with %s, and asks again",
+      async (how) => {
+        const view = await asked();
+
+        if (how === "the close button") choose("Close");
+        else fireEvent.keyDown(document.activeElement!, { key: "Escape" });
+
+        await waitFor(() => expect(dialog()).toBeNull());
+        expect(shop.keys).toHaveLength(3);
+        expect(push).not.toHaveBeenCalled();
+        if (field()) expect(field()).toHaveValue(3);
+
+        await view.press();
+        await screen.findByRole("alertdialog");
+        expect(shop.keys).toHaveLength(3);
+      }
+    );
+
+    it("makes one new order of the selection for Buy another, also pressed twice", async () => {
+      await asked();
+
+      const another = screen.getByRole("button", { name: "Buy another" });
+      fireEvent.click(another);
+      fireEvent.click(another);
+
+      await waitFor(() => expect(push).toHaveBeenCalledWith("/orders/order-2"));
+      expect(shop.orders.size).toBe(2);
+      expect(new Set(shop.keys).size).toBe(2);
+      if (field()) {
+        const made = records("buyer-1").find((record) => record.orderId === "order-2")!;
+        const sent = made.fields as unknown as [string, string][];
+        expect(Object.fromEntries(sent).quantity).toBe("3");
+      }
+    });
+
+    it("goes to the earlier order when that is chosen", async () => {
+      await asked();
+
+      choose("View that order");
+
+      expect(push).toHaveBeenCalledWith("/orders/order-1");
+      await waitFor(() => expect(dialog()).toBeNull());
+      expect(shop.keys).toHaveLength(3);
+    });
+  }
+);
+
+describe("a buyer whose order was found after a lost reply", () => {
+  const way = "general admission";
+  const question = () => screen.findByRole("alertdialog");
+
+  /** The page checks, finds the order, says so and goes to it. */
+  async function found() {
+    shop.steps = ["saved, answer lost"];
+    const view = await open(way);
+    await view.press();
+    await waitFor(() => expect(notice()).toBeInTheDocument());
+    await passes(6_000);
+    await waitFor(() => expect(push).toHaveBeenCalledWith("/orders/order-1"));
+    await screen.findByText(/Your order was placed/);
+    await waitFor(() => expect(button()).toBeEnabled());
+    push.mockClear();
+    await passes(6_000);
+    return view;
+  }
+
+  /** The same storage, and the page's modules loaded afresh. */
+  async function loadedAgain(view: Awaited<ReturnType<typeof found>>) {
+    window.dispatchEvent(new Event("pagehide"));
+    view.unmount();
+    vi.resetModules();
+    return open(way);
+  }
+
+  it("is asked by the buy button under the notice of that order", async () => {
+    const view = await found();
+
+    await view.press();
+
+    await question();
+    expect(shop.orders.size).toBe(1);
+  });
+
+  /** A tab that has never had the order on screen. */
+  async function newTab(first: Awaited<ReturnType<typeof found>>) {
+    window.sessionStorage.clear();
+    first.unmount();
+    vi.resetModules();
+    return open(way);
+  }
+
+  it("is asked in a duplicate of a tab that has been to the order", async () => {
+    const view = await loadedAgain(await found());
+
+    await view.press();
+
+    await question();
+    expect(shop.orders.size).toBe(1);
+  });
+
+  it("is told that nothing was ordered, in a new tab buying the same again", async () => {
+    const view = await newTab(await found());
+
+    await view.press();
+
+    expect(await question()).toHaveTextContent("Nothing has been ordered now.");
+    expect(push).not.toHaveBeenCalled();
+  });
+
+  it("can buy another once the hold of that order has run out", async () => {
+    const first = await found();
+    await passes(16 * 60_000);
+    const view = await newTab(first);
+
+    await view.press();
+    await question();
+    fireEvent.click(screen.getByRole("button", { name: "Buy another" }));
+
+    await waitFor(() => expect(push).toHaveBeenCalledWith("/orders/order-2"));
+  });
+});
+
 describe("an unanswered purchase", () => {
   const way = "general admission";
 
@@ -345,7 +522,7 @@ describe("an unanswered purchase", () => {
     expect(shop.keys.at(-1)).not.toBe(shop.keys[0]);
   });
 
-  it("leads Start a new order to the saved order instead of making a second", async () => {
+  it("asks about the saved order that Start a new order turns up, and makes no second", async () => {
     shop.steps = ["saved, answer lost", ...Array(40).fill("saved, answered with an error")];
     const { press } = await open(way);
     await press();
@@ -355,7 +532,8 @@ describe("an unanswered purchase", () => {
     await waitFor(() => expect(button()).toBeEnabled());
     await press();
 
-    await waitFor(() => expect(push).toHaveBeenCalledWith("/orders/order-1?earlier=1"));
+    await screen.findByRole("alertdialog");
+    expect(push).not.toHaveBeenCalled();
     expect(shop.orders.size).toBe(1);
   });
 
@@ -610,80 +788,6 @@ describe("a second tab showing the same purchase", () => {
     await waitFor(() => expect(push).toHaveBeenCalledWith("/orders/order-1"));
     expect(shop.orders.size).toBe(1);
     expect(shop.keys).toHaveLength(1);
-  });
-});
-
-describe("an order the page says was placed", () => {
-  it("does not hold back the next purchase in that tab", async () => {
-    const openedAt = Date.now();
-    const { PurchaseRecovery } = await import("@/components/purchase-recovery");
-    const { buy } = await import("@/lib/purchase-intent");
-    const request = {
-      key: "a",
-      buyer: "buyer-1",
-      kind: "ga",
-      fields: [["quantity", "1"]],
-      startedAt: openedAt,
-      sentAt: openedAt,
-    };
-    window.localStorage.setItem("purchase:t:buyer-1:a:1", JSON.stringify(request));
-    render(<PurchaseRecovery ticketId="t" />);
-    await waitFor(() => expect(notice()).toBeInTheDocument());
-
-    // Another tab's repeat gets the order.
-    await passes(1_000);
-    const made = { ...request, sentAt: Date.now(), answeredAt: Date.now(), orderId: "order-placed" };
-    window.localStorage.setItem("purchase:t:buyer-1:a:2", JSON.stringify(made));
-    fireEvent(window, new StorageEvent("storage"));
-    await screen.findByText(/Your order was placed/);
-    await passes(6_000);
-
-    const form = new FormData();
-    form.set("quantity", "2");
-    const place = async () => ({ orderId: "order-2" });
-    const abandon = async () => ({ abandoned: true });
-    const identify = async () => "buyer-1";
-    await expect(
-      buy("t", { kind: "ga", place, abandon, identify }, form, openedAt)
-    ).resolves.toEqual({ orderId: "order-2" });
-  });
-
-  it("was not shown by a notice that had expired when the buyer came back to it", async () => {
-    let visibility: DocumentVisibilityState = "visible";
-    vi.spyOn(document, "visibilityState", "get").mockImplementation(() => visibility);
-    const { PurchaseRecovery } = await import("@/components/purchase-recovery");
-    const { buy } = await import("@/lib/purchase-intent");
-    const sentAt = Date.now();
-    const request = {
-      key: "b",
-      buyer: "buyer-1",
-      kind: "ga",
-      fields: [["quantity", "1"]],
-      startedAt: sentAt,
-      sentAt,
-    };
-    window.localStorage.setItem("purchase:t:buyer-1:b:1", JSON.stringify(request));
-    render(<PurchaseRecovery ticketId="t" />);
-    await waitFor(() => expect(notice()).toBeInTheDocument());
-
-    // The order is found while the tab is in the background.
-    visibility = "hidden";
-    const made = { ...request, answeredAt: sentAt, orderId: "order-late" };
-    window.localStorage.setItem("purchase:t:buyer-1:b:2", JSON.stringify(made));
-    fireEvent(window, new StorageEvent("storage"));
-    await screen.findByText(/Your order was placed/);
-    vi.setSystemTime(Date.now() + 21 * 60_000);
-    visibility = "visible";
-    await act(async () => void fireEvent(document, new Event("visibilitychange")));
-
-    const form = new FormData();
-    form.set("quantity", "2");
-    const place = async () => ({ orderId: "order-2" });
-    const abandon = async () => ({ abandoned: true });
-    const identify = async () => "buyer-1";
-    await expect(
-      buy("t", { kind: "ga", place, abandon, identify }, form, Date.now())
-    ).resolves.toEqual({ orderId: "order-late", earlier: true });
   });
 });
 

@@ -12,6 +12,7 @@ import { cn } from "@/lib/utils";
 import { ShoppingCart, Loader2, AlertCircle } from "lucide-react";
 import { createOrder } from "@/app/actions/orders";
 import { usePurchase } from "@/components/use-purchase";
+import { EarlierOrderQuestion } from "@/components/earlier-order-question";
 
 interface PurchaseButtonProps {
   ticketId: string;
@@ -29,11 +30,12 @@ export function PurchaseButton({ ticketId, maxQuantity = 1, compact = false }: P
   const quantityId = useId();
   const limitId = useId();
   const boundAction = createOrder.bind(null, ticketId);
-  const [state, formAction, pending] = usePurchase(ticketId, "ga", boundAction);
+  const [state, formAction, pending, keepForm, question] = usePurchase(ticketId, "ga", boundAction);
 
   return (
     <form
       action={formAction}
+      ref={keepForm}
       className={cn("w-full flex gap-3", compact ? "flex-row flex-wrap items-end" : "flex-col")}
     >
       {state?.error && (
@@ -94,6 +96,7 @@ export function PurchaseButton({ ticketId, maxQuantity = 1, compact = false }: P
           </>
         )}
       </Button>
+      <EarlierOrderQuestion {...question} />
     </form>
   );
 }

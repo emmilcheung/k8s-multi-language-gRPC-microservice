@@ -34,8 +34,6 @@ export interface PlaceOrderState {
   unanswered?: boolean;
   /** The purchase being sent again belongs to another account. Nothing was sent. */
   otherBuyer?: boolean;
-  /** `orderId` is that of an earlier purchase; what was just selected was not ordered. */
-  earlier?: boolean;
 }
 
 /** What came of giving up a purchase. Nothing set: it is not known. */

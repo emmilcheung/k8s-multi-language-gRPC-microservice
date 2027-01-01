@@ -9,6 +9,7 @@
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { PlaceOrderState } from "@/app/actions/orders";
+import type { PressOutcome, Question } from "@/lib/purchase-intent";
 import { fakeIndexedDB } from "./fake-indexeddb";
 
 type Reply = PlaceOrderState | "redirect";
@@ -47,15 +48,10 @@ const save = (key: string): PlaceOrderState => {
 /** Every request any tab has sent, in the order they left. */
 let requests: Request[] = [];
 
-async function tab(buyer = "buyer-1", looking = () => true) {
+async function tab(buyer = "buyer-1") {
   vi.resetModules();
   const page = await import("@/lib/purchase-intent");
   page.setAccount(buyer);
-  /** An order page the tab goes to is seen only while the buyer is looking at it. */
-  const land = (outcome: PlaceOrderState) => {
-    if (outcome.orderId && looking()) page.orderShown(outcome.orderId);
-    return outcome;
-  };
   const place = (_previous: PlaceOrderState, form: FormData) =>
     new Promise<PlaceOrderState>((resolve, reject) => {
       const request: Request = {
@@ -71,10 +67,10 @@ async function tab(buyer = "buyer-1", looking = () => true) {
     });
 
   /** Runs `act` until it has ended or sent its request, whichever comes first. */
-  async function untilSent(act: () => Promise<PlaceOrderState>) {
+  async function untilSent(act: () => Promise<PressOutcome>) {
     const before = requests.length;
-    const done = act().then(land);
-    let outcome: PlaceOrderState | undefined;
+    const done = act();
+    let outcome: PressOutcome | undefined;
     void done.then((value) => (outcome = value));
     await vi.waitFor(() => expect(requests.length > before || outcome).toBeTruthy(), {
       interval: 1,
@@ -89,13 +85,16 @@ async function tab(buyer = "buyer-1", looking = () => true) {
   const opened = Date.now();
   return {
     page,
-    /** A press of the buy button, on a view that appeared when the tab did. */
-    press(quantity = "1", openedAt = opened) {
+    /**
+     * A press of the buy button, on a view that appeared when the tab did, or
+     * with `answered` the choice to buy another.
+     */
+    press(quantity = "1", openedAt = opened, answered?: Question) {
       const form = new FormData();
       form.set("quantity", quantity);
       const identify = async () => buyer;
       return untilSent(() =>
-        page.buy("t", { kind: "ga", place, abandon, identify }, form, openedAt)
+        page.buy("t", { kind: "ga", place, abandon, identify, answered }, form, openedAt)
       );
     },
     /** What the page's background check does. */
@@ -182,7 +181,6 @@ beforeEach(() => {
   askedToAbandon = [];
   requests = [];
   localStorage.clear();
-  sessionStorage.clear();
 });
 afterEach(() => {
   vi.useRealTimers();
@@ -426,7 +424,7 @@ async function runPair(world: string, one: string, two: string, stale: boolean) 
   if (unresolved && two.includes("presses")) expect(requests.length, context).toBe(sentBefore);
 
   // Two presses at the same instant send at most one request between them: none
-  // from the one that was taken to an earlier order instead.
+  // from the one that was asked about an earlier order instead.
   if (stale && one.includes("presses") && two.includes("presses")) {
     expect(requests.length - sentAtStart, context).toBeLessThanOrEqual(1);
   }
@@ -634,7 +632,7 @@ describe("giving up an earlier purchase", () => {
     // Back to the first selection: its key is not sent again, but asked about.
     abandonment = undefined;
     const again = await (await tab()).press("1", Date.now());
-    expect(again.outcome).toEqual({ orderId: "order-1", earlier: true });
+    expect(again.outcome?.ask?.orders).toEqual(["order-1"]);
     expect(requests).toHaveLength(1);
     expect(askedToAbandon.at(-1)).toBe(key);
   });
@@ -698,7 +696,7 @@ describe("giving up an earlier purchase", () => {
     if (next.request) await answer(next, "the order");
 
     expect(orders.size).toBe(1);
-    expect(await next.done).toEqual({ orderId: "order-1", earlier: true });
+    expect((await next.done).ask?.orders).toEqual(["order-1"]);
   });
 
   it("keeps an order id when a repeat lands while expired records are cleared", async () => {
@@ -747,20 +745,24 @@ async function viewing(way: keyof typeof places) {
     new Promise<PlaceOrderState>((reply) => {
       sent.push({ key: String(form.get("idempotencyKey")), reply });
     });
-  const identify = async () => "buyer-1";
+  let account = "buyer-1";
+  const identify = async () => account;
 
   /** Presses; an order-service reply is given only if the press sends a purchase. */
-  async function press(which: "one" | "two", reply?: (key: string) => PlaceOrderState) {
+  async function press(
+    which: "one" | "two",
+    reply?: (key: string) => PlaceOrderState,
+    answered?: Question
+  ) {
     const form = new FormData();
     for (const [name, value] of Object.entries(places[way][which])) form.set(name, value);
     const before = sent.length;
-    // The order page a press leads to marks the order as seen.
-    const done = page.page
-      .buy("t", { kind, planId, place, abandon, identify }, form, openedAt)
-      .then((outcome) => {
-        if (outcome.orderId) page.page.orderShown(outcome.orderId);
-        return outcome;
-      });
+    const done = page.page.buy(
+      "t",
+      { kind, planId, place, abandon, identify, answered },
+      form,
+      openedAt
+    );
     let ended = false;
     void done.then(() => (ended = true));
     await vi.waitFor(() => expect(sent.length > before || ended).toBe(true), { interval: 1 });
@@ -768,7 +770,10 @@ async function viewing(way: keyof typeof places) {
     request?.reply((reply ?? save)(request.key));
     return { ...(await done), sent: !!request };
   }
-  return { press };
+  return {
+    press,
+    signIn: (buyer: string) => (account = buyer),
+  };
 }
 
 /** Saved, and the reply is an error. */
@@ -777,46 +782,114 @@ const lost = (key: string): PlaceOrderState => {
   return { error: "Failed" };
 };
 const refusal = (): PlaceOrderState => ({ error: "Sold out" });
-const SHOWN = { orderId: "order-1", earlier: true, sent: false };
+/** A press that ordered nothing and asked about these orders. */
+const asks = (...orders: string[]) => ({
+  ask: { buyer: "buyer-1", orders, askedAt: expect.any(Number) },
+  sent: false,
+});
 
 describe.each(Object.keys(places) as (keyof typeof places)[])(
-  "a tab open since before an order was found, buying %s",
+  "an order that was not simply confirmed, buying %s",
   (way) => {
+    /** A saved order hidden by an error, and a retry that got it. */
+    async function retried() {
+      const first = await viewing(way);
+      await first.press("one", lost);
+      await passes(6_000);
+      expect(await first.press("one")).toEqual({ orderId: "order-1", sent: true });
+      await passes(6_000);
+      return first;
+    }
+
     it.each([300, 5 * 60_000, 30 * 60_000])(
-      "shows it instead of another selection, pressed %i ms later",
+      "asks at every press and orders nothing until answered, pressed %i ms later",
       async (later) => {
         const first = await viewing(way);
         await first.press("one", lost);
         const second = await viewing(way);
         await passes(1_000);
 
-        expect(await first.press("two")).toEqual(SHOWN);
+        expect(await first.press("two")).toEqual(asks("order-1"));
         await passes(later);
-        expect(await second.press("two")).toEqual(SHOWN);
-
-        // It has been shown here now, so the next press is a purchase.
-        await passes(6_000);
-        expect(await second.press("two")).toEqual({ orderId: "order-2", sent: true });
+        expect(await second.press("two")).toEqual(asks("order-1"));
+        expect(await second.press("one")).toEqual(asks("order-1"));
+        expect(orders.size).toBe(1);
       }
     );
 
-    it.each([
-      ["a saved order", lost],
-      ["a real refusal", refusal],
-    ])("shows the order a retry got after %s", async (_case, firstReply) => {
-      const first = await viewing(way);
-      const second = await viewing(way);
-      await first.press("one", firstReply);
-      await passes(6_000);
-      expect(await first.press("one")).toEqual({ orderId: "order-1", sent: true });
-      await passes(300);
+    it.each(["one", "two"] as const)(
+      "makes one new order when the buyer asks for another, selection %s",
+      async (which) => {
+        const page = await retried();
+        const { ask } = await page.press(which);
 
-      expect(await second.press("two")).toEqual(SHOWN);
+        expect(await page.press(which, undefined, ask)).toEqual({ orderId: "order-2", sent: true });
+        // A second press of the answer finds that order, not a third.
+        expect(await page.press(which, undefined, ask)).toMatchObject({ orderId: "order-2" });
+        expect(orders.size).toBe(2);
+      }
+    );
+
+    it("asks again at the next press, and in every other tab", async () => {
+      const page = await retried();
+      await page.press("two", undefined, (await page.press("two")).ask);
       await passes(6_000);
-      expect(await second.press("two")).toEqual({ orderId: "order-2", sent: true });
+
+      expect(await page.press("two")).toEqual(asks("order-1"));
+      expect(await (await viewing(way)).press("one")).toEqual(asks("order-1"));
+      expect(orders.size).toBe(2);
     });
 
-    it("holds nothing back after an order confirmed on its first try", async () => {
+    it("asks again when another such order is known by the time of the answer", async () => {
+      const page = await retried();
+      const other = await viewing(way);
+      const { ask } = await page.press("two");
+      await passes(6_000);
+      await other.press("two", lost, (await other.press("two")).ask);
+      await passes(6_000);
+      await other.press("two", undefined, (await other.press("two")).ask);
+
+      expect(await page.press("two", undefined, ask)).toEqual(asks("order-2", "order-1"));
+      expect(orders.size).toBe(2);
+    });
+
+    it("recovers a lost reply to the other order without making a second", async () => {
+      const page = await retried();
+      const { ask } = await page.press("two");
+
+      await page.press("two", lost, ask);
+      await passes(6_000);
+      const again = await page.press("two");
+      expect(again).toEqual(asks("order-1"));
+      expect(await page.press("two", undefined, again.ask)).toEqual({
+        orderId: "order-2",
+        sent: true,
+      });
+      expect(orders.size).toBe(2);
+    });
+
+    it("orders nothing on an answer given for another account", async () => {
+      const page = await retried();
+      const { ask } = await page.press("two");
+      page.signIn("buyer-2");
+
+      const outcome = await page.press("two", undefined, ask);
+
+      expect(outcome).toMatchObject({ sent: false, error: expect.stringMatching(/another account/) });
+      expect(orders.size).toBe(1);
+    });
+
+    it("asks about the order a retry got after a real refusal", async () => {
+      const first = await viewing(way);
+      await first.press("one", refusal);
+      await passes(6_000);
+      expect(await first.press("one")).toEqual({ orderId: "order-1", sent: true });
+      await passes(6_000);
+
+      expect(await (await viewing(way)).press("two")).toEqual(asks("order-1"));
+    });
+
+    it("asks nothing after an order confirmed on its first try", async () => {
       const first = await viewing(way);
       const second = await viewing(way);
       await first.press("one");
@@ -824,10 +897,19 @@ describe.each(Object.keys(places) as (keyof typeof places)[])(
 
       expect(await second.press("two")).toEqual({ orderId: "order-2", sent: true });
     });
+
+    it("asks instead of moving on when giving a key up reveals the order", async () => {
+      const page = await viewing(way);
+      await page.press("one", lost);
+      await passes(6_000);
+
+      expect(await page.press("two")).toEqual(asks("order-1"));
+      expect(askedToAbandon).toHaveLength(1);
+    });
   }
 );
 
-describe("an order that had to be shown", () => {
+describe("an order the buyer has to be asked about", () => {
   /** A saved order hidden by an error, and a retry that gets it. */
   async function retried() {
     const first = await viewing("general admission");
@@ -838,73 +920,19 @@ describe("an order that had to be shown", () => {
     return first;
   }
 
-  it("does not hold the tab that already showed it", async () => {
-    const first = await retried();
-
-    expect(await first.press("one")).toEqual({ orderId: "order-2", sent: true });
-  });
-
-  it("holds a tab opened after it was known, once", async () => {
-    await retried();
-
-    const later = await viewing("general admission");
-
-    expect(await later.press("two")).toEqual(SHOWN);
-    await passes(6_000);
-    expect(await later.press("two")).toEqual({ orderId: "order-2", sent: true });
-  });
-
-  it("holds a tab that got the order while it was in the background", async () => {
-    let looking = false;
-    const background = await tab("buyer-1", () => looking);
-    const sent = await background.press("1");
-    sent.request!.reply(lost(sent.request!.key));
-    await sent.done;
-    await passes(6_000);
-    const again = await background.press("1");
-    again.request!.reply(save(again.request!.key));
-    await again.done;
-    await passes(6_000);
-    looking = true;
-
-    expect((await background.press("2")).outcome).toEqual({ orderId: "order-1", earlier: true });
-  });
-
-  it("holds a tab that changed page since, so has a new buy view", async () => {
-    const other = await tab();
-    await retried();
-
-    // The same tab, whose buy view appears only now.
-    const { outcome } = await other.press("2", Date.now() + 1);
-
-    expect(outcome).toEqual({ orderId: "order-1", earlier: true });
-  });
-
-  it("keeps what a tab has shown across a reload of it", async () => {
+  it("is asked about in a tab reloaded since, with or without a pagehide", async () => {
     await retried();
     window.dispatchEvent(new Event("pagehide"));
-    const reloaded = await viewing("general admission");
 
+    expect(await (await viewing("general admission")).press("one")).toEqual(asks("order-1"));
     expect(sessionStorage.length).toBe(0);
-    expect(await reloaded.press("two")).toEqual({ orderId: "order-2", sent: true });
   });
 
-  it("does not hand what a tab has shown to a duplicate of it", async () => {
+  it("is still asked about once its purchase has expired", async () => {
     await retried();
+    await passes(21 * 60_000);
 
-    // The duplicate starts with a copy of the storage of a tab whose page is there.
-    const duplicate = await viewing("general admission");
-
-    expect(await duplicate.press("two")).toEqual(SHOWN);
-  });
-
-  it("is shown without a notice to a tab asking for the same selection, once", async () => {
-    const second = await viewing("general admission");
-    await retried();
-
-    expect(await second.press("one")).toEqual({ orderId: "order-1", sent: false });
-    await passes(6_000);
-    expect(await second.press("one")).toEqual({ orderId: "order-2", sent: true });
+    expect(await (await viewing("general admission")).press("one")).toEqual(asks("order-1"));
   });
 
   it("is found by a tab pressed while another is still asking for it", async () => {
@@ -922,14 +950,14 @@ describe("an order that had to be shown", () => {
     const asking = first.press("two");
     await vi.waitFor(() => expect(askedToAbandon).toHaveLength(1));
     await passes(300);
-    expect(await second.press("two")).toEqual(SHOWN);
+    expect(await second.press("two")).toEqual(asks("order-1"));
     answer();
-    expect(await asking).toEqual(SHOWN);
+    expect(await asking).toEqual(asks("order-1"));
   });
 });
 
 describe("an order no press was answered with", () => {
-  it("is shown after only a background check brought it", async () => {
+  it("is asked about after only a background check brought it", async () => {
     await answer(await (await tab()).press(), "no answer although it saved");
     const other = await tab();
     const openedAt = Date.now();
@@ -940,10 +968,10 @@ describe("an order no press was answered with", () => {
     const { outcome, request } = await other.press("2", openedAt);
 
     expect(request).toBeUndefined();
-    expect(outcome).toEqual({ orderId: "order-1", earlier: true });
+    expect(outcome?.ask?.orders).toEqual(["order-1"]);
   });
 
-  it("is shown when an error was on the page before the first request brought it", async () => {
+  it("is asked about when an error was on the page before the first request brought it", async () => {
     const pressed = await (await tab()).press();
     await passes(61_000);
     await answer(await (await tab()).check(), "a refusal");
@@ -955,10 +983,10 @@ describe("an order no press was answered with", () => {
     const { outcome, request } = await other.press("2", openedAt);
 
     expect(request).toBeUndefined();
-    expect(outcome).toEqual({ orderId: "order-1", earlier: true });
+    expect(outcome?.ask?.orders).toEqual(["order-1"]);
   });
 
-  it("is shown after giving up a purchase that was never answered", async () => {
+  it("is asked about after giving up a purchase that was never answered", async () => {
     await answer(await (await tab()).press(), "no answer although it saved");
     const [[name, value]] = [...snapshot()];
     const other = await tab();
@@ -972,25 +1000,25 @@ describe("an order no press was answered with", () => {
     const { outcome, request } = await other.press("2", openedAt);
 
     expect(request).toBeUndefined();
-    expect(outcome).toEqual({ orderId: "order-1", earlier: true });
+    expect(outcome?.ask?.orders).toEqual(["order-1"]);
   });
 });
 
 describe("an order id learned a day after its purchase expired", () => {
-  it("is not cleared away, and is shown to the tab that was open", async () => {
+  it("is not cleared away, and is asked about until its record goes", async () => {
     const first = await viewing("general admission");
     await first.press("one", lost);
     const second = await viewing("general admission");
     await passes(24 * 60 * 60_000 + 20 * 60_000 - 3_000);
 
-    expect(await first.press("two")).toEqual(SHOWN);
+    expect(await first.press("two")).toEqual(asks("order-1"));
     await passes(4_000);
-    expect(await second.press("two")).toEqual(SHOWN);
+    expect(await second.press("two")).toEqual(asks("order-1"));
     expect(stored().map((request) => request.orderId)).toContain("order-1");
 
-    // Long after that answer, the records go.
+    // Long after that answer, the records go, and the question with them.
     await passes(24 * 60 * 60_000 + 20 * 60_000);
-    await (await viewing("general admission")).press("two");
+    expect(await (await viewing("general admission")).press("two")).toMatchObject({ sent: true });
     expect(stored().map((request) => request.orderId)).not.toContain("order-1");
   });
 });

@@ -10,7 +10,6 @@ import {
   createOrder,
   currentBuyer,
 } from "@/app/actions/orders";
-import { useOrderShown } from "@/components/order-shown";
 import { useStoredPurchase } from "@/components/use-purchase";
 import { Button } from "@/components/ui/button";
 import {
@@ -105,15 +104,6 @@ export function PurchaseRecovery({ ticketId }: { ticketId: string }) {
     return () => clearInterval(timer);
   }, [checking, ticketId, check]);
 
-  const placed =
-    purchase?.status === "ordered" && watched === key ? purchase.orderId : undefined;
-  // The notice goes once the purchase has expired or another has taken its place.
-  const stillPlaced = useCallback(
-    (orderId: string) => shownPurchase(ticketId)?.orderId === orderId,
-    [ticketId]
-  );
-  useOrderShown(placed, stillPlaced);
-
   const myOrders = (
     <Link href="/orders" className="font-semibold underline">
       My orders
@@ -153,11 +143,11 @@ export function PurchaseRecovery({ ticketId }: { ticketId: string }) {
         </Button>
       </>
     );
-  } else if (placed) {
+  } else if (purchase?.status === "ordered" && watched === key) {
     message = (
       <p>
         Your order was placed.{" "}
-        <Link href={`/orders/${placed}`} className="font-semibold underline">
+        <Link href={`/orders/${purchase.orderId}`} className="font-semibold underline">
           View order
         </Link>
       </p>

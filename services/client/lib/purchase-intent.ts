@@ -15,11 +15,10 @@
  * order is given up at order-service, which answers with that order or makes
  * sure that none can be made under the key any more.
  *
- * An order that was not simply confirmed (an error was answered, or the first
- * request did not bring it) is shown by every tab once before that tab buys
- * anything on its ticket, for as long as its record is kept. A tab has shown it
- * once the order, or the notice of it, has been on screen where the buyer could
- * see it.
+ * While there is an order that was not simply confirmed (an error was answered,
+ * or the first request did not bring it), a press orders nothing: it asks the
+ * buyer, who has to answer that another one is wanted. The answer is good for
+ * that one press and for the orders it was asked about, and is not stored.
  */
 import { z } from "zod";
 import type { AbandonState, PlaceOrderState } from "@/app/actions/orders";
@@ -66,6 +65,17 @@ export interface Purchase
 export type PlaceOrder = (prev: PlaceOrderState, formData: FormData) => Promise<PlaceOrderState>;
 export type Abandon = (key: string, buyer: string) => Promise<AbandonState>;
 
+/** What the buyer is asked before anything more is ordered. */
+export interface Question {
+  buyer: string;
+  /** The orders it is about, latest first. */
+  orders: string[];
+  askedAt: number;
+}
+
+/** What a press came to. */
+export type PressOutcome = PlaceOrderState & { ask?: Question };
+
 /** A request without an answer may still make its order for this long. */
 const IN_FLIGHT_MS = 60_000;
 /**
@@ -95,41 +105,6 @@ const unstored = new Map<string, string>();
 const listeners = new Set<() => void>();
 /** Keys this page is sending for the first time, so nothing is being checked yet. */
 const sending = new Set<string>();
-/** The orders this tab's buyer has had on screen. */
-const shownHere = new Set<string>();
-const SHOWN = "purchase-orders-shown";
-
-/**
- * A reload must not forget what the tab has shown, and a duplicate of the tab,
- * which starts with a copy of sessionStorage, must not take it over. So the list
- * is stored only while no page is there to hold it. Where it is lost, an order is
- * shown once more.
- */
-function takeShown() {
-  try {
-    const left = sessionStorage.getItem(SHOWN);
-    if (!left) return;
-    z.array(z.string()).parse(JSON.parse(left)).forEach((orderId) => shownHere.add(orderId));
-    sessionStorage.removeItem(SHOWN);
-  } catch {
-    // Storage is refused or unreadable.
-  }
-}
-
-function leaveShown() {
-  try {
-    if (shownHere.size) sessionStorage.setItem(SHOWN, JSON.stringify([...shownHere]));
-  } catch {
-    // Storage is refused.
-  }
-}
-
-if (typeof window !== "undefined") {
-  takeShown();
-  window.addEventListener("pagehide", leaveShown);
-  // A page restored from the back/forward cache still holds its list.
-  window.addEventListener("pageshow", takeShown);
-}
 /** The account this page last learned it is signed in to. Only its record is shown. */
 let account: string | null = null;
 
@@ -251,9 +226,6 @@ export const hasPurchases = (ticketId: string) => names(ticketPrefix(ticketId)).
 
 export const isSending = (key: string) => sending.has(key);
 
-/** Records that the buyer has had an order on screen in this tab. */
-export const orderShown = (orderId: string) => void shownHere.add(orderId);
-
 /** Stores a record or a mark under its name, or removes it. */
 function write(name: string, value: Sent | true | null) {
   unstored.delete(name);
@@ -329,26 +301,16 @@ function doubtedOrders(slot: string): Map<string, Sent> {
   return doubted;
 }
 
-/** The latest such order that this tab has not shown. */
-function orderToShow(slot: string): Sent | undefined {
-  return [...doubtedOrders(slot).values()]
-    .filter((made) => !shownHere.has(made.orderId!))
-    .sort((a, b) => b.answeredAt! - a.answeredAt!)[0];
-}
-
 /**
- * Takes the buyer to an order in place of a purchase. `earlier` has the page say
- * that the new selection was not ordered.
+ * The question a press has to get answered before it may order, unless `answered`
+ * is the answer to one that was about this account and all of these orders.
  */
-function showInstead(
-  made: Sent,
-  wanted: Pick<Sent, "kind" | "planId" | "fields">
-): PlaceOrderState {
-  const same =
-    made.kind === wanted.kind &&
-    made.planId === wanted.planId &&
-    selection(made.fields) === selection(wanted.fields);
-  return same ? { orderId: made.orderId } : { orderId: made.orderId, earlier: true };
+function toAsk(slot: string, buyer: string, answered?: Question): PressOutcome | undefined {
+  const orders = [...doubtedOrders(slot).values()]
+    .sort((a, b) => b.answeredAt! - a.answeredAt!)
+    .map((made) => made.orderId!);
+  if (answered?.buyer === buyer && orders.every((order) => answered.orders.includes(order))) return;
+  if (orders.length) return { ask: { buyer, orders, askedAt: Date.now() } };
 }
 
 /**
@@ -360,7 +322,7 @@ async function giveUp(
   buyer: string,
   key: string,
   abandon: Abandon
-): Promise<PlaceOrderState | null> {
+): Promise<PressOutcome | null> {
   const records = names(`${slot}:${key}:`).flatMap((name): [string, Sent][] => {
     const request = readRequest(name);
     return request ? [[name, request]] : [];
@@ -381,9 +343,10 @@ async function giveUp(
   }
   if (answer.orderId) {
     const latest = records.map(([, request]) => request).sort((a, b) => b.sentAt - a.sentAt)[0];
-    const made = { ...latest, orderId: answer.orderId, found: true, answeredAt: Date.now() };
-    write(`${slot}:${key}:${newKey()}`, made);
-    return { orderId: answer.orderId, earlier: true };
+    const found = { found: true, unclaimed: undefined, answeredAt: Date.now() };
+    write(`${slot}:${key}:${newKey()}`, { ...latest, ...found, orderId: answer.orderId });
+    // No request brought this order, so it is one to ask about.
+    return toAsk(slot, buyer) ?? {};
   }
   if (!answer.abandoned) {
     return {
@@ -599,19 +562,22 @@ interface Intent {
   abandon: Abandon;
   /** Resolves to the signed-in account. */
   identify: () => Promise<string>;
+  /** The question the buyer answered by asking for another order. */
+  answered?: Question;
 }
 
 /**
- * One press of a buy button. `openedAt` is when the pressing view appeared: the
- * same selection ordered since then is that order, not a second one. Whether an
- * order has to be shown first does not depend on it.
+ * One press of a buy button, or the answer that another order is wanted.
+ * `openedAt` is when the pressing view appeared: the same selection ordered since
+ * then is that order, not a second one. After an answer, it is when the buyer was
+ * asked. Whether to ask does not depend on it.
  */
 export async function buy(
   ticketId: string,
-  { kind, planId, place, abandon, identify }: Intent,
+  { kind, planId, place, abandon, identify, answered }: Intent,
   formData: FormData,
   openedAt: number
-): Promise<PlaceOrderState> {
+): Promise<PressOutcome> {
   const fields = Array.from(formData, ([name, value]): [string, string] => [name, String(value)]);
   let buyer: string;
   try {
@@ -626,9 +592,16 @@ export async function buy(
   const purchases = purchasesIn(slot);
   // Still unresolved, so nothing new may be bought: the page is checking it.
   if (purchases.some((p) => p.status === "checking")) return {};
-  const wanted = { kind, planId, fields };
-  const unshown = orderToShow(slot);
-  if (unshown) return showInstead(unshown, wanted);
+  // The buyer answered for the account they were asked in, and no other.
+  if (answered && answered.buyer !== buyer) {
+    return (
+      toAsk(slot, buyer) ?? {
+        error: "You’re signed in to another account now, so nothing was ordered. Please try again.",
+      }
+    );
+  }
+  const asked = toAsk(slot, buyer, answered);
+  if (asked) return asked;
   const [earlier] = purchases;
   const same =
     earlier &&
@@ -638,9 +611,9 @@ export async function buy(
   if (
     same &&
     earlier.status === "ordered" &&
-    earlier.settledAt! > openedAt &&
-    // One that had to be shown, and has been, does not hold this tab again.
-    !(shownHere.has(earlier.orderId!) && doubtedOrders(slot).has(earlier.key))
+    earlier.settledAt! > (answered?.askedAt ?? openedAt) &&
+    // One the buyer was asked about is not the other one they asked for.
+    !doubtedOrders(slot).has(earlier.key)
   ) {
     return { orderId: earlier.orderId };
   }
@@ -662,10 +635,12 @@ export async function buy(
   const key = refused?.key ?? newKey();
   const claimed = await claim(slot, key, purchases);
   if (claimed === "taken") return {};
-  // Another tab may have started something since the purchases were read.
-  if (purchasesIn(slot).some((p) => p.status === "checking" || !seen.has(p.key))) {
+  // Another tab may have started something since the purchases were read, or
+  // an order the buyer has not been asked about may have arrived.
+  const arrived = toAsk(slot, buyer, answered);
+  if (arrived || purchasesIn(slot).some((p) => p.status === "checking" || !seen.has(p.key))) {
     await unclaim(slot, key);
-    return {};
+    return arrived ?? {};
   }
   if (refused) return sendPurchase(ticketId, refused, place, { quiet: true });
 
@@ -688,10 +663,12 @@ export async function buy(
   const mine: Sent = { key, buyer, kind, planId, fields, startedAt: now, sentAt: now };
   sending.add(key);
   write(intent, { ...mine, unclaimed: true });
-  if (await givesWay(slot, mine, seen)) {
+  const another = await givesWay(slot, mine, seen);
+  const arrivedSince = toAsk(slot, buyer, answered);
+  if (another || arrivedSince) {
     sending.delete(key);
     write(intent, null);
-    return {};
+    return arrivedSince ?? {};
   }
   // The request's own record is stored before this first waits, so the purchase
   // is never without one.
