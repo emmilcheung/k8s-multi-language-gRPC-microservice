@@ -110,6 +110,7 @@ async function startService(): Promise<Service> {
         KAFKA_BROKERS: BROKER,
         KAFKAJS_NO_PARTITIONER_WARNING: '1',
         ORDER_SERVICE_URL: 'http://localhost:1',
+        ATTENDANCE_SERVICE_URL: 'http://localhost:1',
       },
       stdio: ['ignore', 'pipe', 'pipe'],
     },

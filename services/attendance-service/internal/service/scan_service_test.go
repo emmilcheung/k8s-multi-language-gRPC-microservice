@@ -287,3 +287,81 @@ func TestScanService_CheckInByBuyer_ConsumesIssuedCredential(t *testing.T) {
 func (*scanCredRepoDouble) HasSentPass(context.Context, string, []string) (bool, error) {
 	return false, nil
 }
+
+// changedBeforeConsume changes the pass after a check-in has read it as issued
+// and before the check-in takes it, as a request running alongside would.
+type changedBeforeConsume struct {
+	scanCredRepoDouble
+	status repository.CredentialStatus
+}
+
+func (d *changedBeforeConsume) ConsumeIssued(
+	ctx context.Context,
+	id string,
+	usedAt time.Time,
+	scannerUserID, deviceID, heldBy string,
+) (*repository.AdmissionCredential, bool, error) {
+	d.cred.Status = d.status
+	return d.scanCredRepoDouble.ConsumeIssued(ctx, id, usedAt, scannerUserID, deviceID, heldBy)
+}
+
+func TestScanService_CheckIn_PassChangesBeforeItIsTaken(t *testing.T) {
+	const buyer, scanner, device = "buyer-1", "scanner-1", "device-1"
+	allowManual := &repository.AttendancePolicy{AllowManualOverride: true}
+
+	paths := []struct {
+		name    string
+		mode    repository.ScanMode
+		checkIn func(*testing.T, ScanService, *repository.AdmissionCredential) (*ScanOutcome, error)
+	}{
+		{"QR scan", repository.ScanModeQR, func(t *testing.T, svc ScanService, cred *repository.AdmissionCredential) (*ScanOutcome, error) {
+			token := signedToken(t, cred.ID, cred.EventID, cred.TokenVersion)
+			return svc.CheckIn(context.Background(), token, cred.EventID, scanner, device, nil)
+		}},
+		{"by buyer", repository.ScanModeManual, func(_ *testing.T, svc ScanService, cred *repository.AdmissionCredential) (*ScanOutcome, error) {
+			return svc.CheckInByBuyer(context.Background(), cred.EventID, buyer, scanner, device, nil, allowManual)
+		}},
+		{"pass already read", repository.ScanModeManual, func(_ *testing.T, svc ScanService, cred *repository.AdmissionCredential) (*ScanOutcome, error) {
+			return svc.CheckInPass(context.Background(), cred, scanner, device, nil, allowManual)
+		}},
+	}
+	changes := []struct {
+		name     string
+		status   repository.CredentialStatus
+		answer   ScanResultClass
+		recorded repository.ScanResult
+	}{
+		{"revoked", repository.CredentialStatusRevoked, ScanResultRevoked, repository.ScanResultDenied},
+		{"used by another scan", repository.CredentialStatusUsed, ScanResultAlreadyUsed, repository.ScanResultAlreadyUsed},
+	}
+
+	for _, path := range paths {
+		for _, change := range changes {
+			t.Run(path.name+": "+change.name, func(t *testing.T) {
+				buyerID := buyer
+				cred := &repository.AdmissionCredential{
+					ID:           "cred-1",
+					EventID:      "event-1",
+					BuyerUserID:  &buyerID,
+					TokenVersion: 1,
+					Status:       repository.CredentialStatusIssued,
+				}
+				repo := &changedBeforeConsume{
+					scanCredRepoDouble: scanCredRepoDouble{cred: cred, buyerCred: cred},
+					status:             change.status,
+				}
+				scans := &scanRepoDouble{}
+				gen := qr.NewGenerator("test-signing-key-that-is-at-least-32-characters")
+				svc := NewScanService(repo, scans, gen, zap.NewNop())
+
+				outcome, err := path.checkIn(t, svc, cred)
+				require.NoError(t, err)
+				assert.Equal(t, change.answer, outcome.Result)
+				assert.Equal(t, change.status, outcome.Status)
+				require.Len(t, scans.events, 1)
+				assert.Equal(t, change.recorded, scans.events[0].Result)
+				assert.Equal(t, path.mode, scans.events[0].Mode)
+			})
+		}
+	}
+}

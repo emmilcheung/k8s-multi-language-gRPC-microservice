@@ -244,6 +244,10 @@ func main() {
 	scanner.POST("/check-in", scanHandler.CheckIn)
 	scanner.POST("/check-in-user", scanHandler.CheckInByBuyer)
 
+	// Asked by payment-service before it takes a buyer's refund request.
+	passUsageHandler := handler.NewPassUsageHandler(credRepo, sigValidator, log)
+	e.GET(handler.PassUsagePath, passUsageHandler.Get)
+
 	// Graceful shutdown
 	serverAddr := fmt.Sprintf(":%d", cfg.Port)
 	server := &http.Server{

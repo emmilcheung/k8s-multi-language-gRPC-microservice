@@ -43,3 +43,11 @@ Prepends global.serviceImageRegistry when set (non-empty), otherwise uses reposi
 {{- printf "%s:%s" $repo $tag }}
 {{- end }}
 {{- end }}
+
+{{/*
+Default attendance-service base URL: the same-release attendance-service Service
+(<release>-attendance-service, as attendance-service.fullname) on its HTTP port.
+*/}}
+{{- define "payment-service.attendanceBaseUrl" -}}
+{{- printf "http://%s:3007" (printf "%s-attendance-service" .Release.Name | trunc 63 | trimSuffix "-") }}
+{{- end }}

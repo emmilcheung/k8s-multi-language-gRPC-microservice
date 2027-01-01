@@ -71,6 +71,10 @@ spec:
             - name: tmp
               mountPath: /tmp
           env:
+            {{- if not (hasKey .Values.env "ATTENDANCE_SERVICE_URL") }}
+            - name: ATTENDANCE_SERVICE_URL
+              value: {{ include "payment-service.attendanceBaseUrl" . | quote }}
+            {{- end }}
             {{- range $key, $value := .Values.env }}
             - name: {{ $key }}
               value: {{ $value | quote }}

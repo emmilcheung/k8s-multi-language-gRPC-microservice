@@ -2,7 +2,8 @@
 {{- $meshOn := and (dig "global" "serviceMesh" "enabled" false .Values.AsMap) (eq (dig "global" "serviceMesh" "provider" "" .Values.AsMap) "linkerd") }}
 {{- $cpNs := dig "global" "serviceMesh" "linkerd" "controlPlane" "namespace" "linkerd" .Values.AsMap }}
 # NetworkPolicy for attendance-service
-# Ingress: Kong proxy pods; this release's Apollo Router pods (GraphQL)
+# Ingress: Kong proxy pods; this release's Apollo Router pods (GraphQL) and
+#          payment-service pods (pass usage before a refund)
 # Egress:  PostgreSQL (5432), Kafka (9092), ticket-service gRPC (50051), auth-service HTTP (3000), user-service gRPC (50053), DNS (53)
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
@@ -31,6 +32,16 @@ spec:
         - podSelector:
             matchLabels:
               app.kubernetes.io/name: apollo-router
+              app.kubernetes.io/instance: {{ .Release.Name }}
+      ports:
+        - protocol: TCP
+          port: {{ .Values.service.port }}
+    # Allow the pass usage lookup from this release's payment-service pods only.
+    # They are not meshed, so they arrive on the application port.
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: payment-service
               app.kubernetes.io/instance: {{ .Release.Name }}
       ports:
         - protocol: TCP

@@ -43,6 +43,7 @@ query {
 | POST | `/api/attendance/scan/validate` | Scanner: validate token (WS2) |
 | POST | `/api/attendance/scan/check-in` | Scanner: record check-in (WS2) |
 | POST | `/api/attendance/scan/check-in-user` | Scanner: fallback check-in by buyer user ID |
+| GET | `/internal/orders/:orderId/pass-usage` | payment-service only, not routed by Kong: whether a pass of the caller's order has been used, asked before a refund |
 | GET | `/healthz/live` | Liveness probe |
 | GET | `/healthz/ready` | Readiness probe (Postgres + Kafka) |
 | GET | `/metrics` | Prometheus metrics |

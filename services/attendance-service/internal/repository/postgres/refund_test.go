@@ -401,3 +401,50 @@ func TestRefundBetweenReads(t *testing.T) {
 	require.Equal(t, repository.CredentialStatusRevoked, rows[0].Status)
 	g.requireNotice(t, 0, nil, false)
 }
+
+// Staff check-in and the single-pass view look a pass up by buyer. A refunded
+// order must not stand in front of the buyer's other order for the same event.
+func TestRefundBesideAnotherOrder(t *testing.T) {
+	pool := requireTestPool(t)
+	ctx := context.Background()
+	for _, tc := range []struct {
+		name                 string
+		useOlder, refundBoth bool
+		status               repository.CredentialStatus
+		result               service.ScanResultClass
+	}{
+		{name: "older unused", status: repository.CredentialStatusIssued, result: service.ScanResultValid},
+		{name: "older used", useOlder: true, status: repository.CredentialStatusUsed, result: service.ScanResultAlreadyUsed},
+		{name: "both refunded", refundBoth: true, status: repository.CredentialStatusRevoked, result: service.ScanResultRevoked},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			older, newer := newRefundFixture(t, pool), newRefundFixture(t, pool)
+			newer.TicketID, newer.UserID = older.TicketID, older.UserID
+			require.NoError(t, older.complete())
+			if tc.useOlder {
+				out, err := older.scan.CheckIn(ctx, *older.rows(t)[0].QRToken, older.TicketID, older.staff, "gate", nil)
+				require.NoError(t, err)
+				require.Equal(t, service.ScanResultValid, out.Result)
+			}
+			require.NoError(t, newer.complete())
+			require.NoError(t, newer.refund())
+			// With nothing but revoked passes the newest one still answers.
+			want := older.rows(t)[0].ID
+			if tc.refundBoth {
+				require.NoError(t, older.refund())
+				want = newer.rows(t)[0].ID
+			}
+
+			shown, err := older.passes.GetAdmissionPassForBuyer(ctx, older.TicketID, nil, older.UserID)
+			require.NoError(t, err)
+			require.Equal(t, want, shown.ID)
+			require.Equal(t, tc.status, shown.Status)
+
+			out, err := older.scan.CheckInByBuyer(ctx, older.TicketID, older.UserID, older.staff, "gate", nil,
+				&repository.AttendancePolicy{AllowManualOverride: true})
+			require.NoError(t, err)
+			require.Equal(t, tc.result, out.Result)
+			require.Equal(t, want, out.CredentialID)
+		})
+	}
+}

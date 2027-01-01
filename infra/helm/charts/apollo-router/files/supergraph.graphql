@@ -166,6 +166,11 @@ input CreateOrderInput
 {
   ticketId: ID!
   quantity: Int!
+  """
+  Same as the REST Idempotency-Key header: a repeat with this key and the same
+  input returns the order the first one made instead of making another.
+  """
+  idempotencyKey: String
 }
 
 input CreateOrganizerAccountInput
@@ -206,6 +211,11 @@ input CreateSeatedOrderInput
   seatIds: [ID!]
   sectionId: ID
   attendees: [AttendeeInput!]
+  """
+  Same as the REST Idempotency-Key header: a repeat with this key and the same
+  input returns the order the first one made instead of making another.
+  """
+  idempotencyKey: String
 }
 
 input CreateSeatingPlanInput
@@ -990,6 +1000,11 @@ input TicketFilter
   ticketType: TicketType
   search: String
   category: TicketCategory
+
+  """
+  Events of any of these categories, in addition to `category`. An empty list adds nothing.
+  """
+  categories: [TicketCategory!]
   minPrice: Int
   maxPrice: Int
 }

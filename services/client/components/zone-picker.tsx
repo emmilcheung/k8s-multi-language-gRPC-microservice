@@ -1,8 +1,9 @@
 "use client";
 
-import { useActionState, useEffect, useState } from "react";
+import { useEffect, useState } from "react";
 import { useQuery } from "urql";
 import { createAutoAssignSeatedOrder } from "@/app/actions/orders";
+import { usePurchase } from "@/components/use-purchase";
 import { ZoneBalancesDocument } from "@/lib/graphql/generated";
 import { zoneCents, zoneChoice } from "@/lib/listing-price";
 import { formatCents } from "@/lib/money";
@@ -30,15 +31,16 @@ export function ZonePicker({ ticketId, plan, basePrice, limit }: {
   const [chosen, choose] = useState("");
   const [quantity, setQuantity] = useState("1");
   const [submitted, setSubmitted] = useState("");
-  const [result, submit, pending] = useActionState(
-    createAutoAssignSeatedOrder.bind(null, ticketId, plan.id), {},
+  const [result, submit, pending] = usePurchase(
+    ticketId, "auto", createAutoAssignSeatedOrder.bind(null, ticketId, plan.id), plan.id,
   );
   useEffect(() => {
     const timer = setInterval(() => refresh({ requestPolicy: "network-only" }), 5000);
     return () => clearInterval(timer);
   }, [refresh]);
 
-  if (!data && !error) return <p role="status">Checking availability…</p>;
+  // `data: null` is an answer too; only `undefined` means that none has come.
+  if (data === undefined && !error) return <p role="status">Checking availability…</p>;
   const status = data?.seatingPlan?.status;
   if (!error && (status === "DRAFT" || status === "ARCHIVED")) return <p role="status">Sales are paused. Check back later.</p>;
   const current = zoneChoice.safeParse(data?.seatingPlan);

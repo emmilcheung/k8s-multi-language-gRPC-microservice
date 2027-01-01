@@ -498,6 +498,7 @@ services:
       STRIPE_SECRET_KEY: "${STRIPE_SECRET_KEY}"
       KAFKA_BROKERS: kafka:9092
       REDIS_URL: redis://redis:6379
+      ATTENDANCE_SERVICE_URL: http://attendance-service:3007
       ORDER_SERVICE_URL: http://order-service:8082
       ORDER_SERVICE_TIMEOUT_MS: "15000"
       OTEL_EXPORTER_OTLP_ENDPOINT: http://otel-collector:4317

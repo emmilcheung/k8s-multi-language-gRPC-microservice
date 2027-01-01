@@ -30,7 +30,8 @@ import (
 )
 
 // A check-in made for a person and an accept that moves their pass, at the same
-// moment: whichever gets the pass row first wins, and the other is refused. Real
+// moment: whichever gets the pass row first wins, and the other is refused. A
+// revocation that gets there first is answered and recorded as one. Real
 // Postgres, with both sides queued on the row lock in a known order.
 func TestManualCheckInDuringAccept_Postgres(t *testing.T) {
 	ctx := context.Background()
@@ -164,6 +165,22 @@ func TestManualCheckInDuringAccept_Postgres(t *testing.T) {
 	accept := func(transferID string) func() error {
 		return func() error { _, err := svc.AcceptTransfer(ctx, transferID, friend); return err }
 	}
+	// revoke changes the stored row only: no request on this service revokes.
+	revoke := func(credentialID string) func() error {
+		return func() error {
+			_, err := pool.Exec(ctx, `UPDATE admission_credentials SET status = 'REVOKED', revoked_at = now()
+				WHERE id = $1`, credentialID)
+			return err
+		}
+	}
+	// recorded lists how each scan of the pass was written down.
+	recorded := func(t *testing.T, credentialID string) []string {
+		t.Helper()
+		var scans []string
+		require.NoError(t, pool.QueryRow(ctx, `SELECT array_agg(mode || ' ' || result) FROM scan_events
+			WHERE credential_id = $1`, credentialID).Scan(&scans))
+		return scans
+	}
 
 	for _, path := range paths {
 		t.Run(path.name+": an accept that goes first leaves the pass unused for the recipient", func(t *testing.T) {
@@ -202,7 +219,40 @@ func TestManualCheckInDuringAccept_Postgres(t *testing.T) {
 			assert.Equal(t, "USED", status)
 			assert.Equal(t, buyer, holder)
 		})
+
+		t.Run(path.name+": a revocation that goes first is answered as one", func(t *testing.T) {
+			eventID, buyer := order(t, 1)
+			cred, err := credRepo.FindByTicketAndBuyer(ctx, eventID, buyer)
+			require.NoError(t, err)
+
+			revokeErr, checkInErr := queued(t, cred.ID, revoke(cred.ID),
+				func() error { return path.checkIn(eventID, buyer) })
+
+			require.NoError(t, revokeErr)
+			require.Error(t, checkInErr)
+			assert.Contains(t, strings.ToLower(checkInErr.Error()), "revoked")
+			assert.Equal(t, []string{"MANUAL DENIED"}, recorded(t, cred.ID))
+		})
 	}
+
+	t.Run("QR scan: a revocation that goes first is answered as one", func(t *testing.T) {
+		eventID, buyer := order(t, 1)
+		cred, err := credRepo.FindByTicketAndBuyer(ctx, eventID, buyer)
+		require.NoError(t, err)
+		require.NotNil(t, cred.QRToken)
+
+		var scanned *service.ScanOutcome
+		revokeErr, scanErr := queued(t, cred.ID, revoke(cred.ID), func() error {
+			var err error
+			scanned, err = scanSvc.CheckIn(ctx, *cred.QRToken, eventID, owner, "gate-1", nil)
+			return err
+		})
+
+		require.NoError(t, revokeErr)
+		require.NoError(t, scanErr)
+		assert.Equal(t, service.ScanResultRevoked, scanned.Result)
+		assert.Equal(t, []string{"QR DENIED"}, recorded(t, cred.ID))
+	})
 
 	t.Run("the buyer's other pass is left alone, and asking again admits them on it", func(t *testing.T) {
 		eventID, buyer := order(t, 2)

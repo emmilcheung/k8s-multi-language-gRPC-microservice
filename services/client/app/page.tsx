@@ -10,7 +10,8 @@ import { Search, MapPin, Calendar } from "lucide-react";
 import BrowseFiltersClient from "@/app/_components/browse-filters";
 import { formatPrice, toCents } from "@/lib/money";
 import { cn } from "@/lib/utils";
-import type { TicketFilter, TicketCategory } from "@/lib/graphql/generated";
+import { parseCategories } from "@/lib/categories";
+import type { TicketFilter } from "@/lib/graphql/generated";
 
 export function catalogSort(q: string, rawSort: unknown): TicketFilter["sort"] {
   if (rawSort === "price") return "PRICE";
@@ -62,18 +63,6 @@ export default async function HomePage({ searchParams }: HomePageProps = {}) {
   };
 
   // Build server-side TicketFilter from searchParams
-  const categoryMapping: Record<string, TicketCategory> = {
-    "concert": "CONCERT",
-    "sport": "SPORTS",
-    "sports": "SPORTS",
-    "comedy": "COMEDY",
-    "theatre": "THEATRE",
-    "theater": "THEATRE",
-    "festival": "FESTIVAL",
-    "festivals": "FESTIVAL",
-    "other": "OTHER",
-  };
-
   // Build price bounds from bands (price param) or chip (maxPrice)
   let minPrice: number | undefined;
   let maxPrice: number | undefined;
@@ -99,15 +88,9 @@ export default async function HomePage({ searchParams }: HomePageProps = {}) {
     maxPrice = Number(maxPriceChip);
   }
 
-  // Normalize category
-  let category: TicketCategory | undefined;
-  if (categoryParam) {
-    const catLower = categoryParam.toLowerCase();
-    const normalized = categoryMapping[catLower];
-    if (normalized) {
-      category = normalized;
-    }
-  }
+  const { categories, unknown } = parseCategories(categoryParam);
+  // Listing everything would look as if the filter had matched it.
+  const noKnownCategory = unknown.length > 0 && categories.length === 0;
 
   // Determine availableOnly (default to true for catalog view)
   const availableOnly = !availabilityParam || availabilityParam === "on-sale" || availabilityParam === "hide-sold-out";
@@ -117,7 +100,9 @@ export default async function HomePage({ searchParams }: HomePageProps = {}) {
     upcomingOnly: true,
     ...(q && { search: q }),
     ...(sort && { sort }),
-    ...(category && { category }),
+    // One category is sent the way older servers understand it.
+    ...(categories.length === 1 && { category: categories[0] }),
+    ...(categories.length > 1 && { categories }),
     ...(minPrice !== undefined && { minPrice }),
     ...(maxPrice !== undefined && { maxPrice }),
     ...(availableOnly && { availableOnly }),
@@ -126,7 +111,8 @@ export default async function HomePage({ searchParams }: HomePageProps = {}) {
   const cursor = after ? catalogCursor(after, resolvedParams) : null;
   const mismatch = Boolean(after && (!cursor || !cursorKind(cursor, sort)));
   const failure: TicketPage = { failed: true, tickets: [], cursor: null, hasMore: false };
-  const firstPage = mismatch ? failure : await fetchTicketPageViaGraphQL(cursor, ticketFilter, {
+  const none: TicketPage = { tickets: [], cursor: null, hasMore: false };
+  const firstPage = mismatch ? failure : noKnownCategory ? none : await fetchTicketPageViaGraphQL(cursor, ticketFilter, {
     bands: bandRanges, date: dateFilter,
   }).catch(() => failure);
 
@@ -161,9 +147,12 @@ export default async function HomePage({ searchParams }: HomePageProps = {}) {
       <section className="border-b border-line bg-page px-8 py-6">
         <form action="/" className="flex items-center gap-3 max-w-2xl">
           {pickString(resolvedParams.sort) && sort && <input type="hidden" name="sort" value={sort.toLowerCase()} />}
-          {priceParam && <input type="hidden" name="price" value={priceParam} />}
-          {maxPriceChip && <input type="hidden" name="maxPrice" value={maxPriceChip} />}
+          {["category", "availability", "date", "price", "maxPrice", "view"].map((name) => {
+            const value = pickString(resolvedParams[name]);
+            return value ? <input key={name} type="hidden" name={name} value={value} /> : null;
+          })}
           <Input
+            key={q}
             name="q"
             type="text"
             placeholder="Search events, artists, venues..."
@@ -262,7 +251,7 @@ export default async function HomePage({ searchParams }: HomePageProps = {}) {
       <section className="px-8 py-6 flex gap-6">
         {/* Filter sidebar */}
         <aside className="hidden lg:flex flex-col w-56 gap-6">
-          <BrowseFiltersClient key={priceParam} />
+          <BrowseFiltersClient />
         </aside>
 
         {/* Grid */}
@@ -306,6 +295,13 @@ export default async function HomePage({ searchParams }: HomePageProps = {}) {
             </div>
           </div>
 
+          {unknown.length > 0 && (
+            <p role="status" className="rounded-md border border-line bg-card px-4 py-3 text-sm text-ink">
+              There is no category called {unknown.map((word) => `“${word}”`).join(" or ")}.{" "}
+              <Link className="underline" href={buildHref({ category: null })}>Show all categories</Link>
+            </p>
+          )}
+
           {firstPage.unchecked && (
             <p role="status" className="rounded-md border border-line bg-card px-4 py-3 text-sm text-ink">
               Some events could not be checked because their prices are unavailable right now.{" "}
@@ -342,7 +338,7 @@ export default async function HomePage({ searchParams }: HomePageProps = {}) {
                 );
               })}
             </div>
-          ) : heroTicket ? null : (
+          ) : heroTicket || noKnownCategory ? null : (
             <div className="py-16 text-center">
               {!firstPage.unchecked && (
                 <p className="text-sm text-mute">

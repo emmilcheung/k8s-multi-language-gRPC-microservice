@@ -2,7 +2,7 @@
 # NetworkPolicy for payment-service
 # Ingress: Kong (HTTP:3002)
 # Egress:  Kafka (9092), PostgreSQL (5432), Redis (6379), order-service (8082),
-#          Stripe API (HTTPS:443), DNS (53)
+#          attendance-service (3007), Stripe API (HTTPS:443), DNS (53)
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
@@ -62,6 +62,15 @@ spec:
       ports:
         - protocol: TCP
           port: 8082
+    # attendance-service pass usage lookup (HTTP), this release's pods only
+    - to:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: attendance-service
+              app.kubernetes.io/instance: {{ .Release.Name }}
+      ports:
+        - protocol: TCP
+          port: 3007
     # Stripe API and other external HTTPS
     - ports:
         - protocol: TCP

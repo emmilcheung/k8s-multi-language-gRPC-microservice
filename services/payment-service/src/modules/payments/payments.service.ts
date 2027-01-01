@@ -1,6 +1,7 @@
 import {
   Injectable,
   NotFoundException,
+  ServiceUnavailableException,
   InternalServerErrorException,
   Inject,
   ConflictException,
@@ -9,12 +10,13 @@ import {
 import { ConfigService } from '@nestjs/config';
 import { InjectPinoLogger, PinoLogger } from 'nestjs-pino';
 import Stripe from 'stripe';
-import { and, eq } from 'drizzle-orm';
+import { and, eq, inArray } from 'drizzle-orm';
 import { createHash } from 'crypto';
 import { RegisterSavedPaymentMethodDto } from './payments.dto';
 import { PAYMENT_VAULT_PROVIDER, type PaymentVaultProvider } from './payment-vault.provider';
-import { PaymentsRepository } from './payments.repository';
+import { sameAttempt, matchesIntent, PaymentsRepository } from './payments.repository';
 import { OrderServiceClient } from './order-service.client';
+import { AttendanceServiceClient } from './attendance-service.client';
 import { STRIPE_CLIENT } from './stripe.constants';
 import { buildOutboxRow } from './outbox-row';
 import { safeErrorFields } from '../../common/logging/safe-error';
@@ -62,7 +64,22 @@ export interface RequestRefundResult {
 const PAYABLE_ORDER_STATUSES = new Set(['created', 'awaiting_payment']);
 const TERMINAL_PAYMENT_STATUSES = new Set<string>([
   PAYMENT_STATUS.COMPLETED,
-  PAYMENT_STATUS.FAILED,
+  PAYMENT_STATUS.REFUNDED,
+]);
+// Stripe may prune create keys after 24 hours. Allow margin for network retries.
+const CREATE_RETRY_WINDOW_MS = 23 * 60 * 60 * 1000;
+// stripe-node 17.7 defaults: 3 x 80s plus 2 x 60s maximum Retry-After,
+// plus 60s margin. A socket timeout cannot bound provider-side execution.
+const ATTEMPT_WINDOW_MS = 7 * 60 * 1000;
+const DEFINITE_CARD_ERRORS = new Set([
+  'card_declined',
+  'expired_card',
+  'incorrect_cvc',
+  'incorrect_number',
+  'invalid_cvc',
+  'invalid_number',
+  'invalid_expiry_month',
+  'invalid_expiry_year',
 ]);
 const FAILED_INTENT_STATUSES = new Set<Stripe.PaymentIntent.Status>([
   'canceled',
@@ -86,6 +103,11 @@ export class PaymentsService {
     private readonly config: ConfigService,
     @Inject(DRIZZLE_DB) private readonly db: DrizzleDB,
   ) {}
+
+  // Injected as a property: only buyer refund requests use it. A missing provider
+  // still fails at startup.
+  @Inject(AttendanceServiceClient)
+  private readonly attendanceServiceClient!: AttendanceServiceClient;
 
   /**
    * Returns true when STRIPE_SECRET_KEY contains 'test_mock'.
@@ -271,6 +293,17 @@ export class PaymentsService {
       }
 
       if (existing.status === PAYMENT_STATUS.PENDING) {
+        // The order can have closed since the last attempt. If it cannot be read
+        // this throws: nothing goes to Stripe and the payment stays pending.
+        const current = await this.orderServiceClient.getOrderSnapshot(
+          dto.orderId,
+          dto.userId,
+          dto.userIdSig,
+        );
+        if (!PAYABLE_ORDER_STATUSES.has(current.status)) {
+          return this.settleClosedOrderPayment(existing, current.status);
+        }
+
         const token = await this.resolveChargeToken(dto);
         this.auditInfo('payment.charge.resumed', {
           orderId: dto.orderId,
@@ -282,6 +315,18 @@ export class PaymentsService {
           'Pending payment already exists — attempting to continue charge',
         );
         return this.confirmPendingPayment(existing, token);
+      }
+
+      if (
+        existing.status === PAYMENT_STATUS.FAILED &&
+        existing.stripePaymentIntentId &&
+        !this.isMockMode
+      ) {
+        const intent = await this.readIntent(existing.stripePaymentIntentId);
+        if (intent?.status === 'succeeded') {
+          return this.resolveStripeIntentOutcome(existing, intent);
+        }
+        return (await this.paymentsRepo.findById(existing.id)) ?? existing;
       }
 
       this.auditInfo('payment.charge.returned_existing', {
@@ -303,17 +348,10 @@ export class PaymentsService {
       dto.userIdSig,
     );
     if (!PAYABLE_ORDER_STATUSES.has(order.status)) {
-      this.auditWarn('payment.charge.rejected', {
+      throw this.orderNotPayable({
         orderId: order.orderId,
         userId: order.userId,
         orderStatus: order.status,
-        reason: 'order_not_payable',
-      });
-      throw new ConflictException({
-        error: {
-          code: 'ORDER_NOT_PAYABLE',
-          message: 'Order is not payable in its current state',
-        },
       });
     }
 
@@ -359,47 +397,7 @@ export class PaymentsService {
       );
     });
 
-    try {
-      this.auditInfo('payment.charge.stripe_requested', {
-        orderId: order.orderId,
-        paymentId: payment.id,
-        attemptKind: 'create_payment_intent',
-      });
-
-      const intent = await this.stripe.paymentIntents.create(
-        {
-          amount: order.amount,
-          currency: order.currency,
-          payment_method: token,
-          confirm: true,
-          automatic_payment_methods: { enabled: true, allow_redirects: 'never' },
-          metadata: {
-            orderId: order.orderId,
-            userId: order.userId,
-            paymentId: payment.id,
-          },
-        },
-        { idempotencyKey: order.orderId }, // prevents double-charge on retry
-      );
-
-      return this.resolveStripeIntentOutcome(payment, intent);
-    } catch (err) {
-      // Mark payment as failed — never leave it in pending state
-      await this.paymentsRepo.updateStatus(payment.id, PAYMENT_STATUS.FAILED);
-
-      const msg = err instanceof Error ? err.message : 'Unknown error';
-      this.auditError('payment.charge.failed', {
-        orderId: order.orderId,
-        paymentId: payment.id,
-        userId: order.userId,
-        ...this.errorAuditDetails(err),
-      });
-      this.logger.error({ paymentId: payment.id, err: msg }, 'Payment failed');
-
-      throw new InternalServerErrorException({
-        error: { code: 'PAYMENT_FAILED', message: 'Payment processing failed' },
-      });
-    }
+    return this.confirmPendingPayment(payment, token);
   }
 
   async requestRefund(dto: RequestRefundDto): Promise<RequestRefundResult> {
@@ -478,16 +476,32 @@ export class PaymentsService {
       });
     }
 
-    // The payment stays COMPLETED until the refund executor gets confirmation
-    // from the refund provider; only then does it become REFUNDED.
-    const refund = await this.enqueueRefund(payment, reason);
-    if (!refund) {
-      throw new ConflictException({
+    const alreadyRequested = () =>
+      new ConflictException({
         error: {
           code: 'REFUND_ALREADY_EXISTS',
           message: 'Refund already requested for this order',
         },
       });
+    // A refund under way is reported as that, whether or not attendance-service answers.
+    if (await this.hasLiveRefund(payment.orderId)) {
+      throw alreadyRequested();
+    }
+    // Buyer requests only: refunds the system makes go straight to enqueueRefund.
+    if (await this.attendanceServiceClient.hasUsedPass(dto.orderId, dto.userId, dto.userIdSig)) {
+      throw new ConflictException({
+        error: {
+          code: 'REFUND_PASS_USED',
+          message: 'A pass from this order has been used to enter, so it cannot be refunded.',
+        },
+      });
+    }
+
+    // The payment stays COMPLETED until the refund executor gets confirmation
+    // from the refund provider; only then does it become REFUNDED.
+    const refund = await this.enqueueRefund(payment, reason);
+    if (!refund) {
+      throw alreadyRequested();
     }
 
     this.auditInfo('payment.refund.requested', {
@@ -503,6 +517,25 @@ export class PaymentsService {
       refundId: refund.id,
       status: 'REQUESTED',
     };
+  }
+
+  /** The statuses the one-live-refund-per-order index covers. */
+  private async hasLiveRefund(orderId: string): Promise<boolean> {
+    const rows = await this.db
+      .select({ id: refunds.id })
+      .from(refunds)
+      .where(
+        and(
+          eq(refunds.orderId, orderId),
+          inArray(refunds.status, [
+            REFUND_STATUS.REQUESTED,
+            REFUND_STATUS.PROCESSING,
+            REFUND_STATUS.COMPLETED,
+          ]),
+        ),
+      )
+      .limit(1);
+    return rows.length > 0;
   }
 
   /**
@@ -927,6 +960,7 @@ export class PaymentsService {
         }
         break;
       }
+      case 'payment_intent.canceled':
       case 'payment_intent.payment_failed': {
         const pf = event.data.object;
         const paymentId = pf.metadata?.paymentId;
@@ -1012,13 +1046,47 @@ export class PaymentsService {
       return;
     }
 
+    if (!stripeIntentId) return;
+    // A failure snapshot may predate another confirmation on this intent.
+    // Ask Stripe to redeliver without extending the window on every retry.
+    if (
+      payment.status === PAYMENT_STATUS.PENDING &&
+      Date.now() - payment.updatedAt.getTime() < ATTEMPT_WINDOW_MS
+    ) {
+      throw new ServiceUnavailableException('Payment attempt in progress');
+    }
+    const intent = await this.readIntent(stripeIntentId);
+    if (!intent) throw new ServiceUnavailableException('Cannot verify Stripe intent');
+    if (intent.status === 'succeeded') return this.completeStripePayment(paymentId, stripeIntentId);
+    if (payment.status !== PAYMENT_STATUS.PENDING) return;
+    if (!FAILED_INTENT_STATUSES.has(intent.status)) {
+      await this.paymentsRepo.updateStatus(
+        paymentId,
+        PAYMENT_STATUS.PENDING,
+        stripeIntentId,
+        payment.updatedAt,
+      );
+      return;
+    }
+
     let transitionApplied = false;
 
     await this.db.transaction(async (tx) => {
       const [updatedPayment] = await tx
         .update(payments)
-        .set({ status: PAYMENT_STATUS.FAILED, updatedAt: new Date() })
-        .where(and(eq(payments.id, paymentId), eq(payments.status, PAYMENT_STATUS.PENDING)))
+        .set({
+          status: PAYMENT_STATUS.FAILED,
+          stripePaymentIntentId: stripeIntentId,
+          updatedAt: new Date(),
+        })
+        .where(
+          and(
+            eq(payments.id, paymentId),
+            eq(payments.status, PAYMENT_STATUS.PENDING),
+            matchesIntent(stripeIntentId),
+            sameAttempt(payment.updatedAt),
+          ),
+        )
         .returning();
 
       if (!updatedPayment) {
@@ -1039,6 +1107,12 @@ export class PaymentsService {
 
     if (!transitionApplied) {
       const currentPayment = await this.paymentsRepo.findById(paymentId);
+      if (
+        currentPayment?.status === PAYMENT_STATUS.PENDING &&
+        !this.hasMismatchedStripeIntentId(currentPayment, stripeIntentId)
+      ) {
+        throw new ServiceUnavailableException('Payment attempt changed');
+      }
 
       this.auditInfo('payment.webhook.transition_ignored', {
         transition: 'failed',
@@ -1209,10 +1283,72 @@ export class PaymentsService {
     return payment!;
   }
 
-  private async confirmPendingPayment(payment: Payment, token: string): Promise<Payment> {
-    if (this.isMockMode) {
-      return this.resolvePendingMockChargeOutcome(payment, token);
+  private async readIntent(id: string): Promise<Stripe.PaymentIntent | null> {
+    try {
+      const intent = await this.stripe.paymentIntents.retrieve(id);
+      if (intent.id === id && intent.status) return intent;
+    } catch {
+      this.logger.warn({ stripeIntentId: id }, 'Could not retrieve Stripe PaymentIntent');
     }
+    return null;
+  }
+
+  private orderNotPayable(details: {
+    orderId: string;
+    userId: string;
+    orderStatus: string;
+    paymentId?: string;
+  }): ConflictException {
+    this.auditWarn('payment.charge.rejected', { ...details, reason: 'order_not_payable' });
+    return new ConflictException({
+      error: {
+        code: 'ORDER_NOT_PAYABLE',
+        message: 'Order is not payable in its current state',
+      },
+    });
+  }
+
+  /**
+   * A pending payment whose order has closed gets no create or confirm. An earlier
+   * attempt may still have taken the money: that completes, so the order's flow can
+   * finish or refund it. Otherwise the buyer is told the order cannot be paid.
+   */
+  private async settleClosedOrderPayment(seen: Payment, orderStatus: string): Promise<Payment> {
+    // Read again: another request may have stored an intent or finished the payment.
+    const payment = (await this.paymentsRepo.findById(seen.id)) ?? seen;
+    if (payment.status !== PAYMENT_STATUS.PENDING) return payment;
+
+    if (payment.stripePaymentIntentId && !this.isMockMode) {
+      const intent = await this.readIntent(payment.stripePaymentIntentId);
+      if (intent?.status === 'succeeded') {
+        return this.resolveStripeIntentOutcome(payment, intent);
+      }
+    }
+
+    throw this.orderNotPayable({
+      orderId: payment.orderId,
+      userId: payment.userId,
+      orderStatus,
+      paymentId: payment.id,
+    });
+  }
+
+  private async confirmPendingPayment(previous: Payment, token: string): Promise<Payment> {
+    if (this.isMockMode) {
+      return this.resolvePendingMockChargeOutcome(previous, token);
+    }
+
+    // An earlier create may have succeeded without returning its ID. After
+    // key expiry even an identical retry could charge a second intent.
+    if (
+      !previous.stripePaymentIntentId &&
+      Date.now() - previous.createdAt.getTime() >= CREATE_RETRY_WINDOW_MS
+    ) {
+      return previous;
+    }
+
+    const payment = await this.paymentsRepo.beginAttempt(previous);
+    if (!payment) return (await this.paymentsRepo.findById(previous.id)) ?? previous;
 
     try {
       this.auditInfo('payment.charge.stripe_requested', {
@@ -1245,21 +1381,79 @@ export class PaymentsService {
 
       return this.resolveStripeIntentOutcome(payment, intent);
     } catch (err) {
-      await this.paymentsRepo.updateStatus(payment.id, PAYMENT_STATUS.FAILED);
-
-      const msg = err instanceof Error ? err.message : 'Unknown error';
-      this.auditError('payment.charge.failed', {
+      const stripeError = err instanceof Stripe.errors.StripeError ? err : undefined;
+      this.auditWarn('payment.charge.stripe_error', {
         orderId: payment.orderId,
         paymentId: payment.id,
-        userId: payment.userId,
-        ...this.errorAuditDetails(err),
+        errorType: stripeError?.type,
+        errorCode: stripeError?.code,
       });
-      this.logger.error({ paymentId: payment.id, err: msg }, 'Pending payment confirmation failed');
 
-      throw new InternalServerErrorException({
-        error: { code: 'PAYMENT_FAILED', message: 'Payment processing failed' },
-      });
+      // A concurrent response may have bound the ID while create was in flight.
+      const latest = payment.stripePaymentIntentId
+        ? payment
+        : await this.paymentsRepo.findById(payment.id);
+      if (latest && TERMINAL_PAYMENT_STATUSES.has(latest.status)) return latest;
+      const id = latest?.stripePaymentIntentId ?? stripeError?.payment_intent?.id;
+      if (id) {
+        const current = await this.readIntent(id);
+        // A timeout can precede execution. A negative read then still
+        // describes the previous attempt, not a rejection of this one.
+        const rejected =
+          err instanceof Stripe.errors.StripeCardError ||
+          err instanceof Stripe.errors.StripeInvalidRequestError;
+        if (current && (rejected || !FAILED_INTENT_STATUSES.has(current.status))) {
+          return this.resolveStripeIntentOutcome(payment, current);
+        }
+        return this.paymentsRepo.updateStatus(
+          payment.id,
+          PAYMENT_STATUS.PENDING,
+          id,
+          payment.updatedAt,
+        );
+      }
+      if (
+        err instanceof Stripe.errors.StripeCardError &&
+        err.code &&
+        DEFINITE_CARD_ERRORS.has(err.code)
+      ) {
+        return this.recordStripeFailure(payment);
+      }
+      // No definitive outcome. A webhook may have settled during the request.
+      return latest ?? payment;
     }
+  }
+
+  private async recordStripeFailure(
+    payment: Payment,
+    intent?: Pick<Stripe.PaymentIntent, 'id' | 'status'>,
+  ): Promise<Payment> {
+    const current = await this.paymentsRepo.updateStatus(
+      payment.id,
+      PAYMENT_STATUS.FAILED,
+      intent?.id,
+      payment.updatedAt,
+    );
+    if (current.status !== PAYMENT_STATUS.FAILED) return current;
+    this.auditWarn('payment.charge.failed', {
+      orderId: payment.orderId,
+      paymentId: payment.id,
+      userId: payment.userId,
+      stripeIntentId: intent?.id,
+      stripeStatus: intent?.status,
+    });
+    this.logger.warn(
+      {
+        paymentId: payment.id,
+        orderId: payment.orderId,
+        stripeIntentId: intent?.id,
+        stripeStatus: intent?.status,
+      },
+      'Stripe PaymentIntent returned a terminal failure status',
+    );
+    throw new InternalServerErrorException({
+      error: { code: 'PAYMENT_FAILED', message: 'Payment processing failed' },
+    });
   }
 
   private async resolveStripeIntentOutcome(
@@ -1267,26 +1461,7 @@ export class PaymentsService {
     intent: Pick<Stripe.PaymentIntent, 'id' | 'status'>,
   ): Promise<Payment> {
     if (FAILED_INTENT_STATUSES.has(intent.status)) {
-      await this.paymentsRepo.updateStatus(payment.id, PAYMENT_STATUS.FAILED, intent.id);
-      this.auditWarn('payment.charge.failed', {
-        orderId: payment.orderId,
-        paymentId: payment.id,
-        userId: payment.userId,
-        stripeIntentId: intent.id,
-        stripeStatus: intent.status,
-      });
-      this.logger.warn(
-        {
-          paymentId: payment.id,
-          orderId: payment.orderId,
-          stripeIntentId: intent.id,
-          stripeStatus: intent.status,
-        },
-        'Stripe PaymentIntent returned a terminal failure status',
-      );
-      throw new InternalServerErrorException({
-        error: { code: 'PAYMENT_FAILED', message: 'Payment processing failed' },
-      });
+      return this.recordStripeFailure(payment, intent);
     }
 
     if (intent.status !== 'succeeded') {
@@ -1294,6 +1469,7 @@ export class PaymentsService {
         payment.id,
         PAYMENT_STATUS.PENDING,
         intent.id,
+        payment.updatedAt,
       );
       this.auditInfo('payment.charge.pending', {
         orderId: payment.orderId,
@@ -1364,6 +1540,7 @@ export class PaymentsService {
       payment.amount,
       payment.currency,
       stripeIntentId,
+      false,
     );
 
     if (!completedPayment) {
@@ -1488,6 +1665,7 @@ export class PaymentsService {
     amount: number,
     currency: string,
     stripeIntentId: string,
+    live = true,
   ): Promise<Payment | null> {
     let updated: Payment | undefined;
 
@@ -1499,7 +1677,15 @@ export class PaymentsService {
           stripePaymentIntentId: stripeIntentId,
           updatedAt: new Date(),
         })
-        .where(and(eq(payments.id, paymentId), eq(payments.status, PAYMENT_STATUS.PENDING)))
+        .where(
+          and(
+            eq(payments.id, paymentId),
+            live
+              ? inArray(payments.status, [PAYMENT_STATUS.PENDING, PAYMENT_STATUS.FAILED])
+              : eq(payments.status, PAYMENT_STATUS.PENDING),
+            live ? matchesIntent(stripeIntentId) : undefined,
+          ),
+        )
         .returning();
 
       if (!row) {

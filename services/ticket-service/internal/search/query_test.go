@@ -94,11 +94,11 @@ func TestQuery_CategoryAndPriceFilters(t *testing.T) {
 	minP := 10.0
 	maxP := 100.0
 	_, err := c.Query(t.Context(), QueryParams{
-		Search:   "show",
-		Category: "CONCERT",
-		MinPrice: &minP,
-		MaxPrice: &maxP,
-		Limit:    5,
+		Search:     "show",
+		Categories: []string{"CONCERT", "COMEDY"},
+		MinPrice:   &minP,
+		MaxPrice:   &maxP,
+		Limit:      5,
 	})
 	require.NoError(t, err)
 	require.NotNil(t, capturedBody)
@@ -108,9 +108,9 @@ func TestQuery_CategoryAndPriceFilters(t *testing.T) {
 	filters := boolQ["filter"].([]any)
 	require.Len(t, filters, 2, "expected category + price filters")
 
-	// category term filter
-	termFilter := filters[0].(map[string]any)["term"].(map[string]any)
-	assert.Equal(t, "CONCERT", termFilter["category"])
+	// any of the categories
+	termsFilter := filters[0].(map[string]any)["terms"].(map[string]any)
+	assert.Equal(t, []any{"CONCERT", "COMEDY"}, termsFilter["category"])
 
 	// price range filter
 	alternatives := filters[1].(map[string]any)["bool"].(map[string]any)["should"].([]any)

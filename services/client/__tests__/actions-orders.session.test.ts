@@ -95,8 +95,7 @@ describe.each(actions)("%s session", (_name, returnTo, act) => {
   }
 
   async function expectOrderSentWith(token: string) {
-    await expect(act()).rejects.toThrow("NEXT_REDIRECT");
-    expect(redirectMock).toHaveBeenCalledWith("/orders/o1");
+    await expect(act()).resolves.toEqual({ orderId: "o1" });
     expect(createGraphQLClientMock).toHaveBeenCalledWith(`token=${token}`);
   }
 

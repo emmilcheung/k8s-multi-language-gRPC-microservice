@@ -1,0 +1,13 @@
+# No payment-service fields, so the refund page opens while that service is down.
+query RefundOrder($id: ID!) {
+  order(id: $id) {
+    id
+    status
+    cancelReason
+    quantity
+    ticket {
+      id
+      title
+    }
+  }
+}

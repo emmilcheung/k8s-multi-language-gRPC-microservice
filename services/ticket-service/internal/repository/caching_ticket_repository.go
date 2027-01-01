@@ -167,7 +167,7 @@ func (r *CachingTicketRepository) FindAll(ctx context.Context, p PaginationParam
 	// bypass it — otherwise a filtered request would read or poison the shared
 	// unfiltered list, yielding wrong or duplicated results in browse filtering.
 	useCache := p.CatalogAt.IsZero() && p.Sort == "" && p.MatchIDs == nil && p.After == "" && (p.Limit <= 0 || p.Limit == 20) &&
-		!p.AvailableOnly && p.Search == "" && p.Category == "" &&
+		!p.AvailableOnly && p.Search == "" && len(p.Categories) == 0 &&
 		p.MinPrice == nil && p.MaxPrice == nil && p.Seated == nil
 	if !useCache {
 		return r.inner.FindAll(ctx, p)

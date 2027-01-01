@@ -13,8 +13,7 @@
 // Security: userId is NEVER sent from this component — it is derived server-side
 // from the Kong-injected X-User-Id header.
 
-import { useState, useEffect, useTransition, useRef, useMemo } from "react";
-import { useActionState } from "react";
+import { useState, useEffect, useTransition, useRef, useMemo, useCallback } from "react";
 import { useQuery, useMutation } from "urql";
 import { Button } from "@/components/ui/button";
 import {
@@ -38,7 +37,7 @@ import {
   createManualSeatedOrder,
   createAutoAssignSeatedOrder,
 } from "@/app/actions/orders";
-import type { SeatedOrderState } from "@/app/actions/orders";
+import { usePurchase } from "@/components/use-purchase";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Card, CardContent } from "@/components/ui/card";
@@ -71,17 +70,16 @@ interface Props {
 
 // ─── component ────────────────────────────────────────────────────────────────
 
-const INITIAL_ORDER_STATE: SeatedOrderState = {};
-
 export function SeatMapClient({ ticketId, planId, plan, basePrice, priceTiers = [], assignmentMode = "manual" }: Props) {
   // Availability via urql — network-only so every fetch bypasses cache.
-  const [{ data: availData, error: availError }, reexecute] = useQuery({
+  const [{ data: availData, error: availError, operation: availRequest }, reexecute] = useQuery({
     query: SeatingPlanAvailabilityDocument,
     variables: { id: planId },
     requestPolicy: "network-only",
   });
   const seatPlan = useMemo(() => seatChoice.safeParse(availData?.seatingPlan).data, [availData]);
-  const loadError = availError || (availData && !seatPlan) ? "Could not load seat availability. Please refresh." : null;
+  // `data: null` is an answer too; only `undefined` means that none has come.
+  const loadError = availError || (availData !== undefined && !seatPlan) ? "Could not load seat availability. Please refresh." : null;
 
   // Keep every section's labels so switching tabs never changes a selection.
   const seatMap = useMemo(() => {
@@ -105,6 +103,18 @@ export function SeatMapClient({ ticketId, planId, plan, basePrice, priceTiers = 
     }
     return map;
   }, [seatPlan, plan.sections]);
+
+  // A reply may only change holds that existed when its request was sent. So
+  // every confirmed hold gets a number, and every availability request carries
+  // the last number given out by then.
+  const holdCount = useRef(0);
+  // The number of the latest confirmed hold of each seat.
+  const confirmedRef = useRef(new Map<string, number>());
+  // The latest hold request of each selected seat. Replies to earlier ones are stale.
+  const attemptRef = useRef(new Map<string, symbol>());
+  const refreshAvailability = useCallback(() => {
+    reexecute({ requestPolicy: "network-only", holdsSeen: holdCount.current });
+  }, [reexecute]);
 
   // Hold/release mutations through Kong /graphql.
   const [, executeHoldSeats] = useMutation(HoldSeatsDocument);
@@ -136,17 +146,15 @@ export function SeatMapClient({ ticketId, planId, plan, basePrice, priceTiers = 
   // Manual order action (bound below in JSX to avoid type issues with useActionState).
   const boundManual = createManualSeatedOrder.bind(null, ticketId, planId);
   const boundAutoAssign = createAutoAssignSeatedOrder.bind(null, ticketId, planId);
-  const [manualState, manualFormAction, manualPending] = useActionState(boundManual, INITIAL_ORDER_STATE);
-  const [autoState, autoFormAction, autoPending] = useActionState(boundAutoAssign, INITIAL_ORDER_STATE);
+  const [manualState, manualFormAction, manualPending] = usePurchase(ticketId, "seats", boundManual, planId);
+  const [autoState, autoFormAction, autoPending] = usePurchase(ticketId, "auto", boundAutoAssign, planId);
 
   // ── 5 s availability polling ──────────────────────────────────────────────
 
   useEffect(() => {
-    const timer = setInterval(() => {
-      reexecute({ requestPolicy: "network-only" });
-    }, 5000);
+    const timer = setInterval(refreshAvailability, 5000);
     return () => clearInterval(timer);
-  }, [reexecute]);
+  }, [refreshAvailability]);
 
   // ── hold countdown timer ──────────────────────────────────────────────────
 
@@ -165,6 +173,37 @@ export function SeatMapClient({ ticketId, planId, plan, basePrice, priceTiers = 
     const timer = setInterval(tick, 1000);
     return () => clearInterval(timer);
   }, [holdExpiresAt]);
+
+  // ── after a refused order ────────────────────────────────────────────────
+
+  const prevSelectedRef = useRef<Set<string>>(new Set());
+  // A refused or unanswered order may have freed held seats. The error does not
+  // say which, so from then on availability decides.
+  const orderRefused = useRef(false);
+
+  useEffect(() => {
+    if (!manualState.error) return;
+    orderRefused.current = true;
+    refreshAvailability();
+  }, [manualState, refreshAvailability]);
+
+  useEffect(() => {
+    if (!orderRefused.current || availError) return;
+    const holdsSeen: number = availRequest?.context.holdsSeen ?? 0;
+    // A seat that is held or reserved, or that the answer lacks, may still be the buyer's.
+    const freed = new Set([...heldIds].filter((id) =>
+      confirmedRef.current.get(id)! <= holdsSeen
+      && ["available", "sold", "blocked"].includes(seatMap[id]?.status ?? "")));
+    if (freed.size === 0) return;
+    const rest = (ids: Set<string>) => new Set([...ids].filter((id) => !freed.has(id)));
+    // Forgotten here too, so that no release is sent for them.
+    prevSelectedRef.current = rest(prevSelectedRef.current);
+    setSelectedIds(rest);
+    setHeldIds(rest);
+    if (rest(heldIds).size === 0) setHoldExpiresAt(null);
+    // Once for each answer.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [availData, seatMap]);
 
   // ── seat selection helpers ────────────────────────────────────────────────
 
@@ -199,8 +238,6 @@ export function SeatMapClient({ ticketId, planId, plan, basePrice, priceTiers = 
 
   // ── hold on selection change ──────────────────────────────────────────────
 
-  const prevSelectedRef = useRef<Set<string>>(new Set());
-
   useEffect(() => {
     if (holdExpiresAt && holdSecondsLeft === 0) {
       setHoldJustExpired(true);
@@ -208,9 +245,9 @@ export function SeatMapClient({ ticketId, planId, plan, basePrice, priceTiers = 
       setHeldIds(new Set());
       setHoldExpiresAt(null);
       prevSelectedRef.current = new Set();
-      reexecute({ requestPolicy: "network-only" });
+      refreshAvailability();
     }
-  }, [holdExpiresAt, holdSecondsLeft, reexecute]);
+  }, [holdExpiresAt, holdSecondsLeft, refreshAvailability]);
 
   useEffect(() => {
     const prev = prevSelectedRef.current;
@@ -220,25 +257,30 @@ export function SeatMapClient({ ticketId, planId, plan, basePrice, priceTiers = 
     const toRelease = [...prev].filter((id) => !current.has(id));
 
     prevSelectedRef.current = new Set(current);
+    toRelease.forEach((id) => attemptRef.current.delete(id));
 
     if (toHold.length > 0) {
+      const attempt = Symbol("hold");
+      toHold.forEach((id) => attemptRef.current.set(id, attempt));
       startHoldTransition(async () => {
         const { data: holdData, error: holdErr } = await executeHoldSeats({ planId, seatIds: toHold });
+        // Seats released or chosen again since then are a newer matter.
+        const current = toHold.filter((id) => attemptRef.current.get(id) === attempt);
+        if (current.length === 0) return;
         if (holdErr) {
           setHoldError(holdErr.message);
-          reexecute({ requestPolicy: "network-only" });
+          refreshAvailability();
           // Revert selection for seats that couldn't be held.
           setSelectedIds((prev) => {
             const next = new Set(prev);
-            toHold.forEach((id) => next.delete(id));
+            current.forEach((id) => next.delete(id));
             return next;
           });
         } else {
-          setHeldIds((prev) => {
-            const next = new Set(prev);
-            (holdData?.holdSeats.held ?? []).forEach((id) => next.add(id));
-            return next;
-          });
+          const held = (holdData?.holdSeats.held ?? []).filter((id) => current.includes(id));
+          holdCount.current += 1;
+          held.forEach((id) => confirmedRef.current.set(id, holdCount.current));
+          setHeldIds((prev) => new Set([...prev, ...held]));
           if (holdData?.holdSeats.expiresAt) setHoldExpiresAt(holdData.holdSeats.expiresAt);
           setHoldJustExpired(false);
           setHoldError(null);
@@ -249,9 +291,11 @@ export function SeatMapClient({ ticketId, planId, plan, basePrice, priceTiers = 
     if (toRelease.length > 0) {
       startHoldTransition(async () => {
         await executeReleaseSeats({ planId, seatIds: toRelease });
+        // Not for a seat that has been chosen again meanwhile.
+        const released = toRelease.filter((id) => !attemptRef.current.has(id));
         setHeldIds((prev) => {
           const next = new Set(prev);
-          toRelease.forEach((id) => next.delete(id));
+          released.forEach((id) => next.delete(id));
           return next;
         });
       });
