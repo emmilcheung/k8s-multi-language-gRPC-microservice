@@ -5,6 +5,10 @@ import {
   PaymentMethodMutationResolver,
 } from './payment.resolver';
 import type { PaymentsService } from '../modules/payments/payments.service';
+import { UserIdSignatureValidator } from '../common/security/user-id-signature.validator';
+
+// No signing key, so validation is off; entity-signature.spec.ts covers it on.
+const signatureValidator = new UserIdSignatureValidator('');
 
 type PaymentContext = Parameters<PaymentResolver['resolveReference']>[1];
 
@@ -16,7 +20,10 @@ describe('PaymentResolver', () => {
   } satisfies Pick<PaymentsService, 'findById' | 'findByOrderId'>;
 
   beforeEach(() => {
-    resolver = new PaymentResolver(mockPaymentsService as unknown as PaymentsService);
+    resolver = new PaymentResolver(
+      mockPaymentsService as unknown as PaymentsService,
+      signatureValidator,
+    );
     vi.clearAllMocks();
   });
 
@@ -174,7 +181,10 @@ describe('UserPaymentMethodResolver', () => {
   } satisfies Pick<PaymentsService, 'listSavedPaymentMethods'>;
 
   beforeEach(() => {
-    resolver = new UserPaymentMethodResolver(mockPaymentsService as unknown as PaymentsService);
+    resolver = new UserPaymentMethodResolver(
+      mockPaymentsService as unknown as PaymentsService,
+      signatureValidator,
+    );
     vi.clearAllMocks();
   });
 

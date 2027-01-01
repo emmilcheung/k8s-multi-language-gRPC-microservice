@@ -10,6 +10,35 @@ import { Logger } from 'nestjs-pino';
 import { Response } from 'express';
 import { GraphQLError } from 'graphql';
 
+/**
+ * The GraphQL form of an HttpException. Nest does not run filters for reference
+ * resolvers, so they use this to report errors as queries and mutations do.
+ */
+export function httpExceptionToGraphQLError(exception: HttpException): GraphQLError {
+  const status = exception.getStatus();
+  const body = exception.getResponse();
+  let message = exception.message;
+  let code: string | undefined;
+  if (typeof body === 'object' && body !== null) {
+    const rec = body as Record<string, unknown>;
+    const errField = rec['error'];
+    if (typeof errField === 'object' && errField !== null) {
+      const err = errField as Record<string, unknown>;
+      if (typeof err['message'] === 'string') message = err['message'];
+      if (typeof err['code'] === 'string') code = err['code'];
+    } else if ('message' in rec) {
+      const raw = rec['message'];
+      message = Array.isArray(raw) ? raw.join('; ') : String(raw);
+    }
+  } else if (typeof body === 'string') {
+    message = body;
+  }
+  // Intentionally not setting extensions.http.status — standard GraphQL
+  // returns HTTP 200 with errors in the body; the resolver-level status is
+  // surfaced via extensions.statusCode for clients that want it.
+  return new GraphQLError(message, { extensions: { code, statusCode: status } });
+}
+
 @Injectable()
 @Catch()
 export class GlobalExceptionFilter implements ExceptionFilter {
@@ -76,28 +105,7 @@ export class GlobalExceptionFilter implements ExceptionFilter {
   // instead of falling back to the exception class name.
   private toGraphQLError(exception: unknown): GraphQLError {
     if (exception instanceof HttpException) {
-      const status = exception.getStatus();
-      const body = exception.getResponse();
-      let message = exception.message;
-      let code: string | undefined;
-      if (typeof body === 'object' && body !== null) {
-        const rec = body as Record<string, unknown>;
-        const errField = rec['error'];
-        if (typeof errField === 'object' && errField !== null) {
-          const err = errField as Record<string, unknown>;
-          if (typeof err['message'] === 'string') message = err['message'];
-          if (typeof err['code'] === 'string') code = err['code'];
-        } else if ('message' in rec) {
-          const raw = rec['message'];
-          message = Array.isArray(raw) ? raw.join('; ') : String(raw);
-        }
-      } else if (typeof body === 'string') {
-        message = body;
-      }
-      // Intentionally not setting extensions.http.status — standard GraphQL
-      // returns HTTP 200 with errors in the body; the resolver-level status is
-      // surfaced via extensions.statusCode for clients that want it.
-      return new GraphQLError(message, { extensions: { code, statusCode: status } });
+      return httpExceptionToGraphQLError(exception);
     }
     this.logger.error({ err: exception }, '[GlobalExceptionFilter] Unhandled error (non-http)');
     return new GraphQLError('An unexpected error occurred', {

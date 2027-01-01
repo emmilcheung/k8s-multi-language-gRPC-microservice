@@ -8,10 +8,17 @@ import {
   ResolveField,
   Parent,
 } from '@nestjs/graphql';
-import { NotFoundException, UseGuards, ForbiddenException } from '@nestjs/common';
+import {
+  NotFoundException,
+  UseGuards,
+  ForbiddenException,
+  UnauthorizedException,
+} from '@nestjs/common';
 import { PaymentsService } from '../modules/payments/payments.service';
 import type { Payment, SavedPaymentMethod } from '../database/schema';
-import { UserIdSigGuard } from './guards/user-id-sig.guard';
+import { assertUserIdSignature, UserIdSigGuard } from './guards/user-id-sig.guard';
+import { UserIdSignatureValidator } from '../common/security/user-id-signature.validator';
+import { httpExceptionToGraphQLError } from '../common/filters/global-exception.filter';
 
 const DB_STATUS_TO_GRAPHQL: Record<string, 'PENDING' | 'CAPTURED' | 'FAILED' | 'REFUNDED'> = {
   pending: 'PENDING',
@@ -51,6 +58,15 @@ function extractUserIdSig(ctx: GqlContext): string | undefined {
     return signature;
   }
   return undefined;
+}
+
+// For reference and field resolvers, where @UseGuards and filters are not applied.
+function checkLookupSignature(validator: UserIdSignatureValidator, ctx: GqlContext): void {
+  try {
+    assertUserIdSignature(validator, ctx.req.headers);
+  } catch (e) {
+    throw e instanceof UnauthorizedException ? httpExceptionToGraphQLError(e) : e;
+  }
 }
 
 function extractConsentSource(ctx: GqlContext): string {
@@ -99,7 +115,10 @@ function toPaymentMethodResponse(savedPaymentMethod: SavedPaymentMethod) {
 
 @Resolver('Payment')
 export class PaymentResolver {
-  constructor(private readonly paymentsService: PaymentsService) {}
+  constructor(
+    private readonly paymentsService: PaymentsService,
+    private readonly signatureValidator: UserIdSignatureValidator,
+  ) {}
 
   @Query()
   @UseGuards(UserIdSigGuard)
@@ -114,9 +133,10 @@ export class PaymentResolver {
     }
   }
 
+  // No parameter decorators: one on the context leaves `reference` undefined.
   @ResolveReference()
-  @UseGuards(UserIdSigGuard)
-  async resolveReference(reference: PaymentReference, @Context() ctx: GqlContext) {
+  async resolveReference(reference: PaymentReference, ctx: GqlContext) {
+    checkLookupSignature(this.signatureValidator, ctx);
     try {
       const payment = reference.id
         ? await this.paymentsService.findById(reference.id)
@@ -135,11 +155,14 @@ export class PaymentResolver {
 
 @Resolver('User')
 export class UserPaymentMethodResolver {
-  constructor(private readonly paymentsService: PaymentsService) {}
+  constructor(
+    private readonly paymentsService: PaymentsService,
+    private readonly signatureValidator: UserIdSignatureValidator,
+  ) {}
 
   @ResolveField()
-  @UseGuards(UserIdSigGuard)
   async paymentMethods(@Parent() user: UserReference, @Context() ctx: GqlContext) {
+    checkLookupSignature(this.signatureValidator, ctx);
     const requesterId = extractUserId(ctx);
     if (!requesterId || requesterId !== user.id) {
       return [];
