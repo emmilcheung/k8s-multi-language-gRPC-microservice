@@ -109,7 +109,7 @@ function getScanState(result: ScannerResponse | null, phase: ScanPhase) {
 
   if (result.result === "already_used" || result.result === "revoked") {
     return {
-      label: "ALREADY USED",
+      label: result.result === "revoked" ? "REVOKED" : "ALREADY USED",
       description: resultMessage(result.result),
       icon: ShieldAlert,
     };

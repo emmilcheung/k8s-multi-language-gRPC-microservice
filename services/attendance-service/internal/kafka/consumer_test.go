@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"testing"
 	"time"
 
@@ -161,7 +162,7 @@ func newConsumer(t *testing.T, h OrderEventHandler, p dlqPublisher) *OrderConsum
 	c, err := NewOrderConsumer(
 		[]string{"localhost:9092"},
 		"test-group",
-		h,
+		h, func(context.Context, string) error { return errors.New("unexpected refund") },
 		p,
 		zap.NewNop(),
 	)
@@ -327,4 +328,47 @@ func TestProcessMessage_RespectsContextCancellation_DuringRetry(t *testing.T) {
 	require.Error(t, err)
 	assert.Less(t, elapsed, 300*time.Millisecond,
 		"retry sleep must be interrupted by context cancellation; took %s", elapsed)
+}
+
+func TestRefundDispatch(t *testing.T) {
+	const id = "00000000-0000-4000-8000-000000000001"
+	topic := TopicOrderRefunded
+	valid := fmt.Sprintf(`{"specversion":"1.0","source":"order-service","type":"orders.order.refunded","id":%[1]q,
+ "time":"2026-01-01T00:00:00Z","data":{"orderId":%[1]q,"paymentId":%[1]q,"refundId":%[1]q,"userId":%[1]q,
+ "ticketId":%[1]q,"quantity":2,"amount":100,"refundedAt":"2026-01-01T00:00:00Z"}}`, id)
+	for _, field := range []string{"", "orderId", "refundId", "paymentId", "userId", "ticketId", "amount", "refundedAt", "source", "type"} {
+		t.Run("invalid_"+field, func(t *testing.T) {
+			record := valid
+			if field != "" {
+				record = strings.Replace(valid, `"`+field+`":`, `"`+field+`":"private","ignored":`, 1)
+			}
+			msg := &confluent.Message{TopicPartition: confluent.TopicPartition{Topic: &topic}, Value: []byte(record)}
+			completed, pub := &fakeHandler{}, &fakePublisher{}
+			c := newConsumer(t, completed, pub)
+			calls := 0
+			c.refund = func(_ context.Context, orderID string) error {
+				calls++
+				require.Equal(t, id, orderID)
+				if calls == 1 {
+					return errors.New("transient database failure")
+				}
+				return nil
+			}
+			reader := &fakeReader{messages: []*confluent.Message{msg}}
+			runUntilSettled(c, reader, pub)
+			require.Equal(t, 1, reader.committed)
+			require.Zero(t, completed.calls)
+			if field == "" {
+				require.Equal(t, 2, calls)
+				require.Zero(t, pub.published)
+			} else {
+				require.Zero(t, calls)
+				require.Equal(t, 1, pub.published)
+				err := c.processMessage(context.Background(), msg)
+				require.Error(t, err)
+				require.NotContains(t, err.Error(), "private")
+				require.NotContains(t, err.Error(), id)
+			}
+		})
+	}
 }

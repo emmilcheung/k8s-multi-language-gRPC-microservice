@@ -24,12 +24,14 @@ afterEach(() => { cleanup(); vi.unstubAllGlobals(); vi.useRealTimers(); });
 // router, seated ones from the venue REST route.
 const STORED = "99.99";
 const openPlan = { status: "active", pricingMode: "single", assignmentMode: "auto" };
-type Row = { id: string; plan: string };
+type Row = { id: string; plan: string; price?: string };
 const row = (i: number, plan = ""): Row => ({ id: "row-" + i, plan });
 const mixed = (count: number) => Array.from({ length: count }, (_, i) => row(i, ["", "zoned", "seated"][i % 3] && ["", "zoned", "seated"][i % 3] + i));
 
 const site = {
   rows: [] as Row[], ranked: false, routerDown: false, venueDown: false,
+  // Only the router's list is down, so the REST list answers while zones can still be read.
+  listDown: false,
   answer: undefined as undefined | ((plan: string, read: "plan" | "balances" | "availability") => unknown),
 };
 
@@ -37,11 +39,12 @@ function open() {
   const stored = (r: Row) => ({
     // A seated event sells at its ticket price, so that price is right
     // whenever its seats could be counted. Only the REST route is up here.
-    title: "Show " + r.id, price: !r.plan || (site.routerDown && String(r.plan).startsWith("seated")) ? "20.00" : STORED, quota: 7777, reserved: 1, sold: 2, available: 7774,
+    title: "Show " + r.id, price: "price" in r ? r.price : !r.plan || (site.routerDown && String(r.plan).startsWith("seated")) ? "20.00" : STORED, quota: 7777, reserved: 1, sold: 2, available: 7774,
     createdAt: new Date(1700000000000 - Number(r.id.slice(4))).toISOString(),
     event: { title: "Show " + r.id, startsAt: "2099-01-01T00:00:00Z", venueName: "Hall" },
   });
   const at = (i: number, sort?: string) => sort === "DATE" ? `d1:${site.ranked ? "o" : "m"}:${i}:row-${i}`
+    : sort === "PRICE" ? `p1:${site.ranked ? "o" : "m"}:1.00:row-${i}`
     : site.ranked ? `os:${1000 - i}:row-${i}` : `${1700000000000 - i}:row-${i}`;
   const from = (after?: string | null) => after ? Number(after.split("row-")[1]) + 1 : 0;
 
@@ -61,6 +64,7 @@ function open() {
       if (site.venueDown) throw new ApiError(400, "subgraph unavailable", { graphQLErrors: [{ message: "venue" }] });
       return { seatingPlan: { status: "ACTIVE", sections: [{ availableSeats: 3, price: "15.00" }] } };
     }
+    if (site.listDown) throw new Error("list unavailable");
     const start = from(after);
     const edges = site.rows.slice(start, start + first).map((r, i) => ({
       cursor: at(start + i, filter?.sort),
@@ -79,8 +83,11 @@ function open() {
   });
 }
 
+let warn: ReturnType<typeof vi.spyOn>;
+
 beforeEach(() => {
-  Object.assign(site, { rows: [], ranked: false, routerDown: false, venueDown: false, answer: undefined });
+  Object.assign(site, { rows: [], ranked: false, routerDown: false, venueDown: false, listDown: false, answer: undefined });
+  warn = vi.spyOn(console, "warn").mockImplementation(() => {});
   open();
 });
 
@@ -280,6 +287,8 @@ it.each([
   expect(waited).toBeLessThanOrEqual(5_000);
   expect(cards.size).toBe(url === "/" ? 20 : 0);
   expect(text).toMatch(url === "/" ? UNAVAILABLE : /some events could not be checked/i);
+  // Running out of time says nothing about the stored prices.
+  expect(warn).not.toHaveBeenCalled();
 });
 
 it("does not let one hanging lookup spoil the rest of the page", async () => {
@@ -300,4 +309,132 @@ it("lists an event without a price when the REST list does not say clearly which
   expect(cards.get("row-1")).toMatch(UNAVAILABLE);
   expect(cards.get("row-0")).toContain("$20.00");
   expect(container.innerHTML).not.toContain(STORED);
+});
+
+// Stored prices that no retry can turn into a price.
+const OVER_LIMIT = "10000000000.00";
+const UNUSABLE: Array<Partial<Row> & { plan: string }> = [
+  { plan: "", price: OVER_LIMIT },
+  { plan: "", price: "12,50" },
+  { plan: "zonedbad", price: "20.00" },
+  { plan: "zonednone", price: "" },
+  { plan: "seated", price: OVER_LIMIT },
+];
+const unusable = (i: number, kind = i): Row => {
+  const { plan, price } = UNUSABLE[kind % UNUSABLE.length];
+  return { id: "row-" + i, plan: plan && plan + i, price };
+};
+// On sale within every filter used here.
+const usable = (i: number, kind = i): Row => {
+  const plan = ["", "zoned", "seated"][kind % 3];
+  return { id: "row-" + i, plan: plan && plan + i, price: "20.00" };
+};
+const zonePrices = (plan: string, read: string) => {
+  if (read !== "balances" || !/^zoned(bad|none)/.test(plan)) return undefined;
+  return { seatingPlan: { status: "ACTIVE", sections: [{ availableSeats: 3, price: plan.startsWith("zonedbad") ? OVER_LIMIT : null }] } };
+};
+
+const SOURCES = [["GraphQL", false], ["REST", true]] as const;
+const NOTICE = /some events could not be checked/i;
+
+/** Every page from `url` on, with the ids each request warned about. */
+async function pages(url: string) {
+  const seen: Array<Awaited<ReturnType<typeof visit>> & { url: string; warned: string[] }> = [];
+  for (let next: string | undefined | null = url; next;) {
+    if (seen.length > 8) throw new Error("Catalog did not end");
+    warn.mockClear();
+    const page = await visit(next);
+    expect(warn.mock.calls.length).toBeLessThanOrEqual(1);
+    const warned = warn.mock.calls.length ? String(warn.mock.calls[0][0]).match(/row-\d+/g)! : [];
+    expect(page.container.innerHTML).not.toContain(OVER_LIMIT);
+    expect(page.container.innerHTML).not.toContain(STORED);
+    expect(page.container.querySelector('[role="alert"]')).toBeNull();
+    seen.push({ ...page, url: next, warned });
+    next = page.next;
+  }
+  return seen;
+}
+
+it.each(SOURCES.flatMap(([source, listDown]) => ["price=0-25", "maxPrice=50", "sort=price&price=0-25", "q=Show&price=0-25"]
+  .map(query => [source, query, listDown] as const)))(
+  "leaves an unusable stored price out without a notice and logs it (%s, %s)", async (_, query, listDown) => {
+    Object.assign(site, { listDown, answer: zonePrices, rows: Array.from({ length: 60 }, (_, i) => (i % 2 ? unusable : usable)(i, i >> 1)) });
+    const seen = await pages("/?" + query);
+    expect(seen.length).toBeGreaterThan(1);
+    for (const page of seen) {
+      expect(page.text).not.toMatch(NOTICE);
+      expect(page.retry).toBeUndefined();
+      expect(page.text).not.toMatch(UNAVAILABLE);
+    }
+    expect(seen.flatMap(page => [...page.cards.keys()])).toEqual(site.rows.filter((_, i) => !(i % 2)).map(r => r.id));
+    expect(seen.flatMap(page => page.warned)).toEqual(site.rows.filter((_, i) => i % 2).map(r => r.id));
+  });
+
+const UNREAD: Record<string, [row: Partial<Row>, answer: (plan: string, read: string) => unknown]> = {
+  "a failed plan read": [{ plan: "seated-odd" }, plan => plan === "seated-odd" ? new Response("", { status: 500 }) : undefined],
+  "a failed seat count": [{ plan: "seated-odd" }, (plan, read) => plan === "seated-odd" && read === "availability" ? new Response("", { status: 502 }) : undefined],
+  "a failed zone read": [{ plan: "zoned-odd" }, (plan, read) => plan === "zoned-odd" && read === "balances" ? Promise.reject(new Error("unavailable")) : undefined],
+  "an unclear plan link": [{ plan: 7 as unknown as string }, () => undefined],
+  "a price that is not text": [{ plan: "", price: 20 as unknown as string }, () => undefined],
+  "no event price for a zone without one": [{ plan: "zonednone-odd", price: undefined }, () => undefined],
+};
+
+it.each(SOURCES.flatMap(([source, listDown]) => Object.keys(UNREAD).map(cause => [source, cause, listDown] as const)))(
+  "shows the notice only on the page with a price it could not read (%s, %s)", async (_, cause, listDown) => {
+    const [odd, answer] = UNREAD[cause];
+    // Unusable prices on every page, one unreadable price on the second.
+    const rows = Array.from({ length: 75 }, (_, i) => i % 5 === 4 ? unusable(i, (i - 4) / 5) : { id: "row-" + i, plan: "", price: "20.00" });
+    rows[30] = { id: "row-30", price: "20.00", plan: "", ...odd };
+    Object.assign(site, { listDown, rows, answer: (plan: string, read: "plan" | "balances") => answer(plan, read) ?? zonePrices(plan, read) });
+    const seen = await pages("/?price=0-25");
+    expect(seen.map(page => NOTICE.test(page.text))).toEqual([false, true, false]);
+    expect(seen[1].retry).toBe(seen[1].url);
+    expect(seen.flatMap(page => [...page.cards.keys()])).toEqual(rows.filter((r, i) => i % 5 !== 4 && i !== 30).map(r => r.id));
+    expect(seen.flatMap(page => page.warned)).toEqual(rows.filter((_, i) => i % 5 === 4).map(r => r.id));
+  });
+
+it.each(SOURCES.flatMap(([source, listDown]) => ["", "sort=price", "q=Show"].map(query => [source, query, listDown] as const)))(
+  "lists both kinds without a price when no price filter is on (%s, %s)", async (_, query, listDown) => {
+    const rows = Array.from({ length: 30 }, (_, i) => i % 2 ? unusable(i, i >> 1) : { id: "row-" + i, plan: "", price: "20.00" });
+    rows[24] = { id: "row-24", plan: "seated-odd", price: "20.00" };
+    Object.assign(site, { listDown, rows, answer: (plan: string, read: "plan" | "balances") =>
+      plan === "seated-odd" ? new Response("", { status: 500 }) : zonePrices(plan, read) });
+    const seen = await pages("/?" + query);
+    expect(seen).toHaveLength(2);
+    const cards = seen.flatMap(page => [...page.cards]);
+    expect(cards.map(([id]) => id)).toEqual(rows.map(r => r.id));
+    for (const [i, [, text]] of cards.entries()) {
+      if (i % 2 || i === 24) {
+        expect(text).toMatch(UNAVAILABLE);
+        expect(text).not.toContain("$");
+      } else expect(text).toContain("$20.00");
+    }
+    for (const page of seen) {
+      expect(page.text).not.toMatch(NOTICE);
+      expect(page.warned).toEqual([]);
+    }
+  });
+
+it.each(SOURCES)("gives the normal empty result when only unusable prices matched (%s, one read)", async (_, listDown) => {
+  Object.assign(site, { listDown, rows: Array.from({ length: 45 }, (_, i) => unusable(i, i % 2)) });
+  const seen = await pages("/?price=0-25");
+  expect(seen).toHaveLength(1);
+  expect(seen[0].text).toMatch(/no events available/i);
+  expect(seen[0].text).not.toMatch(NOTICE);
+  expect([seen[0].next, seen[0].retry]).toEqual([undefined, undefined]);
+  // Both reads of this request end in one warning.
+  expect(seen[0].warned).toEqual(site.rows.map(r => r.id));
+});
+
+it.each(SOURCES)("never offers a Next page that only unusable prices would fill (%s, plan checks used up)", async (_, listDown) => {
+  Object.assign(site, { listDown, answer: zonePrices, rows: Array.from({ length: 90 }, (_, i) => unusable(i)) });
+  const seen = await pages("/?price=0-25");
+  expect(seen.length).toBeGreaterThan(1);
+  for (const page of seen) {
+    expect(page.cards.size).toBe(0);
+    expect(page.text).not.toMatch(NOTICE);
+    expect(page.text).not.toMatch(/next page/i);
+  }
+  expect(seen.at(-1)!.text).toMatch(/no more events/i);
+  expect(seen.flatMap(page => page.warned)).toEqual(site.rows.map(r => r.id));
 });

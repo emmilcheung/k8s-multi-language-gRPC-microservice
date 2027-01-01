@@ -60,6 +60,10 @@ topics:
     partitions: 6
     retentionMs: 604800000
     cleanupPolicy: delete
+  - name: orders.order.refunded.dlq
+    partitions: 3
+    retentionMs: 1209600000
+    cleanupPolicy: delete
 
   # Read by ticket-service (6) to release held inventory.
   - name: orders.order.cancelled
@@ -154,6 +158,18 @@ topics:
   - name: attendance.qr.issued
     partitions: 4
     retentionMs: 604800000
+    cleanupPolicy: delete
+
+  # Produced by attendance-service once per refunded order, when its unused
+  # passes are revoked. For ticket-service (6) and venue-service (6), which sell
+  # the remaining places again.
+  - name: attendance.order.passes_revoked
+    partitions: 6
+    retentionMs: 604800000
+    cleanupPolicy: delete
+  - name: attendance.order.passes_revoked.dlq
+    partitions: 3
+    retentionMs: 1209600000
     cleanupPolicy: delete
 
   # ── expiration ────────────────────────────────────────────────────────────

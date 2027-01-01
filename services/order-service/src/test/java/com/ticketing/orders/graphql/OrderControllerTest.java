@@ -156,7 +156,8 @@ class OrderControllerTest {
     @Test
     void createSeatedOrder_withAttendeeInvalidUuidSeatId_throwsIllegalArgumentException() {
         String userId = UUID.randomUUID().toString();
-        when(orderService.createSeatedOrder(eq(UUID.fromString(userId)), any(CreateOrderRequest.class)))
+        when(orderService.createSeatedOrder(
+                eq(UUID.fromString(userId)), any(CreateOrderRequest.class), isNull()))
                 .thenAnswer(invocation -> {
                     CreateOrderRequest req = invocation.getArgument(1);
                     req.validate();

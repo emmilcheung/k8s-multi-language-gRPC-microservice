@@ -89,6 +89,11 @@ type Mutation {
 input CreateOrderInput {
   ticketId: ID!
   quantity: Int!
+  """
+  Same as the REST Idempotency-Key header: a repeat with this key and the same
+  input returns the order the first one made instead of making another.
+  """
+  idempotencyKey: String
 }
 
 input CreateSeatedOrderInput {
@@ -98,6 +103,11 @@ input CreateSeatedOrderInput {
   seatIds: [ID!]
   sectionId: ID
   attendees: [AttendeeInput!]
+  """
+  Same as the REST Idempotency-Key header: a repeat with this key and the same
+  input returns the order the first one made instead of making another.
+  """
+  idempotencyKey: String
 }
 
 input AttendeeInput {

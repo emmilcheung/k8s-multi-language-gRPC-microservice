@@ -172,6 +172,9 @@ func main() {
 	consumer, err := appkafka.NewOrderConsumer(
 		cfg.KafkaBrokers, "attendance-service",
 		issuanceSvc,
+		func(ctx context.Context, orderID string) error {
+			return credRepo.RefundOrder(ctx, orderID, service.PassesRevokedNotice)
+		},
 		producer, log, kafkaSecurity,
 	)
 	if err != nil {
@@ -240,6 +243,10 @@ func main() {
 	scanner.POST("/validate", scanHandler.ValidateToken)
 	scanner.POST("/check-in", scanHandler.CheckIn)
 	scanner.POST("/check-in-user", scanHandler.CheckInByBuyer)
+
+	// Asked by payment-service before it takes a buyer's refund request.
+	passUsageHandler := handler.NewPassUsageHandler(credRepo, sigValidator, log)
+	e.GET(handler.PassUsagePath, passUsageHandler.Get)
 
 	// Graceful shutdown
 	serverAddr := fmt.Sprintf(":%d", cfg.Port)

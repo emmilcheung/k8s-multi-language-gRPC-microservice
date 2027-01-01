@@ -3,7 +3,8 @@ import { notFound, redirect } from "next/navigation";
 import Link from "next/link";
 import { ArrowLeft } from "lucide-react";
 import { executeQuery } from "@/lib/graphql/execute";
-import { OrderPageDocument, RefundEligibilityDocument } from "@/lib/graphql/generated";
+import { holdsUsedPass, PASS_USED_REFUND_REASON } from "@/lib/admission-passes";
+import { RefundEligibilityDocument, RefundOrderDocument } from "@/lib/graphql/generated";
 import { buttonVariants } from "@/components/ui/button-variants";
 import { Badge } from "@/components/ui/badge";
 import { cn } from "@/lib/utils";
@@ -21,7 +22,7 @@ export default async function RefundPage({ params }: Props) {
   }
 
   const data = await executeQuery(
-    OrderPageDocument,
+    RefundOrderDocument,
     { id: orderId },
     { cookie: cookieStore.toString() }
   ).catch(() => null);
@@ -30,13 +31,42 @@ export default async function RefundPage({ params }: Props) {
     notFound();
   }
 
-  const eligibilityData = await executeQuery(
-    RefundEligibilityDocument,
-    { orderId },
-    { cookie: cookieStore.toString() }
-  ).catch(() => null);
+  // order-service shows a completed refund as REFUNDED. An order the system could
+  // not fulfil stays cancelled whether its refund is waiting, done or has failed,
+  // so its sentence has to be true in all of those.
+  const refunded =
+    data.order.status === "REFUNDED"
+      ? "This order has been refunded."
+      : data.order.cancelReason === "UNFULFILLABLE_REFUNDED"
+        ? `This order could not be completed. Check that your payment has been returned to you. If it has not, contact support and quote order ${data.order.id}.`
+        : null;
+  if (refunded) {
+    return (
+      <div className="mx-auto flex max-w-6xl flex-col gap-6">
+        <Link href={`/orders/${orderId}`} className={cn(buttonVariants({ variant: "ghost", size: "sm" }), "gap-1.5 self-start -ml-2")}>
+          <ArrowLeft className="size-3.5" />
+          Back to order
+        </Link>
+        <div className="rounded-xl border border-line bg-card p-5">
+          <h1 className="text-2xl font-semibold tracking-tight text-ink">Refund</h1>
+          <p className="mt-2 text-sm text-mute">{refunded}</p>
+        </div>
+      </div>
+    );
+  }
+
+  const [eligibilityData, passUsed] = await Promise.all([
+    executeQuery(
+      RefundEligibilityDocument,
+      { orderId },
+      { cookie: cookieStore.toString() }
+    ).catch(() => null),
+    holdsUsedPass(data.order.ticket.id, orderId, cookieStore.toString()),
+  ]);
   const eligibility = eligibilityData?.refundEligibility ?? null;
-  const isEligible = Boolean(eligibility?.eligible);
+  // order-service does not know which passes were used.
+  const isEligible = Boolean(eligibility?.eligible) && !passUsed;
+  const blockedReason = passUsed ? PASS_USED_REFUND_REASON : eligibility?.reason;
   const refundableAmount =
     eligibility?.refundableAmount != null ? (eligibility.refundableAmount / 100).toFixed(2) : null;
 
@@ -73,8 +103,8 @@ export default async function RefundPage({ params }: Props) {
               </div>
               <Badge tone={isEligible ? "ok" : "bad"}>{isEligible ? "eligible" : "blocked"}</Badge>
             </div>
-            {eligibility?.reason && !isEligible ? (
-              <p className="mt-2 text-xs text-bad">{eligibility.reason}</p>
+            {blockedReason && !isEligible ? (
+              <p className="mt-2 text-xs text-bad">{blockedReason}</p>
             ) : null}
           </section>
 
