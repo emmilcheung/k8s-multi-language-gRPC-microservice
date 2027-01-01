@@ -16,8 +16,10 @@
  * sure that none can be made under the key any more.
  *
  * An order that was not simply confirmed (an error was answered, or the first
- * request did not bring it) is shown by each tab that was open before it was
- * known, once, before that tab buys anything else.
+ * request did not bring it) is shown by every tab once before that tab buys
+ * anything on its ticket, for as long as its record is kept. A tab has shown it
+ * once the order, or the notice of it, has been on screen where the buyer could
+ * see it.
  */
 import { z } from "zod";
 import type { AbandonState, PlaceOrderState } from "@/app/actions/orders";
@@ -93,8 +95,41 @@ const unstored = new Map<string, string>();
 const listeners = new Set<() => void>();
 /** Keys this page is sending for the first time, so nothing is being checked yet. */
 const sending = new Set<string>();
-/** Orders this tab has taken its buyer to, or told them of. */
+/** The orders this tab's buyer has had on screen. */
 const shownHere = new Set<string>();
+const SHOWN = "purchase-orders-shown";
+
+/**
+ * A reload must not forget what the tab has shown, and a duplicate of the tab,
+ * which starts with a copy of sessionStorage, must not take it over. So the list
+ * is stored only while no page is there to hold it. Where it is lost, an order is
+ * shown once more.
+ */
+function takeShown() {
+  try {
+    const left = sessionStorage.getItem(SHOWN);
+    if (!left) return;
+    z.array(z.string()).parse(JSON.parse(left)).forEach((orderId) => shownHere.add(orderId));
+    sessionStorage.removeItem(SHOWN);
+  } catch {
+    // Storage is refused or unreadable.
+  }
+}
+
+function leaveShown() {
+  try {
+    if (shownHere.size) sessionStorage.setItem(SHOWN, JSON.stringify([...shownHere]));
+  } catch {
+    // Storage is refused.
+  }
+}
+
+if (typeof window !== "undefined") {
+  takeShown();
+  window.addEventListener("pagehide", leaveShown);
+  // A page restored from the back/forward cache still holds its list.
+  window.addEventListener("pageshow", takeShown);
+}
 /** The account this page last learned it is signed in to. Only its record is shown. */
 let account: string | null = null;
 
@@ -216,7 +251,7 @@ export const hasPurchases = (ticketId: string) => names(ticketPrefix(ticketId)).
 
 export const isSending = (key: string) => sending.has(key);
 
-/** Records that this tab has shown the buyer an order. */
+/** Records that the buyer has had an order on screen in this tab. */
 export const orderShown = (orderId: string) => void shownHere.add(orderId);
 
 /** Stores a record or a mark under its name, or removes it. */
@@ -294,10 +329,10 @@ function doubtedOrders(slot: string): Map<string, Sent> {
   return doubted;
 }
 
-/** The latest such order found since a view appeared that this tab has not shown. */
-function orderToShow(slot: string, openedAt: number): Sent | undefined {
+/** The latest such order that this tab has not shown. */
+function orderToShow(slot: string): Sent | undefined {
   return [...doubtedOrders(slot).values()]
-    .filter((made) => made.answeredAt! > openedAt && !shownHere.has(made.orderId!))
+    .filter((made) => !shownHere.has(made.orderId!))
     .sort((a, b) => b.answeredAt! - a.answeredAt!)[0];
 }
 
@@ -309,7 +344,6 @@ function showInstead(
   made: Sent,
   wanted: Pick<Sent, "kind" | "planId" | "fields">
 ): PlaceOrderState {
-  orderShown(made.orderId!);
   const same =
     made.kind === wanted.kind &&
     made.planId === wanted.planId &&
@@ -349,7 +383,6 @@ async function giveUp(
     const latest = records.map(([, request]) => request).sort((a, b) => b.sentAt - a.sentAt)[0];
     const made = { ...latest, orderId: answer.orderId, found: true, answeredAt: Date.now() };
     write(`${slot}:${key}:${newKey()}`, made);
-    orderShown(answer.orderId);
     return { orderId: answer.orderId, earlier: true };
   }
   if (!answer.abandoned) {
@@ -520,7 +553,6 @@ export async function sendPurchase(
 
   if (answer.orderId) {
     write(name, { ...request, orderId: answer.orderId, answeredAt: Date.now() });
-    orderShown(answer.orderId);
     return { orderId: answer.orderId };
   }
   if (answer.blocked || answer.otherBuyer) {
@@ -536,7 +568,6 @@ export async function sendPurchase(
   if (!now) return { error: answer.error };
   // Another request may have found the order while this one was out.
   if (now.status === "ordered") {
-    orderShown(now.orderId!);
     return { orderId: now.orderId };
   }
   if (answer.unanswered || now.status === "checking") return {};
@@ -571,8 +602,9 @@ interface Intent {
 }
 
 /**
- * One press of a buy button. `openedAt` is when the pressing view appeared: a
- * purchase completed since then is this same one, not a second one.
+ * One press of a buy button. `openedAt` is when the pressing view appeared: the
+ * same selection ordered since then is that order, not a second one. Whether an
+ * order has to be shown first does not depend on it.
  */
 export async function buy(
   ticketId: string,
@@ -595,7 +627,7 @@ export async function buy(
   // Still unresolved, so nothing new may be bought: the page is checking it.
   if (purchases.some((p) => p.status === "checking")) return {};
   const wanted = { kind, planId, fields };
-  const unshown = orderToShow(slot, openedAt);
+  const unshown = orderToShow(slot);
   if (unshown) return showInstead(unshown, wanted);
   const [earlier] = purchases;
   const same =
@@ -610,7 +642,6 @@ export async function buy(
     // One that had to be shown, and has been, does not hold this tab again.
     !(shownHere.has(earlier.orderId!) && doubtedOrders(slot).has(earlier.key))
   ) {
-    orderShown(earlier.orderId!);
     return { orderId: earlier.orderId };
   }
   // The error may have hidden a saved order, so the same key is asked again.

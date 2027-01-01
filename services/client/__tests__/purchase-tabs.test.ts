@@ -47,10 +47,15 @@ const save = (key: string): PlaceOrderState => {
 /** Every request any tab has sent, in the order they left. */
 let requests: Request[] = [];
 
-async function tab(buyer = "buyer-1") {
+async function tab(buyer = "buyer-1", looking = () => true) {
   vi.resetModules();
   const page = await import("@/lib/purchase-intent");
   page.setAccount(buyer);
+  /** An order page the tab goes to is seen only while the buyer is looking at it. */
+  const land = (outcome: PlaceOrderState) => {
+    if (outcome.orderId && looking()) page.orderShown(outcome.orderId);
+    return outcome;
+  };
   const place = (_previous: PlaceOrderState, form: FormData) =>
     new Promise<PlaceOrderState>((resolve, reject) => {
       const request: Request = {
@@ -68,7 +73,7 @@ async function tab(buyer = "buyer-1") {
   /** Runs `act` until it has ended or sent its request, whichever comes first. */
   async function untilSent(act: () => Promise<PlaceOrderState>) {
     const before = requests.length;
-    const done = act();
+    const done = act().then(land);
     let outcome: PlaceOrderState | undefined;
     void done.then((value) => (outcome = value));
     await vi.waitFor(() => expect(requests.length > before || outcome).toBeTruthy(), {
@@ -177,6 +182,7 @@ beforeEach(() => {
   askedToAbandon = [];
   requests = [];
   localStorage.clear();
+  sessionStorage.clear();
 });
 afterEach(() => {
   vi.useRealTimers();
@@ -748,7 +754,13 @@ async function viewing(way: keyof typeof places) {
     const form = new FormData();
     for (const [name, value] of Object.entries(places[way][which])) form.set(name, value);
     const before = sent.length;
-    const done = page.page.buy("t", { kind, planId, place, abandon, identify }, form, openedAt);
+    // The order page a press leads to marks the order as seen.
+    const done = page.page
+      .buy("t", { kind, planId, place, abandon, identify }, form, openedAt)
+      .then((outcome) => {
+        if (outcome.orderId) page.page.orderShown(outcome.orderId);
+        return outcome;
+      });
     let ended = false;
     void done.then(() => (ended = true));
     await vi.waitFor(() => expect(sent.length > before || ended).toBe(true), { interval: 1 });
@@ -832,12 +844,58 @@ describe("an order that had to be shown", () => {
     expect(await first.press("one")).toEqual({ orderId: "order-2", sent: true });
   });
 
-  it("does not hold a tab opened after it was known", async () => {
+  it("holds a tab opened after it was known, once", async () => {
     await retried();
 
     const later = await viewing("general admission");
 
+    expect(await later.press("two")).toEqual(SHOWN);
+    await passes(6_000);
     expect(await later.press("two")).toEqual({ orderId: "order-2", sent: true });
+  });
+
+  it("holds a tab that got the order while it was in the background", async () => {
+    let looking = false;
+    const background = await tab("buyer-1", () => looking);
+    const sent = await background.press("1");
+    sent.request!.reply(lost(sent.request!.key));
+    await sent.done;
+    await passes(6_000);
+    const again = await background.press("1");
+    again.request!.reply(save(again.request!.key));
+    await again.done;
+    await passes(6_000);
+    looking = true;
+
+    expect((await background.press("2")).outcome).toEqual({ orderId: "order-1", earlier: true });
+  });
+
+  it("holds a tab that changed page since, so has a new buy view", async () => {
+    const other = await tab();
+    await retried();
+
+    // The same tab, whose buy view appears only now.
+    const { outcome } = await other.press("2", Date.now() + 1);
+
+    expect(outcome).toEqual({ orderId: "order-1", earlier: true });
+  });
+
+  it("keeps what a tab has shown across a reload of it", async () => {
+    await retried();
+    window.dispatchEvent(new Event("pagehide"));
+    const reloaded = await viewing("general admission");
+
+    expect(sessionStorage.length).toBe(0);
+    expect(await reloaded.press("two")).toEqual({ orderId: "order-2", sent: true });
+  });
+
+  it("does not hand what a tab has shown to a duplicate of it", async () => {
+    await retried();
+
+    // The duplicate starts with a copy of the storage of a tab whose page is there.
+    const duplicate = await viewing("general admission");
+
+    expect(await duplicate.press("two")).toEqual(SHOWN);
   });
 
   it("is shown without a notice to a tab asking for the same selection, once", async () => {

@@ -15,6 +15,7 @@ import { calculateOrderTotal } from "@/lib/order-utils";
 import { Badge } from "@/components/ui/badge";
 import { buttonVariants } from "@/components/ui/button-variants";
 import { OrderPaymentForm } from "@/components/order-payment-form";
+import { OrderShown } from "@/components/order-shown";
 import { Card, CardContent } from "@/components/ui/card";
 import { HoldTimerRibbon, Divider } from "@/components/system";
 import { cn } from "@/lib/utils";
@@ -152,6 +153,8 @@ export default async function OrderDetailPage({ params, searchParams }: Props) {
         <ArrowLeft className="w-3.5 h-3.5" />
         My Orders
       </Link>
+
+      <OrderShown orderId={order.id} />
 
       {earlier && (
         <p role="status" className="rounded-xl border border-line bg-card px-4 py-3 text-sm">

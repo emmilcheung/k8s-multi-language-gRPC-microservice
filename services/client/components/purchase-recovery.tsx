@@ -10,12 +10,12 @@ import {
   createOrder,
   currentBuyer,
 } from "@/app/actions/orders";
+import { useOrderShown } from "@/components/order-shown";
 import { useStoredPurchase } from "@/components/use-purchase";
 import { Button } from "@/components/ui/button";
 import {
   hasPurchases,
   isSending,
-  orderShown,
   refreshPurchases,
   sendPurchase,
   setAccount,
@@ -107,9 +107,7 @@ export function PurchaseRecovery({ ticketId }: { ticketId: string }) {
 
   const placed =
     purchase?.status === "ordered" && watched === key ? purchase.orderId : undefined;
-  useEffect(() => {
-    if (placed) orderShown(placed);
-  }, [placed]);
+  useOrderShown(placed);
 
   const myOrders = (
     <Link href="/orders" className="font-semibold underline">
