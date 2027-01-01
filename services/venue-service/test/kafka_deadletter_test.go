@@ -249,6 +249,55 @@ func TestPassesRevokedReachesTheHandler(t *testing.T) {
 	}}, got)
 }
 
+// publisherRecord is a record as attendance-service's PassesRevokedNotice wrote
+// it, byte for byte: the contract between the two services.
+func publisherRecord(id, emittedAt, data string) []byte {
+	return []byte(`{"specversion":"1.0","type":"attendance.order.passes_revoked","source":"attendance-service","id":"` +
+		id + `","time":"` + emittedAt + `","datacontenttype":"application/json","data":` + data + `}`)
+}
+
+func TestPassesRevokedReadsThePublisherRecords(t *testing.T) {
+	if testing.Short() {
+		t.Skip("needs a Kafka broker")
+	}
+	b := startDeadLetterBroker(t)
+	for _, topic := range orderTopics {
+		b.createTopic(t, topic, sourcePartitions)
+	}
+	b.createTopic(t, passesRevokedTopic+".dlq", 1)
+	const group = "publisher-records"
+	b.skipExisting(t, group, passesRevokedTopic)
+
+	const order = "7f1c2e4a-9b3d-4c6e-8a1f-2d5b7c9e0a11"
+	const seat = "3a8d6f21-5c4b-4e9a-b7d2-1f0e6c8a9b33"
+	var last int64
+	for _, record := range [][]byte{
+		publisherRecord("ed2e2eb4-d3d5-490f-a5ba-c5fe1951f57a", "2027-01-01T20:46:45.696909Z",
+			`{"orderId":"`+order+`","usedQuantity":0,"usedSeatIds":[],"usedUnknown":false}`),
+		publisherRecord("e8402c73-961c-43f6-9fec-72bf65cbd603", "2027-01-01T20:46:45.696944Z",
+			`{"orderId":"`+order+`","usedQuantity":1,"usedSeatIds":["`+seat+`"],"usedUnknown":false}`),
+		publisherRecord("f5e2d751-c20f-49c3-a4f4-e1da39e88157", "2027-01-01T20:46:45.696954Z",
+			`{"orderId":"`+order+`","usedQuantity":1,"usedSeatIds":[],"usedUnknown":true}`),
+	} {
+		last = b.produce(t, passesRevokedTopic, 0, record)
+	}
+	handler := &recordingHandler{}
+	ctx, cancel := context.WithCancel(context.Background())
+	stop := startConsumer(t, orderConsumer(t, b.brokers, group, zap.NewNop(), handler), ctx, cancel)
+	waitFor(t, "records not committed", func() bool {
+		return b.committed(t, group, passesRevokedTopic, 0) == last+1
+	})
+	stop()
+
+	_, got := handler.seen()
+	require.Equal(t, []repository.PassRevocation{
+		{OrderID: order, UsedSeatIDs: []string{}},
+		{OrderID: order, UsedQuantity: 1, UsedSeatIDs: []string{seat}},
+		{OrderID: order, UsedQuantity: 1, UsedSeatIDs: []string{}, UsedUnknown: true},
+	}, got)
+	require.Zero(t, b.count(t, passesRevokedTopic+".dlq"))
+}
+
 // A revocation that cannot be dead-lettered stops its own partition only.
 func TestFailingRevocationLeavesOrderTopicsRunning(t *testing.T) {
 	if testing.Short() {

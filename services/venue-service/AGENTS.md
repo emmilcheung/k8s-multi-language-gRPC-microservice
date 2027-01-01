@@ -126,10 +126,14 @@ after the old passes are refused.
 
 ### Migration 014 (`order_returns`) — rollback
 
-Pods on the previous release keep working beside the new columns and table. They cannot
-**start** once version 14 is applied, because golang-migrate refuses a database newer
-than its files: a restart or rollback of the old image needs the schema set back to 13
-first. The down migration drops the stored revocations and return marks.
+Pods on the previous release keep working beside the new columns and table, and they
+start on a database at version 14: the runner logs that the database is newer than
+the binary and leaves it as it is. Leave the schema at 14 when rolling back. A release
+from before that runner check cannot start there. The down migration drops the stored
+revocations and return marks.
+
+Old pods do not read `attendance.order.passes_revoked`. Records published while no new
+pod runs are read later only if the topic still holds them.
 
 ### Migration 006 (`idx_seats_held_by_plan`) — deploy and recovery
 
