@@ -338,7 +338,7 @@ describe.each(Object.keys(ways) as (keyof typeof ways)[])(
         "An earlier purchase did become an order (ORDER-1). Nothing has been ordered now."
       );
       await waitFor(() =>
-        expect(screen.getByRole("button", { name: "View that order" })).toHaveFocus()
+        expect(screen.getByRole("alertdialog")).toHaveFocus()
       );
       expect(push).not.toHaveBeenCalled();
       expect(shop.orders.size).toBe(1);

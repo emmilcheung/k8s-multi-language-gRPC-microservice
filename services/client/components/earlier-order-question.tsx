@@ -25,8 +25,9 @@ export function EarlierOrderQuestion({
   onView,
   onBuyAnother,
 }: EarlierOrderQuestionProps) {
-  // So that a key held down on the buy button does not go on to order.
-  const view = useRef<HTMLButtonElement>(null);
+  // Focus goes to the dialog, not to a button of it: Enter still held down from
+  // the press that asked would otherwise choose one.
+  const popup = useRef<HTMLDivElement>(null);
   const several = orders.length > 1;
 
   return (
@@ -34,9 +35,10 @@ export function EarlierOrderQuestion({
       <AlertDialog.Portal>
         <AlertDialog.Backdrop className="fixed inset-0 z-50 bg-black/60" />
         <AlertDialog.Popup
-          initialFocus={view}
+          ref={popup}
+          initialFocus={popup}
           finalFocus={returnFocus}
-          className="fixed top-1/2 left-1/2 z-50 flex max-h-[calc(100dvh-2rem)] w-[calc(100vw-2rem)] max-w-sm -translate-x-1/2 -translate-y-1/2 flex-col gap-4 overflow-y-auto rounded-2xl border border-line bg-card p-5 text-left text-ink shadow-xl"
+          className="fixed top-1/2 left-1/2 z-50 flex max-h-[calc(100dvh-2rem)] w-[calc(100vw-2rem)] max-w-sm -translate-x-1/2 -translate-y-1/2 flex-col gap-4 overflow-y-auto rounded-2xl border border-line bg-card p-5 text-left text-ink shadow-xl outline-none"
         >
           <div className="flex items-start justify-between gap-3">
             <AlertDialog.Title className="text-lg font-semibold">
@@ -51,7 +53,7 @@ export function EarlierOrderQuestion({
             {" "}({orders.map(reference).join(", ")}). Nothing has been ordered now.
           </AlertDialog.Description>
           <div className="flex flex-wrap justify-end gap-2">
-            <Button ref={view} type="button" variant="outline" size="lg" onClick={onView}>
+            <Button type="button" variant="outline" size="lg" onClick={onView}>
               {several ? "View your orders" : "View that order"}
             </Button>
             <Button type="button" variant="primary" size="lg" onClick={onBuyAnother}>
