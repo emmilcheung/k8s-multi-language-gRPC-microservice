@@ -869,12 +869,12 @@ func (r *CredentialRepo) RefundOrder(ctx context.Context, orderID string, notice
 }
 
 // insertRefundNotice must run after the revoking UPDATE. That statement waits
-// for any check-in holding a pass, so every pass still USED here was admitted
-// and no other pass of the order can be.
+// for any check-in holding a pass, so the used passes read here are all that
+// were admitted and no other pass of the order can be.
 func insertRefundNotice(ctx context.Context, tx pgx.Tx, orderID string, notice repository.RefundNotice) error {
 	rows, err := tx.Query(ctx, `
 		SELECT issuance_key FROM admission_credentials
-		WHERE order_id=$1 AND status='USED' ORDER BY issuance_key`, orderID)
+		WHERE order_id=$1 AND `+usedPass+` ORDER BY issuance_key`, orderID)
 	if err != nil {
 		return fmt.Errorf("credential_repo: list used passes: %w", err)
 	}

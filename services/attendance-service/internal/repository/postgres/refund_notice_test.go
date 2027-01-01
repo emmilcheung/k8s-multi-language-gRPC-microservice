@@ -144,6 +144,27 @@ func TestRefundNoticeOldPasses(t *testing.T) {
 	}
 }
 
+// Entry is not forgotten: a pass with used_at set stays used whatever its
+// status, for the notice as for the lookup payment-service asks.
+func TestRefundNoticeCountsRevokedAfterEntry(t *testing.T) {
+	pool := requireTestPool(t)
+	ctx := context.Background()
+	f := newRefundFixture(t, pool)
+	f.Quantity, f.SeatIDs = 2, newSeats(2)
+	require.NoError(t, f.complete())
+	used := f.rows(t)[0]
+	require.Equal(t, service.ScanResultValid, f.checkIn(t, used))
+	_, err := pool.Exec(ctx, "UPDATE admission_credentials SET status='REVOKED' WHERE id=$1", used.ID)
+	require.NoError(t, err)
+
+	require.NoError(t, f.refund())
+
+	f.requireNotice(t, 1, []string{seatOf(used)}, false)
+	looked, err := f.OrderHasUsedPass(ctx, f.OrderID)
+	require.NoError(t, err)
+	require.True(t, looked)
+}
+
 func TestRefundNoticeBeforeIssue(t *testing.T) {
 	pool := requireTestPool(t)
 	f := newRefundFixture(t, pool)
