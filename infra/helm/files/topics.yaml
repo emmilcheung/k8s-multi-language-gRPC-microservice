@@ -160,6 +160,18 @@ topics:
     retentionMs: 604800000
     cleanupPolicy: delete
 
+  # Produced by attendance-service once per refunded order, when its unused
+  # passes are revoked. For ticket-service (6) and venue-service (6), which sell
+  # the remaining places again.
+  - name: attendance.order.passes_revoked
+    partitions: 6
+    retentionMs: 604800000
+    cleanupPolicy: delete
+  - name: attendance.order.passes_revoked.dlq
+    partitions: 3
+    retentionMs: 1209600000
+    cleanupPolicy: delete
+
   # ── expiration ────────────────────────────────────────────────────────────
   # Read by order-service (8), which dead-letters it to the matching .dlq.
   - name: expiration.order.expiration_complete

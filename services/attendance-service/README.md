@@ -50,6 +50,32 @@ query {
 
 For this release, `eventId` is derived from ticket metadata and uses the ticket UUID as the event identifier until a separate event aggregate ID is introduced.
 
+### Refunds
+
+When this version first records an order's refund from `orders.order.refunded`, it revokes the order's unused passes and, in the same transaction, queues one `attendance.order.passes_revoked` event (partition key `orderId`):
+
+| `data` field | Meaning |
+|---|---|
+| `orderId` | The refunded order |
+| `usedQuantity` | How many of its passes had already been used to enter |
+| `usedSeatIds` | Seats of those used passes, priced-zone places included; empty for general admission |
+| `usedUnknown` | A used pass cannot be tied to its seat or unit; consumers must return none of the order's places |
+
+Once the event is out, no unused pass of the order can enter. Delivery is at least once, so consumers must be idempotent on `orderId`. Refunds processed before this event existed, or by pods without it during a rolling update or after a rollback, have none.
+
+A record that cannot be delivered, such as when its topic is missing, is retried with no attempt limit and holds back newer records (all of them with one replica). The relay ticks every 2 s and the producer uses a 10 s message timeout. While the topic is missing, a send can time out or fail sooner with an unknown-topic error, so retry intervals can vary.
+
+Where `kafkaTopics.enabled` is true (the chart default), a `post-install,post-upgrade` hook Job creates `attendance.order.passes_revoked` and its dead-letter topic. New pods can run before the Job has.
+
+`values-staging.yaml` and `values-prod.yaml` in `infra/helm` set it to false, and MSK does not create topics by itself. **Create both by hand before deploying this version to those environments**, as listed in [`infra/helm/files/topics.yaml`](../../infra/helm/files/topics.yaml):
+
+| Topic | Partitions | `retention.ms` | `cleanup.policy` |
+|---|---|---|---|
+| `attendance.order.passes_revoked` | 6 | 604800000 (7 days) | `delete` |
+| `attendance.order.passes_revoked.dlq` | 3 | 1209600000 (14 days) | `delete` |
+
+The same values files set replication factor 3 and `min.insync.replicas` 2.
+
 Email delivery is intentionally out of scope in this service. The follow-on shape is a separate `notification-service` that consumes `attendance.qr.issued` and sends buyer emails with hosted admission links.
 
 ## Configuration

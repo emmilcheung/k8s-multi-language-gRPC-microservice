@@ -46,6 +46,7 @@ func newRefundFixture(t *testing.T, pool *pgxpool.Pool) *refundFixture {
 	t.Cleanup(func() {
 		for _, q := range []string{
 			"DELETE FROM outbox WHERE id IN (SELECT id FROM admission_credentials WHERE order_id=$1)",
+			"DELETE FROM outbox WHERE partition_key=$1::uuid::text",
 			"DELETE FROM scan_events WHERE credential_id IN (SELECT id FROM admission_credentials WHERE order_id=$1)",
 			"DELETE FROM admission_credentials WHERE order_id=$1",
 			"DELETE FROM refunded_orders WHERE order_id=$1",
@@ -61,7 +62,9 @@ func (f *refundFixture) complete() error {
 	return f.issuer.OnOrderCompleted(context.Background(), f.OrderCompletedData)
 }
 
-func (f *refundFixture) refund() error { return f.RefundOrder(context.Background(), f.OrderID) }
+func (f *refundFixture) refund() error {
+	return f.RefundOrder(context.Background(), f.OrderID, service.PassesRevokedNotice)
+}
 
 func (f *refundFixture) rows(t *testing.T) []*repository.AdmissionCredential {
 	t.Helper()
@@ -156,8 +159,13 @@ func TestRefundPermutations(t *testing.T) {
 				passID, token = pass.ID, *pass.QRToken
 			}
 			var issued int
-			require.NoError(t, pool.QueryRow(ctx, "SELECT count(*) FROM outbox WHERE payload->'data'->>'orderId'=$1", f.OrderID).Scan(&issued))
+			require.NoError(t, pool.QueryRow(ctx, "SELECT count(*) FROM outbox WHERE topic='attendance.qr.issued' AND payload->'data'->>'orderId'=$1", f.OrderID).Scan(&issued))
 			require.Equal(t, len(f.rows(t)), issued)
+			used := 0
+			if state == repository.CredentialStatusUsed {
+				used = 1
+			}
+			f.requireNotice(t, used, nil, false)
 		})
 	}
 }
@@ -183,7 +191,12 @@ func TestRefundMultiplePasses(t *testing.T) {
 			require.NoError(t, err)
 			require.Equal(t, service.ScanResultValid, out.Result)
 			used := f.rows(t)[1]
-			require.NoError(t, f.RefundOrder(ctx, strings.ToUpper(f.OrderID)))
+			require.NoError(t, f.RefundOrder(ctx, strings.ToUpper(f.OrderID), service.PassesRevokedNotice))
+			var usedSeats []string
+			if kind == "seated" {
+				usedSeats = []string{seatOf(used)}
+			}
+			f.requireNotice(t, 1, usedSeats, false)
 			after := f.rows(t)
 			require.Equal(t, used, after[1])
 			require.Equal(t, f.staff, *used.UsedByUserID)
@@ -324,6 +337,12 @@ func TestRefundRaces(t *testing.T) {
 				if order != "simultaneous" {
 					require.Equal(t, order == "refund first", refundWon)
 				}
+				// A pass is either listed as used or refused, never neither.
+				used := 0
+				if (action == "QR" || action == "staff") && !refundWon {
+					used = 1
+				}
+				f.requireNotice(t, used, nil, false)
 			})
 		}
 	}
@@ -380,6 +399,7 @@ func TestRefundBetweenReads(t *testing.T) {
 	rows := g.rows(t)
 	require.Len(t, rows, 1)
 	require.Equal(t, repository.CredentialStatusRevoked, rows[0].Status)
+	g.requireNotice(t, 0, nil, false)
 }
 
 // Staff check-in and the single-pass view look a pass up by buyer. A refunded

@@ -159,13 +159,13 @@ func TestPassUsage_Postgres(t *testing.T) {
 		}
 
 		unused, _ := order(2)
-		require.NoError(t, credRepo.RefundOrder(ctx, unused))
+		require.NoError(t, credRepo.RefundOrder(ctx, unused, service.PassesRevokedNotice))
 		require.Equal(t, []string{"REVOKED", "REVOKED"}, statuses(unused))
 		assert.False(t, passUsed(unused))
 
 		partly, passes := order(2)
 		enter(passes[0])
-		require.NoError(t, credRepo.RefundOrder(ctx, partly))
+		require.NoError(t, credRepo.RefundOrder(ctx, partly, service.PassesRevokedNotice))
 		require.Equal(t, []string{"REVOKED", "USED"}, statuses(partly))
 		assert.True(t, passUsed(partly))
 	})

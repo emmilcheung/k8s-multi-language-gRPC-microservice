@@ -18,6 +18,11 @@ const TopicOrderCompletedDLQ = "orders.order.completed.dlq"
 // TopicAttendanceQRIssued is the topic where attendance-service emits issued QR credential events.
 const TopicAttendanceQRIssued = "attendance.qr.issued"
 
+// TopicAttendanceOrderPassesRevoked is the topic where attendance-service
+// announces that a refunded order's unused passes are revoked, and which of its
+// passes had already been used. Its dead-letter topic belongs to its consumers.
+const TopicAttendanceOrderPassesRevoked = "attendance.order.passes_revoked"
+
 // Producer wraps the Confluent Kafka producer with structured event publishing.
 type Producer struct {
 	p   *confluent.Producer

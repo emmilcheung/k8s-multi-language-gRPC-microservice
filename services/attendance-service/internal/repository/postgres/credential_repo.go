@@ -830,7 +830,9 @@ func scanTransfer(row pgx.Row) (*repository.AdmissionTransfer, error) {
 
 // RefundOrder takes the same transaction lock as the insert trigger. A pass
 // that won the lock first is visible to the UPDATE, regardless of its holder.
-func (r *CredentialRepo) RefundOrder(ctx context.Context, orderID string) error {
+// The first call for an order also stores the outbox row built by notice, so
+// the refund, the revocation and the announcement commit or fail together.
+func (r *CredentialRepo) RefundOrder(ctx context.Context, orderID string, notice repository.RefundNotice) error {
 	tx, err := r.db.Begin(ctx)
 	if err != nil {
 		return err
@@ -859,6 +861,37 @@ func (r *CredentialRepo) RefundOrder(ctx context.Context, orderID string) error 
 		if err != nil {
 			return err
 		}
+		if err := insertRefundNotice(ctx, tx, orderID, notice); err != nil {
+			return err
+		}
 	}
 	return tx.Commit(ctx)
+}
+
+// insertRefundNotice must run after the revoking UPDATE. That statement waits
+// for any check-in holding a pass, so the used passes read here are all that
+// were admitted and no other pass of the order can be.
+func insertRefundNotice(ctx context.Context, tx pgx.Tx, orderID string, notice repository.RefundNotice) error {
+	rows, err := tx.Query(ctx, `
+		SELECT issuance_key FROM admission_credentials
+		WHERE order_id=$1 AND `+usedPass+` ORDER BY issuance_key`, orderID)
+	if err != nil {
+		return fmt.Errorf("credential_repo: list used passes: %w", err)
+	}
+	used, err := pgx.CollectRows(rows, pgx.RowTo[string])
+	if err != nil {
+		return fmt.Errorf("credential_repo: list used passes: %w", err)
+	}
+	row, err := notice(orderID, used)
+	if err != nil {
+		return fmt.Errorf("credential_repo: build refund notice: %w", err)
+	}
+	if _, err := tx.Exec(ctx, `
+		INSERT INTO outbox (id, topic, payload, trace_headers, partition_key, published)
+		VALUES ($1, $2, $3::jsonb, $4::jsonb, $5, false)`,
+		row.ID, row.Topic, string(row.Payload), string(row.TraceHeaders), row.PartitionKey,
+	); err != nil {
+		return fmt.Errorf("credential_repo: create refund notice outbox row: %w", err)
+	}
+	return nil
 }
