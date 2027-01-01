@@ -5,6 +5,7 @@ import { ArrowLeft } from "lucide-react";
 import { executeQuery } from "@/lib/graphql/execute";
 import { holdsUsedPass, PASS_USED_REFUND_REASON } from "@/lib/admission-passes";
 import { RefundEligibilityDocument, RefundOrderDocument } from "@/lib/graphql/generated";
+import { SupportLink, supportContact } from "@/components/support-contact";
 import { buttonVariants } from "@/components/ui/button-variants";
 import { Badge } from "@/components/ui/badge";
 import { cn } from "@/lib/utils";
@@ -34,11 +35,23 @@ export default async function RefundPage({ params }: Props) {
   // order-service shows a completed refund as REFUNDED. An order the system could
   // not fulfil stays cancelled whether its refund is waiting, done or has failed,
   // so its sentence has to be true in all of those.
+  const contact = supportContact();
   const refunded =
     data.order.status === "REFUNDED"
       ? "This order has been refunded."
       : data.order.cancelReason === "UNFULFILLABLE_REFUNDED"
-        ? `This order could not be completed. Check that your payment has been returned to you. If it has not, contact support and quote order ${data.order.id}.`
+        ? (
+          <>
+            This order could not be completed. Check that your payment has been returned to you.{" "}
+            {contact ? (
+              <>
+                If it has not, contact support at <SupportLink contact={contact} /> and quote order {data.order.id}.
+              </>
+            ) : (
+              <>Keep your order number: {data.order.id}.</>
+            )}
+          </>
+        )
         : null;
   if (refunded) {
     return (

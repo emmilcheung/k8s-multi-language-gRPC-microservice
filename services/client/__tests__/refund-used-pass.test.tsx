@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { render, screen } from "@testing-library/react";
+import { act, render, screen } from "@testing-library/react";
 import { ApiError } from "@/lib/api-error";
 
 vi.mock("next/link", () => ({
@@ -23,6 +23,9 @@ vi.mock("next/headers", () => ({
 
 const executeQueryMock = vi.fn();
 const executeMutationMock = vi.fn();
+const serverApiMock = vi.fn();
+vi.mock("@/lib/api", () => ({ serverApi: (...args: unknown[]) => serverApiMock(...args) }));
+vi.mock("@/components/pass-wake-lock", () => ({ PassWakeLock: () => null }));
 vi.mock("@/lib/graphql/execute", () => ({
   executeQuery: (...args: unknown[]) => executeQueryMock(...args),
   executeMutation: (...args: unknown[]) => executeMutationMock(...args),
@@ -32,6 +35,8 @@ import { AdmissionPassesDocument, RefundEligibilityDocument, RefundOrderDocument
 import OrderDetailPage from "@/app/orders/[orderId]/page";
 import RefundPage from "@/app/orders/[orderId]/refund/page";
 import { requestRefund } from "@/app/actions/orders";
+import AdmissionPage from "@/app/tickets/[ticketId]/admission/page";
+import TransferPage from "@/app/orders/[orderId]/transfer/page";
 
 const REASON = "A pass from this order has been used to enter, so it cannot be refunded.";
 
@@ -61,8 +66,12 @@ const params = Promise.resolve({ orderId: "o1" });
 beforeEach(() => {
   executeQueryMock.mockReset();
   executeMutationMock.mockReset();
+  vi.stubEnv("SUPPORT_CONTACT", "");
 });
-afterEach(() => vi.useRealTimers());
+afterEach(() => {
+  vi.useRealTimers();
+  vi.unstubAllEnvs();
+});
 
 describe("a paid order with a used pass", () => {
   it("says on the order page why it cannot be refunded", async () => {
@@ -103,7 +112,7 @@ describe("an order that could not be completed", () => {
   // The order does not change while its refund is waiting, done or has failed,
   // so this one sentence has to be true in each.
   const sentence =
-    "This order could not be completed. Check that your payment has been returned to you. If it has not, contact support and quote order o1.";
+    "This order could not be completed. Check that your payment has been returned to you. Keep your order number: o1.";
 
   it("asks the buyer to check the payment and offers no refund", async () => {
     serve(async () => heldPasses(used), order);
@@ -199,5 +208,92 @@ describe("a refused refund request", () => {
       error:
         "We couldn't confirm your refund request. Check your order before trying again. An order cannot be refunded once one of its passes has been used to enter.",
     });
+  });
+});
+
+describe("the support contact", () => {
+  const screens = {
+    "refund page": async () => {
+      serve(async () => heldPasses(), { status: "CANCELLED", cancelReason: "UNFULFILLABLE_REFUNDED" });
+      return render(await RefundPage({ params }));
+    },
+    "admission page with no passes left": async () => {
+      serverApiMock.mockResolvedValue({ id: "o1", status: "COMPLETE", quantity: 1, ticket: { id: "t1" } });
+      serve(async () => ({ admissionPasses: { issuedCount: 1, notHeld: true, passes: [] } }));
+      return render(
+        await AdmissionPage({ params: Promise.resolve({ ticketId: "t1" }), searchParams: Promise.resolve({ orderId: "o1" }) })
+      );
+    },
+    "admission page still waiting for passes": async () => {
+      serverApiMock.mockResolvedValue({ id: "o1", status: "COMPLETE", quantity: 1, ticket: { id: "t1" } });
+      serve(async () => heldPasses());
+      return giveUpWaiting(
+        await AdmissionPage({ params: Promise.resolve({ ticketId: "t1" }), searchParams: Promise.resolve({ orderId: "o1" }) })
+      );
+    },
+    "transfer page still waiting for passes": async () => {
+      serverApiMock.mockResolvedValue({ id: "o1", status: "COMPLETE", quantity: 1, ticket: { id: "t1" } });
+      serve(async () => heldPasses());
+      return giveUpWaiting(await TransferPage({ params, searchParams: Promise.resolve({}) }));
+    },
+  };
+
+  /** Runs the automatic checks out, which is when the page turns to support. */
+  async function giveUpWaiting(page: React.ReactElement) {
+    vi.useFakeTimers();
+    const view = render(page);
+    for (let i = 0; i < 20; i++) await act(() => vi.advanceTimersByTimeAsync(3_000));
+    return view;
+  }
+
+  describe.each(Object.entries(screens))("on the %s", (_, open) => {
+    it.each([
+      ["an email address", "help@example.com", "mailto:help@example.com", "help@example.com"],
+      ["an https URL", " https://example.com/help?from=shop ", "https://example.com/help?from=shop", "https://example.com/help?from=shop"],
+    ])("links %s and keeps the order number", async (_, value, href, name) => {
+      vi.stubEnv("SUPPORT_CONTACT", value);
+
+      const { container } = await open();
+
+      expect(screen.getByRole("link", { name })).toHaveAttribute("href", href);
+      expect(container).toHaveTextContent(`contact support at ${name} and quote order o1.`);
+    });
+
+    it.each([
+      "",
+      "   ",
+      "javascript:alert(1)",
+      "http://example.com/help",
+      "ask the front desk",
+      "mailto:help@example.com",
+      "help@example.com?cc=other@example.com",
+      "https:example.com",
+      "https://",
+      "https://example.com@evil.example.com",
+    ])("asks the buyer to keep the order number when the setting is %j", async (value) => {
+      vi.stubEnv("SUPPORT_CONTACT", value);
+      vi.spyOn(console, "error").mockImplementation(() => {});
+
+      const { container } = await open();
+
+      expect(container).toHaveTextContent(/keep your order number: o1\./i);
+      expect(container).not.toHaveTextContent(/contact support/i);
+      expect(container.querySelector('a:not([href^="/"])')).toBeNull();
+    });
+  });
+
+  it("is reported as invalid once, without the value", async () => {
+    delete (globalThis as { supportContactReported?: boolean }).supportContactReported;
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    error.mockClear();
+    vi.stubEnv("SUPPORT_CONTACT", "javascript:alert(1)");
+
+    await screens["refund page"]();
+    await screens["refund page"]();
+
+    expect(error).toHaveBeenCalledTimes(1);
+    expect(error.mock.calls[0]![0]).toMatch(/SUPPORT_CONTACT is invalid/);
+    expect(error.mock.calls[0]!.join()).not.toContain("javascript:");
+    error.mockRestore();
   });
 });

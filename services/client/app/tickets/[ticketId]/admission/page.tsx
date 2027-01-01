@@ -25,6 +25,7 @@ import type { AdmissionPass } from "@/lib/types";
 import { PassWakeLock } from "@/components/pass-wake-lock";
 import { AutoRefresh } from "@/components/passes/auto-refresh";
 import { PassNotice } from "@/components/passes/pass-notice";
+import { SupportLink, supportContact } from "@/components/support-contact";
 
 interface Props {
   params: Promise<{ ticketId: string }>;
@@ -69,6 +70,7 @@ export default async function AdmissionPage({ params, searchParams }: Props) {
   const { ticketId } = await params;
   const { orderId, pass: requestedPassId } = await searchParams;
 
+  const contact = supportContact();
   const cookieStore = await cookies();
   if (!cookieStore.get("token")?.value) {
     redirect("/auth/signin");
@@ -146,7 +148,7 @@ export default async function AdmissionPage({ params, searchParams }: Props) {
           message={`The tickets issued so far are no longer in your account. ${stillIssuing} more ${stillIssuing === 1 ? "ticket is" : "tickets are"} being prepared, and this page updates by itself.`}
           orderId={order.id}
         >
-          <AutoRefresh orderId={order.id} />
+          <AutoRefresh orderId={order.id} contact={contact} />
         </PassNotice>
       );
     }
@@ -154,9 +156,21 @@ export default async function AdmissionPage({ params, searchParams }: Props) {
       return (
         <PassNotice
           title="No passes in your account for this order"
-          message={`Passes you send to someone else move to their account. If you have not sent any, contact support and quote order ${order.id}.`}
+          message="Passes you send to someone else move to their account."
           orderId={order.id}
-        />
+        >
+          <p className="max-w-xl text-sm leading-6 text-mute">
+            If you have not sent any,{" "}
+            {contact ? (
+              <>
+                contact support at <SupportLink contact={contact} /> and quote order
+              </>
+            ) : (
+              "keep your order number:"
+            )}{" "}
+            <span className="break-words font-mono">{order.id}</span>.
+          </p>
+        </PassNotice>
       );
     }
     const paid = order.status === "complete";
@@ -170,7 +184,7 @@ export default async function AdmissionPage({ params, searchParams }: Props) {
         }
         orderId={order.id}
       >
-        <AutoRefresh orderId={order.id} />
+        <AutoRefresh orderId={order.id} contact={contact} />
       </PassNotice>
     );
   }
@@ -204,7 +218,7 @@ export default async function AdmissionPage({ params, searchParams }: Props) {
               Payment received — {stillIssuing} more {stillIssuing === 1 ? "ticket is" : "tickets are"} being
               prepared.
             </p>
-            <AutoRefresh orderId={order.id} />
+            <AutoRefresh orderId={order.id} contact={contact} />
           </>
         ) : null}
       </PassNotice>
@@ -371,7 +385,7 @@ export default async function AdmissionPage({ params, searchParams }: Props) {
                     Payment received — {stillIssuing} more {stillIssuing === 1 ? "ticket is" : "tickets are"} being
                     prepared.
                   </p>
-                  <AutoRefresh orderId={order.id} />
+                  <AutoRefresh orderId={order.id} contact={contact} />
                 </div>
               ) : null}
 

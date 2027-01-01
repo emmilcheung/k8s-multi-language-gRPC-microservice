@@ -4,6 +4,7 @@ import { useEffect, useState } from "react";
 import { useRouter } from "next/navigation";
 import { Loader2 } from "lucide-react";
 import { Button } from "@/components/ui/button";
+import { SupportLink, type SupportContact } from "@/components/support-contact";
 
 /**
  * Re-renders the current page on a timer while passes are still being issued,
@@ -11,10 +12,12 @@ import { Button } from "@/components/ui/button";
  */
 export function AutoRefresh({
   orderId,
+  contact,
   intervalMs = 3000,
   attempts = 20,
 }: {
   orderId: string;
+  contact: SupportContact | null;
   intervalMs?: number;
   attempts?: number;
 }) {
@@ -41,7 +44,14 @@ export function AutoRefresh({
       ) : (
         <>
           <p>
-            This is taking longer than usual. If it keeps happening, contact support and quote order{" "}
+            This is taking longer than usual.{" "}
+            {contact ? (
+              <>
+                If it keeps happening, contact support at <SupportLink contact={contact} /> and quote order
+              </>
+            ) : (
+              "Keep your order number:"
+            )}{" "}
             <span className="font-mono">{orderId}</span>.
           </p>
           <Button type="button" variant="outline" size="sm" onClick={() => setTried(0)}>

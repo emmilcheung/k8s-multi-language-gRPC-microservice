@@ -18,6 +18,7 @@ import { Badge } from "@/components/ui/badge";
 import { cn } from "@/lib/utils";
 import { AutoRefresh } from "@/components/passes/auto-refresh";
 import { PassNotice } from "@/components/passes/pass-notice";
+import { supportContact } from "@/components/support-contact";
 import { TransferForm } from "./_components/transfer-form";
 
 interface Props {
@@ -35,6 +36,7 @@ function blockedReason(held: HeldPass): string | undefined {
 export default async function TransferPage({ params, searchParams }: Props) {
   const { orderId } = await params;
   const { pass: requestedPassId } = await searchParams;
+  const contact = supportContact();
   const cookieStore = await cookies();
   if (!cookieStore.get("token")?.value) {
     redirect("/auth/signin");
@@ -94,7 +96,7 @@ export default async function TransferPage({ params, searchParams }: Props) {
           message={`The tickets issued so far are no longer in your account. ${comingMessage} This page updates by itself.`}
           orderId={order.id}
         >
-          <AutoRefresh orderId={order.id} />
+          <AutoRefresh orderId={order.id} contact={contact} />
         </PassNotice>
       );
     }
@@ -122,7 +124,7 @@ export default async function TransferPage({ params, searchParams }: Props) {
         message="You can send a ticket as soon as it is issued. This page updates by itself."
         orderId={order.id}
       >
-        <AutoRefresh orderId={order.id} />
+        <AutoRefresh orderId={order.id} contact={contact} />
       </PassNotice>
     );
   }
@@ -157,7 +159,7 @@ export default async function TransferPage({ params, searchParams }: Props) {
       {stillIssuing > 0 ? (
         <div className="flex flex-col gap-2 rounded-xl border border-line bg-subtle px-3 py-3">
           <p className="text-sm text-ink">Payment received — {comingMessage}</p>
-          <AutoRefresh orderId={order.id} />
+          <AutoRefresh orderId={order.id} contact={contact} />
         </div>
       ) : null}
 
