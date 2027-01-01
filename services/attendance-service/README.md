@@ -61,7 +61,20 @@ When `orders.order.refunded` arrives, the service revokes the order's unused pas
 | `usedSeatIds` | Seats of those used passes, priced-zone places included; empty for general admission |
 | `usedUnknown` | A used pass cannot be tied to its seat or unit; consumers return none of the order's places |
 
-Once the event is out, no unused pass of the order can enter. Delivery is at least once, so consumers must be idempotent on `orderId`. Refunds processed before this event existed have none.
+Once the event is out, no unused pass of the order can enter. Delivery is at least once, so consumers must be idempotent on `orderId`. Refunds processed before this event existed, or by pods without it during a rolling update or after a rollback, have none.
+
+A record that cannot be delivered, such as when its topic is missing, is retried with no attempt limit and holds back newer records (all of them with one replica). The relay ticks every 2 s, but each send first waits out its 10 s message timeout, so with the topic missing attempts are about 10 s apart.
+
+Where `kafkaTopics.enabled` is true (the chart default), a `post-install,post-upgrade` hook Job creates `attendance.order.passes_revoked` and its dead-letter topic. New pods can run before the Job has.
+
+`values-staging.yaml` and `values-prod.yaml` in `infra/helm` set it to false, and MSK does not create topics by itself. **Create both by hand before deploying this version to those environments**, as listed in [`infra/helm/files/topics.yaml`](../../infra/helm/files/topics.yaml):
+
+| Topic | Partitions | `retention.ms` | `cleanup.policy` |
+|---|---|---|---|
+| `attendance.order.passes_revoked` | 6 | 604800000 (7 days) | `delete` |
+| `attendance.order.passes_revoked.dlq` | 3 | 1209600000 (14 days) | `delete` |
+
+The same values files set replication factor 3 and `min.insync.replicas` 2.
 
 Email delivery is intentionally out of scope in this service. The follow-on shape is a separate `notification-service` that consumes `attendance.qr.issued` and sends buyer emails with hosted admission links.
 
