@@ -1,6 +1,9 @@
 // vitest.setup.ts — Global test setup: extends expect with jest-dom matchers.
 import "@testing-library/jest-dom";
-import { vi } from "vitest";
+import { afterEach, vi } from "vitest";
+
+// A buy form keeps its unresolved purchase here; it must not reach the next test.
+afterEach(() => globalThis.localStorage?.clear());
 
 // jsdom does no layout, so it has no scrollIntoView.
 Element.prototype.scrollIntoView ??= vi.fn();

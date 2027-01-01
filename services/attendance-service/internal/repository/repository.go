@@ -18,6 +18,9 @@ var ErrNotFound = errors.New("repository: record not found")
 // record that already satisfies the requested uniqueness constraint.
 var ErrDuplicate = errors.New("repository: duplicate record")
 
+// ErrOrderRefunded prevents issuance, including its outbox event.
+var ErrOrderRefunded = errors.New("repository: order refunded")
+
 // CredentialStatus mirrors the database constraint enum.
 type CredentialStatus string
 
@@ -202,6 +205,10 @@ type CredentialRepository interface {
 	RecallTransfer(ctx context.Context, credentialID string, senderUserID string, recalledAt time.Time) (*AdmissionTransfer, error)
 	UpdateCredentialBuyer(ctx context.Context, credentialID string, buyerUserID string) error
 }
+
+// RefundNotice builds the outbox row that announces a refunded order, given the
+// issuance key of each of its passes that had already been used.
+type RefundNotice func(orderID string, usedIssuanceKeys []string) (*OutboxRow, error)
 
 // OutboxRepository manages unpublished outbox rows and publish acknowledgements.
 type OutboxRepository interface {

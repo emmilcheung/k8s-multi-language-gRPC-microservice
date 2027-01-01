@@ -7,6 +7,7 @@ import { PaymentsService } from './payments.service';
 import { PaymentsRepository } from './payments.repository';
 import { OutboxRelayService } from './outbox-relay.service';
 import { OrderServiceClient } from './order-service.client';
+import { AttendanceServiceClient } from './attendance-service.client';
 import { PAYMENT_VAULT_PROVIDER } from './payment-vault.provider';
 import { StripePaymentVaultProvider } from './stripe-payment-vault.provider';
 import { STRIPE_CLIENT } from './stripe.constants';
@@ -28,6 +29,7 @@ import { SecurityModule } from '../../common/security/security.module';
     OutboxRelayService,
     RefundExecutorService,
     OrderServiceClient,
+    AttendanceServiceClient,
     StripePaymentVaultProvider,
     {
       provide: PAYMENT_VAULT_PROVIDER,

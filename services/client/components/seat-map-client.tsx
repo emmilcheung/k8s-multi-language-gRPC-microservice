@@ -14,7 +14,6 @@
 // from the Kong-injected X-User-Id header.
 
 import { useState, useEffect, useTransition, useRef, useMemo, useCallback } from "react";
-import { useActionState } from "react";
 import { useQuery, useMutation } from "urql";
 import { Button } from "@/components/ui/button";
 import {
@@ -38,7 +37,7 @@ import {
   createManualSeatedOrder,
   createAutoAssignSeatedOrder,
 } from "@/app/actions/orders";
-import type { SeatedOrderState } from "@/app/actions/orders";
+import { usePurchase } from "@/components/use-purchase";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Card, CardContent } from "@/components/ui/card";
@@ -70,8 +69,6 @@ interface Props {
 }
 
 // ─── component ────────────────────────────────────────────────────────────────
-
-const INITIAL_ORDER_STATE: SeatedOrderState = {};
 
 export function SeatMapClient({ ticketId, planId, plan, basePrice, priceTiers = [], assignmentMode = "manual" }: Props) {
   // Availability via urql — network-only so every fetch bypasses cache.
@@ -149,8 +146,8 @@ export function SeatMapClient({ ticketId, planId, plan, basePrice, priceTiers = 
   // Manual order action (bound below in JSX to avoid type issues with useActionState).
   const boundManual = createManualSeatedOrder.bind(null, ticketId, planId);
   const boundAutoAssign = createAutoAssignSeatedOrder.bind(null, ticketId, planId);
-  const [manualState, manualFormAction, manualPending] = useActionState(boundManual, INITIAL_ORDER_STATE);
-  const [autoState, autoFormAction, autoPending] = useActionState(boundAutoAssign, INITIAL_ORDER_STATE);
+  const [manualState, manualFormAction, manualPending] = usePurchase(ticketId, "seats", boundManual, planId);
+  const [autoState, autoFormAction, autoPending] = usePurchase(ticketId, "auto", boundAutoAssign, planId);
 
   // ── 5 s availability polling ──────────────────────────────────────────────
 

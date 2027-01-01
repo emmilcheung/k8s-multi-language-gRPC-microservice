@@ -119,6 +119,8 @@ Prometheus metrics endpoint (RED method: request rate, error rate, duration).
 | `PORT` | No | HTTP port (default: `3001`) |
 | `DATABASE_URL` | Yes | PostgreSQL connection string |
 | `DB_POOL_MAX` | No | PostgreSQL pool max connections (default: `20`) |
+| `ATTENDANCE_SERVICE_URL` | Yes | Base URL for attendance-service, asked whether a pass was used before a buyer's refund request is taken |
+| `ATTENDANCE_SERVICE_TIMEOUT_MS` | No | Pass usage lookup timeout in milliseconds (default: `2000`) |
 | `ORDER_SERVICE_URL` | Yes | Base URL for order-service used to verify order ownership and amount |
 | `ORDER_SERVICE_TIMEOUT_MS` | No | Order lookup timeout in milliseconds (default: `5000`) |
 | `ORDER_SERVICE_RETRY_ATTEMPTS` | No | Number of retry attempts for transient order lookup failures (default: `2`) |

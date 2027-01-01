@@ -186,6 +186,8 @@ Validated at startup via Zod — service refuses to start if any required var is
 | `KAFKA_CLIENT_ID` | KafkaJS client ID |
 | `KAFKA_GROUP_ID` | Consumer group ID (`payment-service`) |
 | `ORDER_SERVICE_TIMEOUT_MS` | Order lookup timeout in milliseconds (default `5000`) |
+| `ATTENDANCE_SERVICE_URL` | attendance-service base URL; a buyer's refund request is refused when a pass was used or the service cannot answer |
+| `ATTENDANCE_SERVICE_TIMEOUT_MS` | Pass usage lookup timeout in milliseconds (default `2000`) |
 | `STRIPE_SECRET_KEY` | Stripe secret API key |
 | `STRIPE_WEBHOOK_SECRET` | Stripe webhook signing secret (required in production) |
 | `REFUND_PROVIDER` | `simulated` (default — no money moves, no network call) or `stripe` (calls `refunds.create`) |

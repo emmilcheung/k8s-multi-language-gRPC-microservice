@@ -1,10 +1,14 @@
 import { describe, it, expect, afterEach, vi, beforeEach } from "vitest";
-import { render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { OrderPaymentForm } from "@/components/order-payment-form";
 
 // Module-level mock for router.refresh so we can assert it from tests
 const routerRefreshMock = vi.fn();
 const submitPaymentMock = vi.fn();
+
+// What the page cannot know after a failed attempt: why it failed, whether the
+// seats are still held, and whether another card would work.
+const UNKNOWN_CLAIMS = /declin|your bank|charge your card|held|\bhold|different card|another card/i;
 
 // Mock next/navigation
 vi.mock("next/navigation", () => ({
@@ -293,12 +297,13 @@ describe("OrderPaymentForm", () => {
     await user.click(payButton);
 
     await waitFor(() => {
-      expect(screen.getByText(/we couldn't charge your card/i)).toBeInTheDocument();
+      expect(screen.getByText(/your payment was not completed/i)).toBeInTheDocument();
     });
 
     expect(screen.getByText(/code: do_not_honor/i)).toBeInTheDocument();
-    expect(screen.getAllByText(/declined/i).length).toBeGreaterThan(0);
-    expect(screen.getByRole("button", { name: /try this one/i })).toBeInTheDocument();
+    expect(screen.getAllByRole("button", { name: /try this one/i })).toHaveLength(2);
+    expect(screen.getByRole("button", { name: /add a new card/i })).toBeInTheDocument();
+    expect(document.body.textContent).not.toMatch(UNKNOWN_CLAIMS);
   });
 
   it.each(["complete", "refunded"])("refreshes after payment polling reaches %s", async (terminal) => {
@@ -416,5 +421,170 @@ describe("OrderPaymentForm", () => {
       }
       vi.restoreAllMocks();
     }
+  });
+
+  describe("after Pay Now", () => {
+    const notConfirmed = /your payment is not confirmed yet/i;
+    const received = /payment received\. your order is still being confirmed/i;
+    const closed = /can no longer be paid/i;
+    // null: the status read fails.
+    let orderStatus: string | null = "awaiting_payment";
+    let statusReads = 0;
+
+    beforeEach(() => {
+      vi.useFakeTimers();
+      orderStatus = "awaiting_payment";
+      statusReads = 0;
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(async () => {
+          statusReads++;
+          if (orderStatus === null) return new Response("unavailable", { status: 503 });
+          return new Response(JSON.stringify({ order: { status: orderStatus } }));
+        })
+      );
+    });
+
+    afterEach(() => {
+      vi.useRealTimers();
+      vi.unstubAllGlobals();
+    });
+
+    const pass = (ms: number) => act(() => vi.advanceTimersByTimeAsync(ms));
+
+    const savedCard = { id: "pm_saved", brand: "visa", last4: "4242", isDefault: true };
+
+    async function payAgain() {
+      fireEvent.click(screen.getByRole("button", { name: /pay now/i }));
+      await pass(0);
+    }
+
+    async function pay(savedPaymentMethods = [savedCard]) {
+      render(
+        <OrderPaymentForm
+          orderId="ord-1"
+          amount="$25.50"
+          expiresAt="2099-12-31T23:59:59.000Z"
+          savedPaymentMethods={savedPaymentMethods}
+        />
+      );
+      await payAgain();
+    }
+
+    function expectOnlyNotCompleted(reason: string, cards: number) {
+      expect(screen.getByText("Your payment was not completed")).toBeInTheDocument();
+      expect(screen.getByText(reason)).toBeInTheDocument();
+      expect(screen.getAllByRole("button", { name: /try this one/i })).toHaveLength(cards);
+      expect(screen.getByRole("button", { name: /add a new card/i })).toBeInTheDocument();
+      expect(document.body.textContent).not.toMatch(UNKNOWN_CLAIMS);
+    }
+
+    it("says a pending payment is not confirmed and what to do", async () => {
+      submitPaymentMock.mockResolvedValue({ paymentStatus: "PENDING" });
+
+      await pay();
+      await pass(31_000);
+
+      const notice = screen.getByRole("status");
+      expect(notice).toHaveTextContent(notConfirmed);
+      expect(notice).toHaveTextContent(/check My Orders/);
+      expect(notice).toHaveTextContent(/press Pay Now again/);
+      expect(notice).not.toHaveTextContent(/success|failed|declined|nothing was charged|not charged/i);
+      expect(screen.getByRole("button", { name: /pay now/i })).toBeEnabled();
+    });
+
+    it("stays positive about a captured payment whose order takes longer", async () => {
+      submitPaymentMock.mockResolvedValue({ paymentStatus: "CAPTURED" });
+
+      await pay();
+      await pass(31_000);
+
+      expect(screen.getByRole("status")).toHaveTextContent(received);
+      expect(screen.queryByText(notConfirmed)).not.toBeInTheDocument();
+    });
+
+    it.each(["cancelled", "refunded"])(
+      "shows an order that was %s while waiting and offers no Pay",
+      async (status) => {
+        submitPaymentMock.mockResolvedValue({ paymentStatus: "PENDING" });
+
+        await pay();
+        orderStatus = status;
+        await pass(1_000);
+
+        expect(screen.getByRole("alert")).toHaveTextContent(`This order was ${status}`);
+        expect(screen.getByRole("alert")).toHaveTextContent(closed);
+        expect(screen.queryByRole("button", { name: /pay now|try this one/i })).not.toBeInTheDocument();
+        expect(screen.queryByText(notConfirmed)).not.toBeInTheDocument();
+        expect(routerRefreshMock).toHaveBeenCalled();
+      }
+    );
+
+    it("offers no Pay when the refusal was because the order closed", async () => {
+      submitPaymentMock.mockResolvedValue({ error: "Order is not payable in its current state" });
+      orderStatus = "cancelled";
+
+      await pay();
+
+      expect(screen.getByRole("alert")).toHaveTextContent(closed);
+      expect(screen.queryByRole("button", { name: /pay now|try this one/i })).not.toBeInTheDocument();
+      expect(screen.queryByText(/your bank declined/i)).not.toBeInTheDocument();
+      expect(routerRefreshMock).toHaveBeenCalled();
+    });
+
+    it("shows a refusal and keeps Pay while the order is still open", async () => {
+      submitPaymentMock.mockResolvedValue({ error: "Payment failed." });
+
+      await pay();
+
+      expect(screen.getByText("Payment failed.")).toBeInTheDocument();
+      expect(screen.getByRole("button", { name: /pay now/i })).toBeEnabled();
+      expect(screen.queryByText(closed)).not.toBeInTheDocument();
+      expect(routerRefreshMock).not.toHaveBeenCalled();
+    });
+
+    it("does not say the second card was declined when the earlier failed payment is returned", async () => {
+      // The server answers with the first card's failed payment and never tries the second.
+      submitPaymentMock.mockResolvedValue({ error: "Payment failed." });
+
+      await pay([savedCard, { id: "pm_other", brand: "mastercard", last4: "8821", isDefault: false }]);
+      fireEvent.click(screen.getAllByRole("button", { name: /try this one/i })[1]);
+      await payAgain();
+
+      const sent = submitPaymentMock.mock.calls[1][2] as FormData;
+      expect(sent.get("savedPaymentMethodId")).toBe("pm_other");
+      expectOnlyNotCompleted("Payment failed.", 2);
+    });
+
+    it("claims no decline when a pending payment is retried while the order cannot be read", async () => {
+      submitPaymentMock.mockResolvedValueOnce({ paymentStatus: "PENDING" });
+      await pay();
+      await pass(31_000);
+
+      submitPaymentMock.mockResolvedValueOnce({ error: "Order lookup failed" });
+      orderStatus = null;
+      await payAgain();
+
+      expectOnlyNotCompleted("Order lookup failed", 1);
+    });
+
+    it("promises no held seats for a closed order whose status cannot be read", async () => {
+      submitPaymentMock.mockResolvedValue({ error: "Order is not payable in its current state" });
+      orderStatus = null;
+
+      await pay();
+
+      expect(statusReads).toBe(1);
+      expectOnlyNotCompleted("Order is not payable in its current state", 1);
+    });
+
+    it("answers a refunded payment without waiting", async () => {
+      submitPaymentMock.mockResolvedValue({ paymentStatus: "REFUNDED" });
+
+      await pay();
+
+      expect(screen.getByRole("alert")).toHaveTextContent("This order was refunded");
+      expect(statusReads).toBe(0);
+    });
   });
 });
