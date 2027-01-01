@@ -98,7 +98,8 @@ services:
       X_USER_ID_SIGNING_KEY: "${SMOKE_X_USER_ID_SIGNING_KEY}"
       OAUTH_ISSUER: http://localhost:8000
       OAUTH_ISSUER_ENABLED: "true"
-      OTEL_EXPORTER_OTLP_ENDPOINT: http://otel-collector:4317
+      # The Node SDK exports to localhost when no endpoint is set, so disable it.
+      OTEL_SDK_DISABLED: "true"
     depends_on:
       postgres-auth: {condition: service_healthy}
       kafka: {condition: service_healthy}
@@ -149,7 +150,6 @@ services:
       # Organizer permission checks stay enforced here too, so the event is
       # created through the same real accounts service the check-in uses.
       AUTHZ_ENFORCED: "on"
-      OTEL_EXPORTER_OTLP_ENDPOINT: http://otel-collector:4317
       SEARCH_BACKEND: mongo
     depends_on:
       mongodb: {condition: service_healthy}
@@ -177,7 +177,6 @@ services:
       X_USER_ID_SIGNING_KEY: "${SMOKE_X_USER_ID_SIGNING_KEY}"
       ACCOUNTS_GRPC_ADDR: user-service:50053
       AUTHZ_ENFORCED: "on"
-      OTEL_EXPORTER_OTLP_ENDPOINT: http://otel-collector:4317
       OTEL_SERVICE_NAME: attendance-service
     depends_on:
       postgres-attendance: {condition: service_healthy}
@@ -198,7 +197,6 @@ services:
       - ../../../apollo-router:/dist/config:ro
     environment:
       APOLLO_ROUTER_LISTEN_ADDRESS: "0.0.0.0:4001"
-      OTEL_EXPORTER_OTLP_ENDPOINT: http://otel-collector:4317
       OTEL_SERVICE_NAME: apollo-router
     healthcheck:
       test: ["CMD", "bash", "-lc", "exec 3<>/dev/tcp/127.0.0.1/8088 && printf 'GET /health HTTP/1.1\\r\\nHost: 127.0.0.1\\r\\nConnection: close\\r\\n\\r\\n' >&3 && head -n 1 <&3 | grep -q '200 OK'"]

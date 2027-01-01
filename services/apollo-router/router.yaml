@@ -38,16 +38,18 @@ headers:
       - propagate:
           named: tracestate
 telemetry:
+  # Off unless ROUTER_OTLP_ENABLED is set: the router will not start with an
+  # empty endpoint, so it has its own switch.
   exporters:
     tracing:
       otlp:
-        enabled: true
-        endpoint: "${env.OTEL_EXPORTER_OTLP_ENDPOINT}"
+        enabled: ${env.ROUTER_OTLP_ENABLED:-false}
+        endpoint: "${env.OTEL_EXPORTER_OTLP_ENDPOINT:-default}"
         protocol: grpc
     metrics:
       otlp:
-        enabled: true
-        endpoint: "${env.OTEL_EXPORTER_OTLP_ENDPOINT}"
+        enabled: ${env.ROUTER_OTLP_ENABLED:-false}
+        endpoint: "${env.OTEL_EXPORTER_OTLP_ENDPOINT:-default}"
         protocol: grpc
         temporality: delta
   instrumentation:

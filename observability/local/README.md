@@ -16,12 +16,24 @@ endpoints directly.
 
 ## Start
 
+The services need a root `.env`. If you do not have one yet, create it as in the
+[Quick start](../../README.md#quick-start): `cp .env.example .env`, then set the
+keys named there.
+
+Tracing is off in the root `docker-compose.yml`. From the repository root, start
+the observability stack, then start the services with `COMPOSE_FILE` naming the
+tracing overlay:
+
 ```bash
-docker compose up --build
+docker compose -f observability/local/docker-compose.observability.yml up -d
+export COMPOSE_FILE=docker-compose.yml:observability/local/docker-compose.tracing.yml
+docker compose up -d --build
 ```
 
-The Compose file now starts Jaeger, the OTel Collector, Prometheus, and Grafana
-alongside the existing application services.
+The first command starts Jaeger, the OTel Collector, Prometheus, and Grafana. The
+overlay sends order-service to the collector on port 4318 and the other services
+on 4317. `COMPOSE_FILE` can also go in the root `.env`. To switch tracing off
+again, remove it and run `docker compose up -d`.
 
 ## Verify connectivity
 
@@ -127,10 +139,10 @@ context propagation.
 
 ## Failure-path check
 
-To confirm local startup does not hard-depend on the collector, stop the
-collector and restart a Go service or Nest service. The service should still
-boot and continue operating, but new spans will no longer be exported until the
-collector is available again.
+With tracing switched on, to confirm local startup does not hard-depend on the
+collector, stop the collector and restart a Go service or Nest service. The
+service should still boot and continue operating, but new spans will no longer be
+exported until the collector is available again.
 
 ## Notes
 
