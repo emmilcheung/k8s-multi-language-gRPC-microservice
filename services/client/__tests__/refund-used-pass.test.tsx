@@ -28,7 +28,7 @@ vi.mock("@/lib/graphql/execute", () => ({
   executeMutation: (...args: unknown[]) => executeMutationMock(...args),
 }));
 
-import { AdmissionPassesDocument, RefundEligibilityDocument } from "@/lib/graphql/generated";
+import { AdmissionPassesDocument, RefundEligibilityDocument, RefundOrderDocument } from "@/lib/graphql/generated";
 import OrderDetailPage from "@/app/orders/[orderId]/page";
 import RefundPage from "@/app/orders/[orderId]/refund/page";
 import { requestRefund } from "@/app/actions/orders";
@@ -87,21 +87,47 @@ describe("a paid order with a used pass", () => {
 });
 
 describe("an order that was already refunded", () => {
-  it.each([
-    ["by a refund that completed", { status: "REFUNDED" }, "This order has been refunded."],
-    [
-      "because it could not be completed",
-      { status: "CANCELLED", cancelReason: "UNFULFILLABLE_REFUNDED" },
-      "This order could not be completed, so your payment is being refunded.",
-    ],
-  ])("says so on the refund page, even with a used pass, when %s", async (_, order, sentence) => {
+  it("says so on the refund page, even with a used pass", async () => {
+    serve(async () => heldPasses(used), { status: "REFUNDED" });
+
+    const { container } = render(await RefundPage({ params }));
+
+    expect(container).toHaveTextContent("This order has been refunded.");
+    expect(container).not.toHaveTextContent(/cannot be refunded|not currently eligible|unavailable/i);
+    expect(container.querySelector("form")).toBeNull();
+  });
+});
+
+describe("an order that could not be completed", () => {
+  const order = { status: "CANCELLED", cancelReason: "UNFULFILLABLE_REFUNDED" };
+  // The order does not change while its refund is waiting, done or has failed,
+  // so this one sentence has to be true in each.
+  const sentence =
+    "This order could not be completed. Check that your payment has been returned to you. If it has not, contact support and quote order o1.";
+
+  it("asks the buyer to check the payment and offers no refund", async () => {
     serve(async () => heldPasses(used), order);
 
     const { container } = render(await RefundPage({ params }));
 
     expect(container).toHaveTextContent(sentence);
-    expect(container).not.toHaveTextContent(/cannot be refunded|not currently eligible|unavailable/i);
+    expect(container).not.toHaveTextContent(/being refunded|has been refunded|on (its|the) way|eligible|cannot be refunded/i);
     expect(container.querySelector("form")).toBeNull();
+    expect(screen.queryByRole("button")).toBeNull();
+  });
+
+  it("opens while payment-service is down", async () => {
+    serve(async () => heldPasses(), order);
+    const answer = executeQueryMock.getMockImplementation()!;
+    // Only the refund page's own query asks nothing of payment-service.
+    executeQueryMock.mockImplementation((document: unknown) =>
+      document === RefundOrderDocument ? answer(document) : Promise.reject(new ApiError(502, "payment is down"))
+    );
+
+    const { container } = render(await RefundPage({ params }));
+
+    expect(container).toHaveTextContent(sentence);
+    expect(executeQueryMock).toHaveBeenCalledTimes(1);
   });
 });
 

@@ -4,7 +4,7 @@ import Link from "next/link";
 import { ArrowLeft } from "lucide-react";
 import { executeQuery } from "@/lib/graphql/execute";
 import { holdsUsedPass, PASS_USED_REFUND_REASON } from "@/lib/admission-passes";
-import { OrderPageDocument, RefundEligibilityDocument } from "@/lib/graphql/generated";
+import { RefundEligibilityDocument, RefundOrderDocument } from "@/lib/graphql/generated";
 import { buttonVariants } from "@/components/ui/button-variants";
 import { Badge } from "@/components/ui/badge";
 import { cn } from "@/lib/utils";
@@ -22,7 +22,7 @@ export default async function RefundPage({ params }: Props) {
   }
 
   const data = await executeQuery(
-    OrderPageDocument,
+    RefundOrderDocument,
     { id: orderId },
     { cookie: cookieStore.toString() }
   ).catch(() => null);
@@ -32,12 +32,13 @@ export default async function RefundPage({ params }: Props) {
   }
 
   // order-service shows a completed refund as REFUNDED. An order the system could
-  // not fulfil stays cancelled, with its refund on the way.
+  // not fulfil stays cancelled whether its refund is waiting, done or has failed,
+  // so its sentence has to be true in all of those.
   const refunded =
     data.order.status === "REFUNDED"
       ? "This order has been refunded."
       : data.order.cancelReason === "UNFULFILLABLE_REFUNDED"
-        ? "This order could not be completed, so your payment is being refunded."
+        ? `This order could not be completed. Check that your payment has been returned to you. If it has not, contact support and quote order ${data.order.id}.`
         : null;
   if (refunded) {
     return (
