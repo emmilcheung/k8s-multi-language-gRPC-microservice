@@ -7,9 +7,7 @@ import Link from "next/link";
 import { executeQuery } from "@/lib/graphql/execute";
 import { OrderPageDocument, SavedCardsDocument } from "@/lib/graphql/generated";
 import { ApiError } from "@/lib/api-error";
-import { base } from "@/lib/server-utils";
-import { traceHeaders } from "@/lib/tracing";
-import { organizerAccountHeaders } from "@/lib/organizer-account";
+import { serverApi } from "@/lib/api";
 import { withTimeLimit } from "@/lib/time-limit";
 import type { Order, SavedPaymentMethod } from "@/lib/types";
 import { STATUS_LABEL, STATUS_BADGE, coerceOrderStatus } from "@/lib/order-status";
@@ -112,22 +110,16 @@ const UUID = /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
  * redacts subgraph errors. The REST read of the same order answers with a status,
  * and only that status is used.
  *
- * One request, without serverApi: its retries go on after the signal has stopped
- * them, waiting as long as the server asks, though the page has answered by then.
+ * One request: serverApi's retries would go on after the page has answered.
  */
-async function saysNoSuchOrder(orderId: string, cookie: string, signal: AbortSignal): Promise<boolean> {
+async function saysNoSuchOrder(orderId: string, signal: AbortSignal): Promise<boolean> {
   // An address that cannot name an order.
   if (!UUID.test(orderId)) return true;
   try {
-    const response = await fetch(`${base()}/api/orders/${orderId}`, {
-      cache: "no-store",
-      headers: { ...traceHeaders(), ...(await organizerAccountHeaders()), Cookie: cookie },
-      signal,
-    });
-    await response.body?.cancel();
-    return [401, 403, 404].includes(response.status);
-  } catch {
+    await serverApi(`/api/orders/${orderId}`, { signal }, { retry: false });
     return false;
+  } catch (error) {
+    return error instanceof ApiError && [401, 403, 404].includes(error.status);
   }
 }
 
@@ -147,7 +139,7 @@ function readOrder(orderId: string, cookie: string): Promise<Order | null> {
       if (error instanceof ApiError && (error.status === 401 || error.status === 403)) return null;
       // The status is only asked for once the read has failed, so that it cannot
       // overrule a read that is still going to answer.
-      if (!signal.aborted && (await saysNoSuchOrder(orderId, cookie, signal))) return null;
+      if (!signal.aborted && (await saysNoSuchOrder(orderId, signal))) return null;
       throw error;
     }
   });

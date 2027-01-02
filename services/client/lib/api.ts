@@ -42,7 +42,10 @@ function parseRetryAfterMs(value: string | null): number | null {
 
 export async function serverApi<T = unknown>(
   path: string,
-  options: RequestInit = {}
+  options: RequestInit = {},
+  // `retry: false` sends one request. Aborting the signal does not end the retry
+  // waits below, so a caller with its own time limit may need to do without them.
+  { retry = true }: { retry?: boolean } = {}
 ): Promise<T> {
   const base =
     (
@@ -68,7 +71,7 @@ export async function serverApi<T = unknown>(
       ? Object.fromEntries(options.headers.entries())
       : (options.headers ?? {});
 
-  const canRetry = isRetryableReadMethod(options.method);
+  const canRetry = retry && isRetryableReadMethod(options.method);
   // A fetch cached for everyone (next.revalidate) must not vary by the acting
   // account, so only per-request fetches carry the selector.
   const sharedCacheFetch =
