@@ -14,7 +14,13 @@ import type { User } from '../modules/users/users.repository';
 import { UsersRepository } from '../modules/users/users.repository';
 import { RefreshTokenService } from '../modules/auth/refresh-token.service';
 import { AuthService } from '../modules/auth/auth.service';
-import { UserIdSigGuard } from './guards/user-id-sig.guard';
+import {
+  assertUserIdSignature,
+  UserIdSigGuard,
+} from './guards/user-id-sig.guard';
+import { UserIdSignatureValidator } from '../common/security/user-id-signature.validator';
+import { toGraphQLError } from '../common/filters/global-exception.filter';
+import { Logger } from 'nestjs-pino';
 
 const DEFAULT_REFRESH_TOKEN_COOKIE = 'refreshToken';
 
@@ -35,7 +41,11 @@ function requireUserId(ctx: GqlContext): string {
 
 @Resolver('User')
 export class AuthResolver {
-  constructor(private readonly usersRepository: UsersRepository) {}
+  constructor(
+    private readonly usersRepository: UsersRepository,
+    private readonly signatureValidator: UserIdSignatureValidator,
+    private readonly logger: Logger,
+  ) {}
 
   @Query()
   @UseGuards(UserIdSigGuard)
@@ -45,15 +55,25 @@ export class AuthResolver {
     return this.usersRepository.findById(userId as string);
   }
 
+  // Nest runs neither @UseGuards nor the global filter for reference resolvers,
+  // nor guards for field resolvers, so both check the signature themselves.
+  // No parameter decorators here: one on the context leaves `reference` undefined.
   @ResolveReference()
-  @UseGuards(UserIdSigGuard)
-  async resolveReference(reference: { __typename: string; id: string }) {
-    return this.usersRepository.findById(reference.id);
+  async resolveReference(
+    reference: { __typename: string; id: string },
+    ctx: GqlContext,
+  ) {
+    try {
+      assertUserIdSignature(this.signatureValidator, ctx.req.headers);
+      return await this.usersRepository.findById(reference.id);
+    } catch (e) {
+      throw toGraphQLError(e, this.logger);
+    }
   }
 
   @ResolveField()
-  @UseGuards(UserIdSigGuard)
   email(@Parent() user: Partial<User>, @Context() ctx: GqlContext) {
+    assertUserIdSignature(this.signatureValidator, ctx.req.headers);
     const requesterId = ctx.req.headers['x-user-id'];
     if (requesterId !== user.id) return null;
     return user.email;

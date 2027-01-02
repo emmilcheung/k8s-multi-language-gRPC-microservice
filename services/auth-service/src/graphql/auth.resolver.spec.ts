@@ -1,6 +1,12 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { ForbiddenException } from '@nestjs/common';
+import type { Logger } from 'nestjs-pino';
 import { AuthResolver, SessionResolver } from './auth.resolver';
+import { UserIdSignatureValidator } from '../common/security/user-id-signature.validator';
+
+// No signing key, so validation is off; entity-signature.spec.ts covers it on.
+const signatureValidator = new UserIdSignatureValidator('');
+const logger = { error: vi.fn() } as unknown as Logger;
 
 describe('AuthResolver', () => {
   let resolver: AuthResolver;
@@ -9,7 +15,11 @@ describe('AuthResolver', () => {
   };
 
   beforeEach(() => {
-    resolver = new AuthResolver(mockUsersRepository as any);
+    resolver = new AuthResolver(
+      mockUsersRepository as any,
+      signatureValidator,
+      logger,
+    );
     vi.clearAllMocks();
   });
 
@@ -39,10 +49,10 @@ describe('AuthResolver', () => {
       const user = { id: 'user-456', email: 'other@test.com' };
       mockUsersRepository.findById.mockResolvedValue(user);
 
-      const result = await resolver.resolveReference({
-        __typename: 'User',
-        id: 'user-456',
-      });
+      const result = await resolver.resolveReference(
+        { __typename: 'User', id: 'user-456' },
+        { req: { headers: {} } },
+      );
 
       expect(result).toEqual({ id: 'user-456', email: 'other@test.com' });
     });
@@ -63,6 +73,20 @@ describe('AuthResolver', () => {
 
       const result = resolver.email(user, ctx);
       expect(result).toBeNull();
+    });
+
+    // Every path to this field is checked earlier, so only a direct call can.
+    it('refuses an unsigned user id', () => {
+      const checked = new AuthResolver(
+        mockUsersRepository as any,
+        new UserIdSignatureValidator('a-signing-key'),
+        logger,
+      );
+      const ctx = { req: { headers: { 'x-user-id': 'user-123' } } };
+
+      expect(() => checked.email({ id: 'user-123' }, ctx)).toThrow(
+        'Invalid user identity signature',
+      );
     });
   });
 });
