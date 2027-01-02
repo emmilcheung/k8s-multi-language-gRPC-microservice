@@ -1,9 +1,9 @@
 # Local Observability
 
 This stack adds local trace and metrics visualization for Docker Compose without
-changing application instrumentation. Services continue exporting OpenTelemetry
-data to an OTel Collector and Prometheus scrapes their existing metrics
-endpoints directly.
+changing application instrumentation. Prometheus scrapes the services' existing
+metrics endpoints directly. The services send OpenTelemetry data to the OTel
+Collector only when tracing is switched on (see [Start](#start)).
 
 ## Components
 
