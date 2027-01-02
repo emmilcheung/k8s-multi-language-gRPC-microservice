@@ -16,9 +16,10 @@ Collector only when tracing is switched on (see [Start](#start)).
 
 ## Start
 
-The services need a root `.env`. If you do not have one yet, create it as in the
-[Quick start](../../README.md#quick-start): `cp .env.example .env`, then set the
-keys named there.
+From the repository root, copy `.env.example` to `.env`. Set `RSA_PRIVATE_KEY`,
+set `KONG_RSA_PUBLIC_KEY` to its matching public key, and keep
+`STRIPE_SECRET_KEY=test_mock` or set your test key. The `openssl` commands that
+make the key pair are in the comments of `.env.example`.
 
 Tracing is off in the root `docker-compose.yml`. From the repository root, start
 the observability stack, then start the services with `COMPOSE_FILE` naming the
