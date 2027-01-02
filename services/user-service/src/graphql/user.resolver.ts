@@ -9,9 +9,15 @@ import {
 } from "@nestjs/graphql";
 import { UseGuards, ForbiddenException } from "@nestjs/common";
 import type { Request } from "express";
+import { Logger } from "nestjs-pino";
+import { toGraphQLError } from "../common/filters/global-exception.filter";
+import { UserIdSignatureValidator } from "../common/security/user-id-signature.validator";
 import { UserSettingsService } from "../modules/user-settings/user-settings.service";
 import { UserLoader } from "./users.loader";
-import { UserIdSigGuard } from "./guards/user-id-sig.guard";
+import {
+  assertUserIdSignature,
+  UserIdSigGuard,
+} from "./guards/user-id-sig.guard";
 import {
   UpdateBillingAddressDto,
   UpdatePreferencesDto,
@@ -30,47 +36,74 @@ function requireUserId(ctx: GqlContext): string {
   return userId;
 }
 
+// Nest runs neither guards nor the exception filter for reference and field
+// resolvers, so each one goes through here.
+async function checkedLookup<T>(
+  signatureValidator: UserIdSignatureValidator,
+  logger: Logger,
+  ctx: GqlContext,
+  lookup: () => Promise<T>,
+): Promise<T> {
+  try {
+    assertUserIdSignature(signatureValidator, ctx.req.headers);
+    return await lookup();
+  } catch (exception) {
+    throw toGraphQLError(exception, logger);
+  }
+}
+
 @Resolver("User")
 export class UserResolver {
   constructor(
     private readonly userSettingsService: UserSettingsService,
     private readonly userLoader: UserLoader,
+    private readonly signatureValidator: UserIdSignatureValidator,
+    private readonly logger: Logger,
   ) {}
 
+  private checked<T>(ctx: GqlContext, lookup: () => Promise<T>): Promise<T> {
+    return checkedLookup(this.signatureValidator, this.logger, ctx, lookup);
+  }
+
+  // The user's own data, null for anyone else's.
+  private ownData<T>(
+    user: { id: string },
+    ctx: GqlContext,
+    load: (userId: string) => Promise<T>,
+  ): Promise<T | null> {
+    return this.checked(ctx, async () =>
+      ctx.req.headers["x-user-id"] === user.id ? load(user.id) : null,
+    );
+  }
+
+  // No parameter decorators: with one, Nest stops passing the reference.
   @ResolveReference()
-  @UseGuards(UserIdSigGuard)
-  resolveReference(reference: {
-    __typename: string;
-    id: string;
-  }): Promise<{ id: string }> {
-    return this.userLoader.load(reference.id);
+  resolveReference(
+    reference: { __typename: string; id: string },
+    ctx: GqlContext,
+  ): Promise<{ id: string }> {
+    return this.checked(ctx, () => this.userLoader.load(reference.id));
   }
 
   @ResolveField()
-  @UseGuards(UserIdSigGuard)
-  async profile(@Parent() user: { id: string }, @Context() ctx: GqlContext) {
-    if (ctx.req.headers["x-user-id"] !== user.id) return null;
-    return this.userSettingsService.getProfile(user.id);
+  profile(@Parent() user: { id: string }, @Context() ctx: GqlContext) {
+    return this.ownData(user, ctx, (id) =>
+      this.userSettingsService.getProfile(id),
+    );
   }
 
   @ResolveField()
-  @UseGuards(UserIdSigGuard)
-  async preferences(
-    @Parent() user: { id: string },
-    @Context() ctx: GqlContext,
-  ) {
-    if (ctx.req.headers["x-user-id"] !== user.id) return null;
-    return this.userSettingsService.getPreferences(user.id);
+  preferences(@Parent() user: { id: string }, @Context() ctx: GqlContext) {
+    return this.ownData(user, ctx, (id) =>
+      this.userSettingsService.getPreferences(id),
+    );
   }
 
   @ResolveField()
-  @UseGuards(UserIdSigGuard)
-  async billingAddress(
-    @Parent() user: { id: string },
-    @Context() ctx: GqlContext,
-  ) {
-    if (ctx.req.headers["x-user-id"] !== user.id) return null;
-    return this.userSettingsService.getBillingAddress(user.id);
+  billingAddress(@Parent() user: { id: string }, @Context() ctx: GqlContext) {
+    return this.ownData(user, ctx, (id) =>
+      this.userSettingsService.getBillingAddress(id),
+    );
   }
 }
 
@@ -116,13 +149,23 @@ export class UserSettingsMutationResolver {
 // selections continue to work alongside the new `user.billingAddress` field.
 @Resolver("UserProfile")
 export class UserProfileResolver {
-  constructor(private readonly userSettingsService: UserSettingsService) {}
+  constructor(
+    private readonly userSettingsService: UserSettingsService,
+    private readonly signatureValidator: UserIdSignatureValidator,
+    private readonly logger: Logger,
+  ) {}
 
   @ResolveField()
-  @UseGuards(UserIdSigGuard)
-  async billingAddress(@Context() ctx: GqlContext) {
-    const userId = ctx.req.headers["x-user-id"];
-    if (typeof userId !== "string" || userId.length === 0) return null;
-    return this.userSettingsService.getBillingAddress(userId);
+  billingAddress(@Context() ctx: GqlContext) {
+    return checkedLookup(
+      this.signatureValidator,
+      this.logger,
+      ctx,
+      async () => {
+        const userId = ctx.req.headers["x-user-id"];
+        if (typeof userId !== "string" || userId.length === 0) return null;
+        return this.userSettingsService.getBillingAddress(userId);
+      },
+    );
   }
 }
