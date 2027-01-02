@@ -1,8 +1,8 @@
 import { createHmac } from 'crypto';
-import { INestApplication, Module, NotFoundException } from '@nestjs/common';
+import { Global, INestApplication, Module, NotFoundException } from '@nestjs/common';
 import { ConfigModule } from '@nestjs/config';
 import { Test } from '@nestjs/testing';
-import type { Logger } from 'nestjs-pino';
+import { Logger } from 'nestjs-pino';
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { GlobalExceptionFilter } from '../common/filters/global-exception.filter';
 import { PaymentsModule } from '../modules/payments/payments.module';
@@ -46,6 +46,13 @@ const paymentsService = {
 })
 class StubPaymentsModule {}
 
+const logger = { error: vi.fn() };
+
+/** The app's logger module is global too. */
+@Global()
+@Module({ providers: [{ provide: Logger, useValue: logger }], exports: [Logger] })
+class StubLoggerModule {}
+
 function signature(userId: string, { key = KEY, minutesAgo = 0 } = {}): string {
   const minute = Math.floor(Date.now() / 60_000) - minutesAgo;
   return createHmac('sha256', key).update(`${userId}|${minute}`).digest('base64');
@@ -76,6 +83,7 @@ describe('signature check on GraphQL lookups of payment data', () => {
     const moduleRef = await Test.createTestingModule({
       imports: [
         ConfigModule.forRoot({ isGlobal: true, ignoreEnvFile: true }),
+        StubLoggerModule,
         PaymentGraphQLModule,
       ],
     })
@@ -84,7 +92,7 @@ describe('signature check on GraphQL lookups of payment data', () => {
       .compile();
     app = moduleRef.createNestApplication({ logger: false });
     // As main.ts does, so errors have the shape callers see.
-    app.useGlobalFilters(new GlobalExceptionFilter({ error: vi.fn() } as unknown as Logger));
+    app.useGlobalFilters(new GlobalExceptionFilter(logger as unknown as Logger));
     await app.listen(0, '127.0.0.1');
     url = `${await app.getUrl()}/graphql`;
   });
@@ -165,5 +173,52 @@ describe('signature check on GraphQL lookups of payment data', () => {
       data: { _entities: [{ paymentMethods: [] }] },
     });
     expect(paymentsService.listSavedPaymentMethods).not.toHaveBeenCalled();
+  });
+
+  describe('an unexpected error', () => {
+    const sqlError = new Error(
+      'Failed query: select "id", "user_id" from "payments" where "payments"."id" = $1\nparams: broken',
+    );
+    const fail = () => Promise.reject(sqlError);
+
+    it.each([
+      ['Payment by id', () => paymentsService.findById, LOOKUPS['Payment by id']],
+      ['Payment by orderId', () => paymentsService.findByOrderId, LOOKUPS['Payment by orderId']],
+      [
+        'User.paymentMethods',
+        () => paymentsService.listSavedPaymentMethods,
+        LOOKUPS['User.paymentMethods'],
+      ],
+    ])('in %s is reported as the payment query reports it', async (_name, method, query) => {
+      paymentsService.findById.mockImplementationOnce(fail);
+      const guarded = await ask(
+        '{ payment(id: "pay-1") { orderId } }',
+        'buyer',
+        signature('buyer'),
+      );
+      method().mockImplementationOnce(fail);
+      const result = await ask(query, 'buyer', signature('buyer'));
+
+      expect(guarded.errors?.[0]?.message).toBe('An unexpected error occurred');
+      expect(kind(result)).toEqual(kind(guarded));
+      expect(JSON.stringify(result)).not.toMatch(/Failed query|select|params/);
+      expect(logger.error).toHaveBeenCalledTimes(2);
+      expect(logger.error.mock.calls[1]).toEqual(logger.error.mock.calls[0]);
+      expect(logger.error.mock.calls[1]?.[0]).toEqual({ err: sqlError });
+    });
+
+    it('in one reference leaves the others in the request alone', async () => {
+      paymentsService.findById.mockImplementationOnce(fail);
+
+      const result = await ask(
+        '{ _entities(representations: [{ __typename: "Payment", id: "broken" }, { __typename: "Payment", id: "pay-1" }]) { ... on Payment { orderId } } }',
+        'buyer',
+        signature('buyer'),
+      );
+
+      expect(result.data).toEqual({ _entities: [null, { orderId: 'ord-1' }] });
+      expect(result.errors).toHaveLength(1);
+      expect(result.errors?.[0]?.message).toBe('An unexpected error occurred');
+    });
   });
 });

@@ -10,11 +10,9 @@ import { Logger } from 'nestjs-pino';
 import { Response } from 'express';
 import { GraphQLError } from 'graphql';
 
-/**
- * The GraphQL form of an HttpException. Nest does not run filters for reference
- * resolvers, so they use this to report errors as queries and mutations do.
- */
-export function httpExceptionToGraphQLError(exception: HttpException): GraphQLError {
+// Extract the same { code, message } shape we'd surface over REST, so Apollo
+// formats a meaningful message instead of falling back to the exception class name.
+function httpExceptionToGraphQLError(exception: HttpException): GraphQLError {
   const status = exception.getStatus();
   const body = exception.getResponse();
   let message = exception.message;
@@ -39,6 +37,20 @@ export function httpExceptionToGraphQLError(exception: HttpException): GraphQLEr
   return new GraphQLError(message, { extensions: { code, statusCode: status } });
 }
 
+/**
+ * What a GraphQL caller is told about an exception. Nest does not run filters for
+ * reference resolvers, so they call this to answer as queries and mutations do.
+ */
+export function toGraphQLError(exception: unknown, logger: Logger): GraphQLError {
+  if (exception instanceof HttpException) {
+    return httpExceptionToGraphQLError(exception);
+  }
+  logger.error({ err: exception }, '[GlobalExceptionFilter] Unhandled error (non-http)');
+  return new GraphQLError('An unexpected error occurred', {
+    extensions: { code: 'INTERNAL_ERROR' },
+  });
+}
+
 @Injectable()
 @Catch()
 export class GlobalExceptionFilter implements ExceptionFilter {
@@ -49,7 +61,7 @@ export class GlobalExceptionFilter implements ExceptionFilter {
     // calling response.status(...) would throw TypeError. Re-throw so the
     // GraphQL driver formats the error itself.
     if (host.getType<'http' | 'graphql' | 'rpc' | 'ws'>() !== 'http') {
-      throw this.toGraphQLError(exception);
+      throw toGraphQLError(exception, this.logger);
     }
 
     const ctx = host.switchToHttp();
@@ -97,19 +109,6 @@ export class GlobalExceptionFilter implements ExceptionFilter {
     this.logger.error({ err: exception }, '[GlobalExceptionFilter] Unhandled error');
     return response.status(HttpStatus.INTERNAL_SERVER_ERROR).json({
       error: { code: 'INTERNAL_ERROR', message: 'An unexpected error occurred' },
-    });
-  }
-
-  // Extract the same { code, message } shape we'd surface over REST and
-  // re-throw as a GraphQLError so Apollo formats it with a meaningful message
-  // instead of falling back to the exception class name.
-  private toGraphQLError(exception: unknown): GraphQLError {
-    if (exception instanceof HttpException) {
-      return httpExceptionToGraphQLError(exception);
-    }
-    this.logger.error({ err: exception }, '[GlobalExceptionFilter] Unhandled error (non-http)');
-    return new GraphQLError('An unexpected error occurred', {
-      extensions: { code: 'INTERNAL_ERROR' },
     });
   }
 }
