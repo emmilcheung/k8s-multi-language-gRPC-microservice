@@ -5,7 +5,10 @@ import { cookies } from "next/headers";
 import { redirect, notFound } from "next/navigation";
 import Link from "next/link";
 import { executeQuery } from "@/lib/graphql/execute";
-import { OrderPageDocument } from "@/lib/graphql/generated";
+import { OrderPageDocument, SavedCardsDocument } from "@/lib/graphql/generated";
+import { ApiError } from "@/lib/api-error";
+import { serverApi } from "@/lib/api";
+import { withTimeLimit } from "@/lib/time-limit";
 import type { Order, SavedPaymentMethod } from "@/lib/types";
 import { STATUS_LABEL, STATUS_BADGE, coerceOrderStatus } from "@/lib/order-status";
 import { compareSeatLabels, seatParts, standingPlace } from "@/lib/seat-label";
@@ -16,6 +19,7 @@ import { calculateOrderTotal } from "@/lib/order-utils";
 import { Badge } from "@/components/ui/badge";
 import { buttonVariants } from "@/components/ui/button-variants";
 import { OrderPaymentForm } from "@/components/order-payment-form";
+import { PassNotice } from "@/components/passes/pass-notice";
 import { Card, CardContent } from "@/components/ui/card";
 import { HoldTimerRibbon, Divider } from "@/components/system";
 import { cn } from "@/lib/utils";
@@ -38,36 +42,53 @@ export async function generateMetadata({ params }: Props) {
   return { title: `Order ${orderId.slice(0, 8)} — Ticketing` };
 }
 
-async function getOrderPageData(
-  orderId: string,
-  cookie: string,
-): Promise<{ order: Order | null; savedPaymentMethods: SavedPaymentMethod[] }> {
-  const data = await executeQuery(OrderPageDocument, { id: orderId }, { cookie });
+async function getOrder(orderId: string, cookie: string, signal: AbortSignal): Promise<Order | null> {
+  // One attempt may use the whole wait, so that a slow answer is not cut off.
+  const data = await executeQuery(
+    OrderPageDocument,
+    { id: orderId, withCards: false },
+    { cookie, signal, timeoutMs: ORDER_WAIT_MS }
+  );
   const raw = data.order;
-  return {
-    order: raw
-      ? {
-          id: raw.id,
-          userId: raw.userId,
-          status: coerceOrderStatus(raw.status),
-          quantity: raw.quantity,
-          expiresAt: raw.expiresAt ?? "",
-          ticket: { id: raw.ticket.id, title: raw.ticket.title, price: raw.ticket.price },
-          seats: raw.seats?.map((s) => ({
-            seatId: s.seatId,
-            sectionId: s.sectionId,
-            seatLabel: s.seatLabel,
-            price: s.price,
-          })),
-          version: 0,
-          subtotal: raw.subtotal,
-          serviceFee: raw.serviceFee,
-          facilityFee: raw.facilityFee,
-          tax: raw.tax,
-          total: raw.total,
-        }
-      : null,
-    savedPaymentMethods: (data.currentUser?.paymentMethods ?? []).map((method) => ({
+  return raw
+    ? {
+        id: raw.id,
+        userId: raw.userId,
+        status: coerceOrderStatus(raw.status),
+        quantity: raw.quantity,
+        expiresAt: raw.expiresAt ?? "",
+        ticket: { id: raw.ticket.id, title: raw.ticket.title, price: raw.ticket.price },
+        seats: raw.seats?.map((s) => ({
+          seatId: s.seatId,
+          sectionId: s.sectionId,
+          seatLabel: s.seatLabel,
+          price: s.price,
+        })),
+        version: 0,
+        subtotal: raw.subtotal,
+        serviceFee: raw.serviceFee,
+        facilityFee: raw.facilityFee,
+        tax: raw.tax,
+        total: raw.total,
+      }
+    : null;
+}
+
+/**
+ * How long the page waits for saved cards. The lookup starts together with the
+ * order, so this adds at most one second to a fast order and nothing to a slow
+ * one. It is a few indexed reads when payment-service is healthy, and a buyer
+ * without them can still pay by entering a card.
+ */
+const SAVED_CARDS_MS = 1_000;
+
+/** Null when the saved cards could not be loaded, which is not the same as having none. */
+async function getSavedCards(cookie: string): Promise<SavedPaymentMethod[] | null> {
+  try {
+    const { currentUser } = await withTimeLimit(SAVED_CARDS_MS, (signal) =>
+      executeQuery(SavedCardsDocument, {}, { cookie, signal })
+    );
+    return currentUser?.paymentMethods.map((method) => ({
       id: method.id,
       brand: method.brand ?? undefined,
       label: method.label ?? undefined,
@@ -75,8 +96,53 @@ async function getOrderPageData(
       expMonth: method.expMonth ?? undefined,
       expYear: method.expYear ?? undefined,
       isDefault: method.isDefault ?? undefined,
-    })),
-  };
+    })) ?? null;
+  } catch {
+    return null;
+  }
+}
+
+const UUID = /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
+
+/**
+ * Whether the order service says this viewer has no such order. GraphQL cannot
+ * tell: a missing or foreign order comes back as an internal error, and the Router
+ * redacts subgraph errors. The REST read of the same order answers with a status,
+ * and only that status is used.
+ *
+ * One request: serverApi's retries would go on after the page has answered.
+ */
+async function saysNoSuchOrder(orderId: string, signal: AbortSignal): Promise<boolean> {
+  // An address that cannot name an order.
+  if (!UUID.test(orderId)) return true;
+  try {
+    await serverApi(`/api/orders/${orderId}`, { signal }, { retry: false });
+    return false;
+  } catch (error) {
+    return error instanceof ApiError && [401, 403, 404].includes(error.status);
+  }
+}
+
+/**
+ * The longest a buyer waits for an order that cannot be read. The read, its
+ * retries and the status check share this one limit.
+ */
+const ORDER_WAIT_MS = 10_000;
+
+/** Null when this viewer has no such order. Rejects when the order cannot be read. */
+function readOrder(orderId: string, cookie: string): Promise<Order | null> {
+  return withTimeLimit(ORDER_WAIT_MS, async (signal) => {
+    try {
+      return await getOrder(orderId, cookie, signal);
+    } catch (error) {
+      // A refused sign-in stays "not found".
+      if (error instanceof ApiError && (error.status === 401 || error.status === 403)) return null;
+      // The status is only asked for once the read has failed, so that it cannot
+      // overrule a read that is still going to answer.
+      if (!signal.aborted && (await saysNoSuchOrder(orderId, signal))) return null;
+      throw error;
+    }
+  });
 }
 
 // Steps for the stepper (linear happy path — cancelled shown differently)
@@ -102,17 +168,22 @@ export default async function OrderDetailPage({ params }: Props) {
     redirect("/auth/signin");
   }
 
-  let order: Order;
-  let savedPaymentMethods: SavedPaymentMethod[] = [];
+  const cookieHeader = cookieStore.toString();
+  // Both start now; the cards are only waited for on an order that can be paid.
+  const savedCards = getSavedCards(cookieHeader);
+  let order: Order | null;
   try {
-    const cookieHeader = cookieStore.toString();
-    const result = await getOrderPageData(orderId, cookieHeader);
-    if (result.order === null) {
-      notFound();
-    }
-    order = result.order;
-    savedPaymentMethods = result.savedPaymentMethods;
+    order = await readOrder(orderId, cookieHeader);
   } catch {
+    return (
+      <PassNotice
+        title="We couldn’t load this order"
+        message="This does not mean the order is gone. Try again in a moment."
+        retryHref={`/orders/${encodeURIComponent(orderId)}`}
+      />
+    );
+  }
+  if (order === null) {
     notFound();
   }
 
@@ -126,6 +197,10 @@ export default async function OrderDetailPage({ params }: Props) {
   if (isExpiredCreatedOrder) {
     redirect(`/checkout/recover?orderId=${order.id}`);
   }
+
+  const payable =
+    (order.status === "created" || order.status === "awaiting_payment") && Boolean(order.expiresAt);
+  const savedPaymentMethods = payable ? await savedCards : [];
 
   const [nameFor, passUsed] = await Promise.all([
     order.seats?.length
@@ -379,12 +454,13 @@ export default async function OrderDetailPage({ params }: Props) {
         </Card>
 
         {/* Right — step-dependent content */}
-        {(order.status === "created" || order.status === "awaiting_payment") && order.expiresAt && (
+        {payable && (
           <OrderPaymentForm
             orderId={order.id}
             amount={amount}
             expiresAt={order.expiresAt}
-            savedPaymentMethods={savedPaymentMethods}
+            savedPaymentMethods={savedPaymentMethods ?? []}
+            savedCardsUnavailable={savedPaymentMethods === null}
           />
         )}
 

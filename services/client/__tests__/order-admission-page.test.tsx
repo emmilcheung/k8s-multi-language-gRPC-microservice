@@ -34,8 +34,18 @@ vi.mock("next/headers", () => ({
 const orderQueryMock = vi.fn();
 vi.mock("@/lib/graphql-client", () => ({
   createGraphQLClient: () => ({
-    query: () => ({
+    query: (document: { definitions: { name?: { value: string } }[] }) => ({
       toPromise: orderQueryMock,
+      // A read with a time limit listens for its answer instead. The saved cards
+      // are one such read, and must not use up the order's answers.
+      subscribe: (next: (result: unknown) => void) => {
+        const answer =
+          document.definitions[0].name?.value === "SavedCards"
+            ? Promise.resolve({ data: { currentUser: { paymentMethods: [] } } })
+            : Promise.resolve(orderQueryMock());
+        void answer.then(next);
+        return { unsubscribe: () => {} };
+      },
     }),
   }),
 }));
