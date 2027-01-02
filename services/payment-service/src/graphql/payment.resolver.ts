@@ -9,9 +9,12 @@ import {
   Parent,
 } from '@nestjs/graphql';
 import { NotFoundException, UseGuards, ForbiddenException } from '@nestjs/common';
+import { Logger } from 'nestjs-pino';
 import { PaymentsService } from '../modules/payments/payments.service';
 import type { Payment, SavedPaymentMethod } from '../database/schema';
-import { UserIdSigGuard } from './guards/user-id-sig.guard';
+import { assertUserIdSignature, UserIdSigGuard } from './guards/user-id-sig.guard';
+import { UserIdSignatureValidator } from '../common/security/user-id-signature.validator';
+import { toGraphQLError } from '../common/filters/global-exception.filter';
 
 const DB_STATUS_TO_GRAPHQL: Record<string, 'PENDING' | 'CAPTURED' | 'FAILED' | 'REFUNDED'> = {
   pending: 'PENDING',
@@ -51,6 +54,22 @@ function extractUserIdSig(ctx: GqlContext): string | undefined {
     return signature;
   }
   return undefined;
+}
+
+// For reference and field resolvers, where Nest applies neither @UseGuards nor the
+// global filter: checks the signature first and reports errors as the filter does.
+async function guardedLookup<T>(
+  validator: UserIdSignatureValidator,
+  logger: Logger,
+  ctx: GqlContext,
+  lookup: () => Promise<T>,
+): Promise<T> {
+  try {
+    assertUserIdSignature(validator, ctx.req.headers);
+    return await lookup();
+  } catch (e) {
+    throw toGraphQLError(e, logger);
+  }
 }
 
 function extractConsentSource(ctx: GqlContext): string {
@@ -99,7 +118,11 @@ function toPaymentMethodResponse(savedPaymentMethod: SavedPaymentMethod) {
 
 @Resolver('Payment')
 export class PaymentResolver {
-  constructor(private readonly paymentsService: PaymentsService) {}
+  constructor(
+    private readonly paymentsService: PaymentsService,
+    private readonly signatureValidator: UserIdSignatureValidator,
+    private readonly logger: Logger,
+  ) {}
 
   @Query()
   @UseGuards(UserIdSigGuard)
@@ -114,38 +137,45 @@ export class PaymentResolver {
     }
   }
 
+  // No parameter decorators: one on the context leaves `reference` undefined.
   @ResolveReference()
-  @UseGuards(UserIdSigGuard)
-  async resolveReference(reference: PaymentReference, @Context() ctx: GqlContext) {
-    try {
-      const payment = reference.id
-        ? await this.paymentsService.findById(reference.id)
-        : reference.orderId
-          ? await this.paymentsService.findByOrderId(reference.orderId)
-          : null;
-      const requesterId = ctx.req.headers['x-user-id'] as string;
-      if (!payment || !requesterId || payment.userId !== requesterId) return null;
-      return toPaymentResponse(payment);
-    } catch (e) {
-      if (e instanceof NotFoundException) return null;
-      throw e;
-    }
+  async resolveReference(reference: PaymentReference, ctx: GqlContext) {
+    return guardedLookup(this.signatureValidator, this.logger, ctx, async () => {
+      try {
+        const payment = reference.id
+          ? await this.paymentsService.findById(reference.id)
+          : reference.orderId
+            ? await this.paymentsService.findByOrderId(reference.orderId)
+            : null;
+        const requesterId = ctx.req.headers['x-user-id'] as string;
+        if (!payment || !requesterId || payment.userId !== requesterId) return null;
+        return toPaymentResponse(payment);
+      } catch (e) {
+        if (e instanceof NotFoundException) return null;
+        throw e;
+      }
+    });
   }
 }
 
 @Resolver('User')
 export class UserPaymentMethodResolver {
-  constructor(private readonly paymentsService: PaymentsService) {}
+  constructor(
+    private readonly paymentsService: PaymentsService,
+    private readonly signatureValidator: UserIdSignatureValidator,
+    private readonly logger: Logger,
+  ) {}
 
   @ResolveField()
-  @UseGuards(UserIdSigGuard)
   async paymentMethods(@Parent() user: UserReference, @Context() ctx: GqlContext) {
-    const requesterId = extractUserId(ctx);
-    if (!requesterId || requesterId !== user.id) {
-      return [];
-    }
-    const methods = await this.paymentsService.listSavedPaymentMethods(user.id);
-    return methods.map(toPaymentMethodResponse);
+    return guardedLookup(this.signatureValidator, this.logger, ctx, async () => {
+      const requesterId = extractUserId(ctx);
+      if (!requesterId || requesterId !== user.id) {
+        return [];
+      }
+      const methods = await this.paymentsService.listSavedPaymentMethods(user.id);
+      return methods.map(toPaymentMethodResponse);
+    });
   }
 }
 

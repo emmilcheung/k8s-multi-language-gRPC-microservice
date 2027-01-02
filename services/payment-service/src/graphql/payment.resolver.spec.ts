@@ -4,7 +4,13 @@ import {
   UserPaymentMethodResolver,
   PaymentMethodMutationResolver,
 } from './payment.resolver';
+import type { Logger } from 'nestjs-pino';
 import type { PaymentsService } from '../modules/payments/payments.service';
+import { UserIdSignatureValidator } from '../common/security/user-id-signature.validator';
+
+// No signing key, so validation is off; entity-signature.spec.ts covers it on.
+const signatureValidator = new UserIdSignatureValidator('');
+const logger = { error: vi.fn() } as unknown as Logger;
 
 type PaymentContext = Parameters<PaymentResolver['resolveReference']>[1];
 
@@ -16,7 +22,11 @@ describe('PaymentResolver', () => {
   } satisfies Pick<PaymentsService, 'findById' | 'findByOrderId'>;
 
   beforeEach(() => {
-    resolver = new PaymentResolver(mockPaymentsService as unknown as PaymentsService);
+    resolver = new PaymentResolver(
+      mockPaymentsService as unknown as PaymentsService,
+      signatureValidator,
+      logger,
+    );
     vi.clearAllMocks();
   });
 
@@ -174,7 +184,11 @@ describe('UserPaymentMethodResolver', () => {
   } satisfies Pick<PaymentsService, 'listSavedPaymentMethods'>;
 
   beforeEach(() => {
-    resolver = new UserPaymentMethodResolver(mockPaymentsService as unknown as PaymentsService);
+    resolver = new UserPaymentMethodResolver(
+      mockPaymentsService as unknown as PaymentsService,
+      signatureValidator,
+      logger,
+    );
     vi.clearAllMocks();
   });
 
