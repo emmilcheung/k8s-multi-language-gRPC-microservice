@@ -1,0 +1,14 @@
+query SavedCards {
+  currentUser {
+    id
+    paymentMethods {
+      id
+      brand
+      label
+      last4
+      expMonth
+      expYear
+      isDefault
+    }
+  }
+}

@@ -1,4 +1,4 @@
-query OrderPage($id: ID!) {
+query OrderPage($id: ID!, $withCards: Boolean = true) {
   order(id: $id) {
     id
     userId
@@ -23,7 +23,9 @@ query OrderPage($id: ID!) {
     tax
     total
   }
-  currentUser {
+  # The order page asks for saved cards separately (SavedCards), so that payment-service
+  # cannot keep the order itself from being read.
+  currentUser @include(if: $withCards) {
     id
     paymentMethods {
       id

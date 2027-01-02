@@ -45,6 +45,8 @@ interface OrderPaymentFormProps {
   amount: string;
   expiresAt: string;
   savedPaymentMethods?: SavedPaymentMethod[];
+  /** The lookup failed, so an empty list does not mean the buyer has no cards. */
+  savedCardsUnavailable?: boolean;
 }
 
 const initialState: OrderState = {};
@@ -85,6 +87,7 @@ export function OrderPaymentForm({
   amount,
   expiresAt,
   savedPaymentMethods = [],
+  savedCardsUnavailable = false,
 }: OrderPaymentFormProps) {
   // Determine the initial selection: prefer the default method, else first saved, else null (new card)
   const defaultMethod = savedPaymentMethods.find((m) => m.isDefault) ?? savedPaymentMethods[0] ?? null;
@@ -93,7 +96,9 @@ export function OrderPaymentForm({
   const [selectedMethodId, setSelectedMethodId] = useState<string | null>(
     defaultMethod?.id ?? null
   );
-  const [showNewCard, setShowNewCard] = useState(!hasSavedMethods);
+  const [newCardChosen, setShowNewCard] = useState(!hasSavedMethods);
+  // A later render of the page may come without the list; then only a new card is left.
+  const showNewCard = newCardChosen || !hasSavedMethods;
 
   const [secondsRemaining, setSecondsRemaining] = useState<number | null>(null);
   const [paymentError, setPaymentError] = useState<string | null>(null);
@@ -521,6 +526,12 @@ export function OrderPaymentForm({
               </div>
             </div>
           </div>
+        )}
+
+        {savedCardsUnavailable && (
+          <p role="status" className="text-sm text-warn">
+            Your saved cards couldn’t be loaded, but you can pay with a new card.
+          </p>
         )}
 
         {/* ── Saved payment methods ── */}
