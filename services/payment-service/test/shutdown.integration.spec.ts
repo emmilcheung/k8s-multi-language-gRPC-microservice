@@ -104,6 +104,8 @@ async function startService(): Promise<Service> {
       env: {
         PATH: process.env['PATH'],
         NODE_ENV: 'test',
+        // No collector runs here, and the SDK would export to localhost without this.
+        OTEL_SDK_DISABLED: 'true',
         PORT: String(port),
         DATABASE_URL: pgContainer.getConnectionUri(),
         STRIPE_SECRET_KEY: 'test_mock',

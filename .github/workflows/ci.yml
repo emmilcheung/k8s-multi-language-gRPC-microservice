@@ -1584,6 +1584,8 @@ jobs:
           NEXT_PUBLIC_API_URL: http://localhost:8000
           INTERNAL_API_URL: http://localhost:8000
           NEXT_PUBLIC_STRIPE_PUBLISHABLE_KEY: pk_test_placeholder
+          # Otherwise the server exports traces to localhost:4318, where CI runs no collector.
+          OTEL_SDK_DISABLED: "true"
 
       - name: Wait for Next.js to be ready
         run: timeout 60 bash -c "until curl -sf http://localhost:4000/api/health; do sleep 2; done"

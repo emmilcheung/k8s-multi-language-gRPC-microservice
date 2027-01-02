@@ -43,7 +43,7 @@ scripts/                   ← compose / validation helpers invoked by docker en
 
 - **Federates** subgraphs from backend services (ticket-service, order-service, user-service, etc.) over HTTP — see `supergraph-config.yaml` for the authoritative subgraph list and routing URLs.
 - **Upstream of:** Kong API Gateway (Kong proxies `/graphql` to apollo-router on `:4001`).
-- **Telemetry:** exports OTLP traces to `otel-collector:4317` (`OTEL_SERVICE_NAME=apollo-router`).
+- **Telemetry:** OTLP trace export is off unless `ROUTER_OTLP_ENABLED=true`. When on, traces go to `OTEL_EXPORTER_OTLP_ENDPOINT` (`otel-collector:4317` with the local tracing overlay, [`observability/local/README.md`](../../observability/local/README.md)).
 
 ## Notes
 

@@ -21,13 +21,15 @@ An event-ticketing marketplace built as a **polyglot microservices** system: Go,
 ## Quick start
 
 ```bash
-cp .env.example .env              # set RSA_PRIVATE_KEY and STRIPE_SECRET_KEY (or STRIPE_SECRET_KEY=test_mock)
+cp .env.example .env              # then set the values below
 docker compose up --build --detach
 ```
 
+Before starting, set `RSA_PRIVATE_KEY` in `.env`, set `KONG_RSA_PUBLIC_KEY` to its matching public key, and keep `STRIPE_SECRET_KEY=test_mock` or set your test key. The `openssl` commands that make the key pair are in the comments of [`.env.example`](.env.example). The other values there work as they are for local use.
+
 Everything the browser talks to goes through Kong at **http://localhost:8000**. See [Local development](#local-development) for the web client, Kubernetes, protobuf and tests.
 
-To connect an AI agent: `docker compose --profile mcp up -d --build`, then `claude mcp add --transport http ticketing http://localhost:8000/mcp` ([MCP guide](docs/ticketing/mcp.md)).
+To connect an AI agent, first set `MCP_TOKEN_EXCHANGE_CLIENT_SECRET` and `MCP_TOKEN_EXCHANGE_CLIENT_SECRET_HASH` in `.env` (commands in `.env.example`) and run the web client, which serves the sign-in and consent pages (see [Local development](#local-development)). Then run `docker compose --profile mcp up -d --build` and `claude mcp add --transport http ticketing http://localhost:8000/mcp` ([MCP guide](docs/ticketing/mcp.md)).
 
 ## Architecture
 

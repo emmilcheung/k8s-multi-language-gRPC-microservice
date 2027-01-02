@@ -3,8 +3,8 @@
  *
  * Loaded via NODE_OPTIONS="--require ./dist/tracing" in the Dockerfile CMD so it
  * runs before NestJS bootstraps any module. When OTEL_EXPORTER_OTLP_ENDPOINT is
- * not set the SDK starts in no-op mode (no traces exported), which keeps the
- * service functional in environments without an OTel Collector.
+ * not set the SDK still exports, over OTLP/HTTP to localhost:4318. Set
+ * OTEL_SDK_DISABLED=true to switch telemetry off. The service starts either way.
  */
 
 import { NodeSDK } from '@opentelemetry/sdk-node';
@@ -24,8 +24,8 @@ const sdk = new NodeSDK({
     [SEMRESATTRS_SERVICE_NAME]: serviceName,
     [SEMRESATTRS_SERVICE_VERSION]: process.env.npm_package_version ?? '0.0.0',
   }),
-  // Only configure the exporter when a collector URL is provided.
-  // When absent the SDK uses a no-op exporter so the service starts cleanly.
+  // Set the gRPC exporter only when a collector URL is provided.
+  // When absent the SDK uses its default exporter (see the comment at the top).
   traceExporter: collectorUrl ? new OTLPTraceExporter({ url: collectorUrl }) : undefined,
   instrumentations: [
     getNodeAutoInstrumentations({

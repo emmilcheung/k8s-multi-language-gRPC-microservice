@@ -1,8 +1,9 @@
 /**
  * OpenTelemetry bootstrap. Loaded before the app via
  * NODE_OPTIONS="--import ./dist/tracing.js" (ESM equivalent of auth-service's
- * --require). With OTEL_EXPORTER_OTLP_ENDPOINT unset the SDK exports nothing,
- * so the service still starts without a collector.
+ * --require). With OTEL_EXPORTER_OTLP_ENDPOINT unset the SDK still exports, over
+ * OTLP/HTTP to localhost:4318. Set OTEL_SDK_DISABLED=true to switch telemetry
+ * off. The service starts either way.
  */
 import { getNodeAutoInstrumentations } from '@opentelemetry/auto-instrumentations-node';
 import { OTLPTraceExporter } from '@opentelemetry/exporter-trace-otlp-grpc';

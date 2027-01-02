@@ -1,9 +1,9 @@
 # Local Observability
 
 This stack adds local trace and metrics visualization for Docker Compose without
-changing application instrumentation. Services continue exporting OpenTelemetry
-data to an OTel Collector and Prometheus scrapes their existing metrics
-endpoints directly.
+changing application instrumentation. Prometheus scrapes the services' existing
+metrics endpoints directly. The services send OpenTelemetry data to the OTel
+Collector only when tracing is switched on (see [Start](#start)).
 
 ## Components
 
@@ -16,12 +16,25 @@ endpoints directly.
 
 ## Start
 
+From the repository root, copy `.env.example` to `.env`. Set `RSA_PRIVATE_KEY`,
+set `KONG_RSA_PUBLIC_KEY` to its matching public key, and keep
+`STRIPE_SECRET_KEY=test_mock` or set your test key. The `openssl` commands that
+make the key pair are in the comments of `.env.example`.
+
+Tracing is off in the root `docker-compose.yml`. From the repository root, start
+the observability stack, then start the services with `COMPOSE_FILE` naming the
+tracing overlay:
+
 ```bash
-docker compose up --build
+docker compose -f observability/local/docker-compose.observability.yml up -d
+export COMPOSE_FILE=docker-compose.yml:observability/local/docker-compose.tracing.yml
+docker compose up -d --build
 ```
 
-The Compose file now starts Jaeger, the OTel Collector, Prometheus, and Grafana
-alongside the existing application services.
+The first command starts Jaeger, the OTel Collector, Prometheus, and Grafana. The
+overlay sends order-service to the collector on port 4318 and the other services
+on 4317. `COMPOSE_FILE` can also go in the root `.env`. To switch tracing off
+again, remove it and run `docker compose up -d`.
 
 ## Verify connectivity
 
@@ -127,10 +140,10 @@ context propagation.
 
 ## Failure-path check
 
-To confirm local startup does not hard-depend on the collector, stop the
-collector and restart a Go service or Nest service. The service should still
-boot and continue operating, but new spans will no longer be exported until the
-collector is available again.
+With tracing switched on, to confirm local startup does not hard-depend on the
+collector, stop the collector and restart a Go service or Nest service. The
+service should still boot and continue operating, but new spans will no longer be
+exported until the collector is available again.
 
 ## Notes
 

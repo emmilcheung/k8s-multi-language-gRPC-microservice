@@ -2,6 +2,8 @@
 # Kafka runs in KRaft mode (no ZooKeeper) to keep resource use minimal.
 # All services have mem_limit set for low-spec development machines.
 # Do NOT use this compose file for production.
+# Tracing is off here: this file starts no collector, and looking up an absent one
+# stalls other DNS lookups. To switch it on, see observability/local/README.md.
 name: microservices 
 services:
   # ── PostgreSQL: auth-service ────────────────────────────────────────────────
@@ -322,7 +324,8 @@ services:
       # SHA-256 hex of MCP_TOKEN_EXCHANGE_CLIENT_SECRET (see .env.example). Empty
       # disables the RFC 8693 token-exchange grant; auth-service still boots.
       MCP_TOKEN_EXCHANGE_CLIENT_SECRET_HASH: "${MCP_TOKEN_EXCHANGE_CLIENT_SECRET_HASH:-}"
-      OTEL_EXPORTER_OTLP_ENDPOINT: http://otel-collector:4317
+      # The Node SDK exports to localhost when no endpoint is set, so disable it.
+      OTEL_SDK_DISABLED: "true"
       OTEL_SERVICE_NAME: auth-service
     depends_on:
       postgres-auth:
@@ -364,7 +367,8 @@ services:
       TOKEN_EXCHANGE_CLIENT_ID: mcp-service
       TOKEN_EXCHANGE_CLIENT_SECRET: "${MCP_TOKEN_EXCHANGE_CLIENT_SECRET:-}"
       PUBLIC_WEB_URL: http://localhost:3000
-      OTEL_EXPORTER_OTLP_ENDPOINT: http://otel-collector:4317
+      # The Node SDK exports to localhost when no endpoint is set, so disable it.
+      OTEL_SDK_DISABLED: "true"
       OTEL_SERVICE_NAME: mcp-service
     depends_on:
       auth-service:
@@ -402,7 +406,6 @@ services:
       X_USER_ID_SIGNING_KEY: "${X_USER_ID_SIGNING_KEY}"
       ACCOUNTS_GRPC_ADDR: user-service:50053
       AUTHZ_ENFORCED: log
-      OTEL_EXPORTER_OTLP_ENDPOINT: http://otel-collector:4317
       # Search backend — defaults to mongo (CI-safe; no OpenSearch required).
       # Enable indexed search with:
       #   SEARCH_BACKEND=opensearch docker compose --profile search up
@@ -452,11 +455,10 @@ services:
       TICKET_SERVICE_GRPC_DEADLINE_MS: "5000"
       VENUE_SERVICE_GRPC_HOST: venue-service
       VENUE_SERVICE_GRPC_PORT: "50052"
-      # Spring Boot uses its own HTTP/protobuf OTLP exporter (not the OTel Java Agent).
-      # It reads OTEL_EXPORTER_OTLP_ENDPOINT directly and applies it to both traces and
-      # metrics — port 4318 (HTTP/protobuf) is required. Other services use the Go/Node
-      # OTel SDKs which support gRPC natively on port 4317.
-      OTEL_EXPORTER_OTLP_ENDPOINT: http://otel-collector:4318
+      # Both the Java agent and Micrometer export to localhost when no endpoint is set,
+      # and an empty endpoint is an error for each, so switch both off.
+      OTEL_JAVAAGENT_ENABLED: "false"
+      MANAGEMENT_OTLP_METRICS_EXPORT_ENABLED: "false"
       OTEL_LOGS_EXPORTER: none
       OTEL_SERVICE_NAME: order-service
       X_USER_ID_SIGNING_KEY: "${X_USER_ID_SIGNING_KEY}"
@@ -501,7 +503,8 @@ services:
       ATTENDANCE_SERVICE_URL: http://attendance-service:3007
       ORDER_SERVICE_URL: http://order-service:8082
       ORDER_SERVICE_TIMEOUT_MS: "15000"
-      OTEL_EXPORTER_OTLP_ENDPOINT: http://otel-collector:4317
+      # The Node SDK exports to localhost when no endpoint is set, so disable it.
+      OTEL_SDK_DISABLED: "true"
       OTEL_SERVICE_NAME: payment-service
       X_USER_ID_SIGNING_KEY: "${X_USER_ID_SIGNING_KEY}"
     depends_on:
@@ -574,7 +577,6 @@ services:
       X_USER_ID_SIGNING_KEY: "${X_USER_ID_SIGNING_KEY}"
       ACCOUNTS_GRPC_ADDR: user-service:50053
       AUTHZ_ENFORCED: log
-      OTEL_EXPORTER_OTLP_ENDPOINT: http://otel-collector:4317
     depends_on:
       postgres-venue:
         condition: service_healthy
@@ -612,7 +614,6 @@ services:
       X_USER_ID_SIGNING_KEY: "${X_USER_ID_SIGNING_KEY}"
       ACCOUNTS_GRPC_ADDR: user-service:50053
       AUTHZ_ENFORCED: log
-      OTEL_EXPORTER_OTLP_ENDPOINT: http://otel-collector:4317
       OTEL_SERVICE_NAME: attendance-service
     depends_on:
       postgres-attendance:
@@ -647,7 +648,6 @@ services:
     environment:
       APOLLO_ROUTER_LISTEN_ADDRESS: "0.0.0.0:4001"
       APOLLO_SANDBOX_ENABLED: "true"
-      OTEL_EXPORTER_OTLP_ENDPOINT: http://otel-collector:4317
       OTEL_SERVICE_NAME: apollo-router
     ports:
       - "4001:4001"
@@ -704,7 +704,6 @@ services:
       LOG_LEVEL: info
       REDIS_ADDR: redis:6379
       KAFKA_BROKERS: kafka:9092
-      OTEL_EXPORTER_OTLP_ENDPOINT: http://otel-collector:4317
     depends_on:
       redis:
         condition: service_healthy
