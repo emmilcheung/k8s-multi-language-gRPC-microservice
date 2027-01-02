@@ -61,13 +61,19 @@ func (s endStep) command() string {
 // command is sent, so no other command can consume it.
 func (e *recoveryEnv) fault(t *testing.T, step endStep, kind faultKind) {
 	t.Helper()
-	data := bson.M{"failCommands": bson.A{step.command()}}
+	e.faultCommand(t, step.command(), step.match(), kind)
+}
+
+// faultCommand is fault for the next command that matches.
+func (e *recoveryEnv) faultCommand(t *testing.T, command string, match func(string, []byte) bool, kind faultKind) {
+	t.Helper()
+	data := bson.M{"failCommands": bson.A{command}}
 	if kind == faultReject {
 		data["errorCode"] = 2
 	} else {
 		data["writeConcernError"] = bson.M{"code": 64, "errmsg": "waiting for replication timed out"}
 	}
-	g := e.gate.arm(step.match())
+	g := e.gate.arm(match)
 	g.mu.Lock()
 	g.onHit = func() {
 		err := e.admin.RunCommand(context.Background(), bson.D{

@@ -18,4 +18,5 @@ func (n *NoopQuotaManager) Reserve(_ context.Context, _ Hold, _ int, _ time.Time
 }
 func (n *NoopQuotaManager) Release(_ context.Context, _ Hold) (bool, error)    { return false, nil }
 func (n *NoopQuotaManager) Finalize(_ context.Context, _ Hold) (bool, error)   { return false, nil }
+func (n *NoopQuotaManager) Return(_ context.Context, _ string, _, _ int) error { return nil }
 func (n *NoopQuotaManager) Available(_ context.Context, _ string) (int, error) { return 0, nil }

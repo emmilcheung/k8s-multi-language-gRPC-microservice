@@ -95,6 +95,11 @@ type TicketReserver interface {
 	// FinalizeReservation transitions a RESERVED reservation to SOLD and records
 	// the orderId. Idempotent.
 	FinalizeReservation(ctx context.Context, reservationID, orderID string) error
+
+	// RecordPassesRevoked remembers that a refunded order's passes were revoked
+	// and returns the places of those not used to enter. The first notice of an
+	// order counts; it may come before the reservation is SOLD.
+	RecordPassesRevoked(ctx context.Context, orderID string, usedQuantity int, usedUnknown bool) error
 }
 
 // OrderConsumer listens to order domain events and keeps ticket reservation state in sync.
@@ -128,12 +133,16 @@ func NewOrderConsumer(brokers []string, groupID string, reserver TicketReserver,
 		return nil, fmt.Errorf("create kafka consumer: %w", err)
 	}
 
-	if err := c.SubscribeTopics([]string{TopicOrderCreated, TopicOrderCancelled, TopicOrderCompleted}, nil); err != nil {
+	if err := c.SubscribeTopics(consumedTopics(), nil); err != nil {
 		c.Close() //nolint:errcheck
 		return nil, fmt.Errorf("subscribe to order topics: %w", err)
 	}
 
 	return &OrderConsumer{consumer: c, producer: producer, reserver: reserver, log: log}, nil
+}
+
+func consumedTopics() []string {
+	return []string{TopicOrderCreated, TopicOrderCancelled, TopicOrderCompleted, TopicPassesRevoked}
 }
 
 // isSeated reports whether an order event belongs to a seated order. Its
@@ -147,7 +156,7 @@ func isSeated(seatIDs []string) bool {
 // Designed to run in a dedicated goroutine.
 func (oc *OrderConsumer) Start(ctx context.Context) {
 	oc.log.Info("order consumer started",
-		zap.Strings("topics", []string{TopicOrderCreated, TopicOrderCancelled, TopicOrderCompleted}),
+		zap.Strings("topics", consumedTopics()),
 	)
 
 	held := HeldPartitions{}
@@ -165,6 +174,12 @@ func (oc *OrderConsumer) Start(ctx context.Context) {
 		if err != nil {
 			// Timeout is not an error — just continue polling
 			if kafkaErr, ok := err.(kafka.Error); ok && kafkaErr.Code() == kafka.ErrTimedOut {
+				continue
+			}
+			// A topic whose producer is not deployed yet may not exist. The others
+			// are read as usual, and it is picked up once it is created.
+			if kafkaErr, ok := err.(kafka.Error); ok && kafkaErr.Code() == kafka.ErrUnknownTopicOrPart {
+				oc.log.Warn("subscribed topic does not exist yet", zap.Error(err))
 				continue
 			}
 			oc.log.Error("kafka read error", zap.Error(err))
@@ -265,6 +280,12 @@ func exponentialBackoffWithJitter(attempt int, base, max time.Duration) time.Dur
 	return half + jitter
 }
 
+// Handle processes one record as the consume loop does, without retries, dead
+// letter or commit, so tests can deliver notices in a chosen order.
+func (oc *OrderConsumer) Handle(ctx context.Context, topic string, payload []byte) error {
+	return oc.handleMessage(ctx, topic, payload)
+}
+
 func (oc *OrderConsumer) handleMessage(ctx context.Context, topic string, payload []byte) error {
 	switch topic {
 	case TopicOrderCreated:
@@ -273,6 +294,8 @@ func (oc *OrderConsumer) handleMessage(ctx context.Context, topic string, payloa
 		return oc.handleOrderCancelled(ctx, payload)
 	case TopicOrderCompleted:
 		return oc.handleOrderCompleted(ctx, payload)
+	case TopicPassesRevoked:
+		return oc.handlePassesRevoked(ctx, payload)
 	default:
 		oc.log.Warn("received message from unexpected topic", zap.String("topic", topic))
 		return nil

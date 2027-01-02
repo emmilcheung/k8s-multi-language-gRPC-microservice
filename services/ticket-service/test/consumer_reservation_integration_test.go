@@ -69,6 +69,10 @@ func (r *recordingReserver) FinalizeReservation(_ context.Context, reservationID
 	return r.finalizeErr
 }
 
+func (r *recordingReserver) RecordPassesRevoked(_ context.Context, _ string, _ int, _ bool) error {
+	return nil
+}
+
 // ── Kafka helpers ─────────────────────────────────────────────────────────────
 
 // publishToKafka publishes a raw JSON payload to the given topic.

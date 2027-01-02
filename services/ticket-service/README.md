@@ -117,7 +117,7 @@ Published after a ticket is successfully created.
 Published after a ticket is successfully updated. Same envelope structure as above.
 
 ### Consumed topics
-`orders.order.created`, `orders.order.cancelled` and `orders.order.completed` keep reservation state in sync; with `SEARCH_BACKEND=opensearch` the two ticket topics feed the search index. Retry, dead-letter and seated-order handling are described in [AGENTS.md](AGENTS.md#kafka--consumer-rules).
+`orders.order.created`, `orders.order.cancelled` and `orders.order.completed` keep reservation state in sync; `attendance.order.passes_revoked` puts the unused places of a refunded general-admission order back on sale; with `SEARCH_BACKEND=opensearch` the two ticket topics feed the search index. Retry, dead-letter and seated-order handling are described in [AGENTS.md](AGENTS.md#kafka--consumer-rules).
 
 ## Health Checks
 

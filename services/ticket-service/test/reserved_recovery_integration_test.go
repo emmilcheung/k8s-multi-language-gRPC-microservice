@@ -154,6 +154,14 @@ func (h *quotaHook) Release(ctx context.Context, hd cache.Hold) (bool, error) {
 	return h.RedisQuotaManager.Release(ctx, hd)
 }
 
+func (h *quotaHook) Return(ctx context.Context, ticketID string, quantity, ceiling int) error {
+	h.call("return")
+	if h.isLost("return") {
+		return errors.New("redis unavailable (test)")
+	}
+	return h.RedisQuotaManager.Return(ctx, ticketID, quantity, ceiling)
+}
+
 func (h *quotaHook) Finalize(ctx context.Context, hd cache.Hold) (bool, error) {
 	h.call("finalize")
 	if h.isLost("finalize") {
