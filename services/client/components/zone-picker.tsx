@@ -4,6 +4,7 @@ import { useEffect, useState } from "react";
 import { useQuery } from "urql";
 import { createAutoAssignSeatedOrder } from "@/app/actions/orders";
 import { usePurchase } from "@/components/use-purchase";
+import { EarlierOrderQuestion } from "@/components/earlier-order-question";
 import { ZoneBalancesDocument } from "@/lib/graphql/generated";
 import { zoneCents, zoneChoice } from "@/lib/listing-price";
 import { formatCents } from "@/lib/money";
@@ -31,7 +32,7 @@ export function ZonePicker({ ticketId, plan, basePrice, limit }: {
   const [chosen, choose] = useState("");
   const [quantity, setQuantity] = useState("1");
   const [submitted, setSubmitted] = useState("");
-  const [result, submit, pending] = usePurchase(
+  const [result, submit, pending, keepForm, question] = usePurchase(
     ticketId, "auto", createAutoAssignSeatedOrder.bind(null, ticketId, plan.id), plan.id,
   );
   useEffect(() => {
@@ -75,7 +76,7 @@ export function ZonePicker({ ticketId, plan, basePrice, limit }: {
           </button>
         ))}
       </section>
-      <form onSubmit={() => setSubmitted(active.id)} action={submit} className="grid min-w-0 grid-cols-1 gap-4 rounded-2xl bg-slate-950 p-5 text-white">
+      <form onSubmit={() => setSubmitted(active.id)} action={submit} ref={keepForm} className="grid min-w-0 grid-cols-1 gap-4 rounded-2xl bg-slate-950 p-5 text-white">
         <input type="hidden" name="sectionId" value={active.id} />
         <h2 className="break-words text-xl font-bold">{active.name}</h2>
         <label htmlFor="auto-quantity">Quantity</label>
@@ -97,6 +98,7 @@ export function ZonePicker({ ticketId, plan, basePrice, limit }: {
         <Button className="bg-lime-200 text-slate-950 hover:bg-lime-100" type="submit" disabled={pending || invalid || overLimit || active.unit === null}>
           {pending ? "Reserving…" : ga ? "Continue to order" : "Find Best Seats"}
         </Button>
+        <EarlierOrderQuestion {...question} />
       </form>
     </div>
   );

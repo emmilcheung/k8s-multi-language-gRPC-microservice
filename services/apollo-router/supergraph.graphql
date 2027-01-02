@@ -460,6 +460,7 @@ type Mutation
   createOrder(input: CreateOrderInput!): Order! @join__field(graph: ORDERS)
   cancelOrder(id: ID!): Order! @join__field(graph: ORDERS)
   createSeatedOrder(input: CreateSeatedOrderInput!): Order! @join__field(graph: ORDERS)
+  abandonPurchase(idempotencyKey: String!): PurchaseOutcome! @join__field(graph: ORDERS)
   createPayment(input: CreatePaymentInput!): Payment! @join__field(graph: PAYMENTS)
   requestRefund(input: RequestRefundInput!): RefundResult! @join__field(graph: PAYMENTS)
   setDefaultPaymentMethod(id: ID!): PaymentMethod! @join__field(graph: PAYMENTS)
@@ -615,6 +616,12 @@ type PriceTier
   planId: ID!
   name: String!
   price: String!
+}
+
+type PurchaseOutcome
+  @join__type(graph: ORDERS)
+{
+  orderId: ID
 }
 
 type Query

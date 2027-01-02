@@ -5,6 +5,7 @@ import com.ticketing.orders.dto.OrderResponse;
 import com.ticketing.orders.dto.RefundEligibilityResponse;
 import com.ticketing.orders.exception.ForbiddenException;
 import com.ticketing.orders.service.OrderService;
+import com.ticketing.orders.service.PurchaseAbandonment;
 import graphql.GraphQLContext;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -27,11 +28,14 @@ class OrderControllerTest {
     @Mock
     private OrderService orderService;
 
+    @Mock
+    private PurchaseAbandonment purchaseAbandonment;
+
     private OrderGraphqlController controller;
 
     @BeforeEach
     void setUp() {
-        controller = new OrderGraphqlController(orderService);
+        controller = new OrderGraphqlController(orderService, purchaseAbandonment);
     }
 
     private GraphQLContext ctxWithUserId(String userId) {

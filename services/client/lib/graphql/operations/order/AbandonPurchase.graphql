@@ -1,0 +1,5 @@
+mutation AbandonPurchase($idempotencyKey: String!) {
+  abandonPurchase(idempotencyKey: $idempotencyKey) {
+    orderId
+  }
+}

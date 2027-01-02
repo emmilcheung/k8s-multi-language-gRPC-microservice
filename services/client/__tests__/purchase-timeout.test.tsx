@@ -19,6 +19,8 @@ const shop = vi.hoisted(() => ({
   /** Ends the requests that were left hanging, so that no test inherits one. */
   hanging: [] as (() => void)[],
   account: "buyer-1",
+  /** Keys no order will ever be made under. */
+  abandoned: new Set<string>(),
 }));
 const push = vi.hoisted(() => vi.fn());
 
@@ -40,10 +42,20 @@ vi.mock("@/lib/graphql/execute", () => ({
   executeQuery: async () => ({
     ticket: { id: "t", title: "Show", priceDecimal: "20", seatingPlan: { id: "p" } },
   }),
-  executeMutation: async (_document: unknown, { input }: { input: { idempotencyKey?: string } }) => {
+  executeMutation: async (
+    _document: unknown,
+    variables: { input?: { idempotencyKey?: string }; idempotencyKey?: string }
+  ) => {
+    const { input } = variables;
+    if (!input) {
+      const orderId = shop.orders.get(variables.idempotencyKey!) ?? null;
+      if (!orderId) shop.abandoned.add(variables.idempotencyKey!);
+      return { abandonPurchase: { orderId } };
+    }
     const key = input.idempotencyKey ?? `unkeyed-${shop.keys.length}`;
     shop.keys.push(key);
     const save = () => {
+      if (shop.abandoned.has(key)) throw new Error("given up");
       if (!shop.orders.has(key)) shop.orders.set(key, `order-${shop.orders.size + 1}`);
       const order = { id: shop.orders.get(key)! };
       return { createOrder: order, createSeatedOrder: order };
@@ -132,7 +144,7 @@ const ways = {
   "general admission": {
     open: async () => {
       const PurchaseButton = await purchaseButton();
-      return <PurchaseButton ticketId="t" />;
+      return <PurchaseButton ticketId="t" maxQuantity={4} />;
     },
     press: async () => fireEvent.click(screen.getByRole("button", { name: "Purchase Ticket" })),
     busy: /Processing/,
@@ -171,7 +183,13 @@ async function pressing(answer: (key: string) => Promise<object> | object) {
     form.set("quantity", quantity);
     const place = async (_previous: unknown, data: FormData) =>
       answer(String(data.get("idempotencyKey")));
-    return buy("t", { kind: "ga", place, identify: async () => shop.account }, form, Date.now());
+    const abandon = async () => ({ abandoned: true });
+    return buy(
+      "t",
+      { kind: "ga", place, abandon, identify: async () => shop.account },
+      form,
+      Date.now()
+    );
   };
 }
 
@@ -203,6 +221,7 @@ beforeEach(() => {
   vi.useFakeTimers({ shouldAdvanceTime: true });
   shop.steps = [];
   shop.orders.clear();
+  shop.abandoned.clear();
   shop.keys = [];
   shop.unfinished = [];
   shop.hanging = [];
@@ -272,6 +291,194 @@ describe.each(Object.keys(ways) as (keyof typeof ways)[])("buying %s", (way) => 
   });
 });
 
+/** The quantity field of each way that has one. */
+const quantities = {
+  "general admission": "Quantity",
+  "chosen seats": undefined,
+  "priced zones": "Quantity",
+  "automatically assigned seats": "Number of seats",
+} as const;
+
+describe.each(Object.keys(ways) as (keyof typeof ways)[])(
+  "an order that was not simply confirmed, buying %s",
+  (way) => {
+    const field = () =>
+      quantities[way] ? screen.getByLabelText<HTMLInputElement>(quantities[way]) : undefined;
+    const dialog = () => screen.queryByRole("alertdialog");
+    const choose = (name: string) => fireEvent.click(screen.getByRole("button", { name }));
+
+    /**
+     * A saved order hidden by an error; then the buyer is back on the buy view
+     * and has pressed for three places.
+     */
+    async function asked() {
+      // Twice, as the action itself asks once more after an error.
+      shop.steps = Array(2).fill("saved, answered with an error");
+      const first = await open(way);
+      await first.press();
+      await waitFor(() => expect(shop.keys).toHaveLength(2));
+      first.unmount();
+      await passes(6_000);
+
+      const view = await open(way);
+      if (field()) fireEvent.change(field()!, { target: { value: "3" } });
+      await view.press();
+      await screen.findByRole("alertdialog");
+      return view;
+    }
+
+    it("asks instead of ordering", async () => {
+      await asked();
+
+      expect(dialog()).toHaveTextContent(
+        "An earlier purchase did become an order (ORDER-1). Nothing has been ordered now."
+      );
+      await waitFor(() =>
+        expect(screen.getByRole("alertdialog")).toHaveFocus()
+      );
+      expect(push).not.toHaveBeenCalled();
+      expect(shop.orders.size).toBe(1);
+      expect(shop.keys).toHaveLength(2);
+    });
+
+    it.each(["the close button", "the Escape key"])(
+      "orders nothing and keeps the selection when closed with %s, and asks again",
+      async (how) => {
+        const view = await asked();
+
+        if (how === "the close button") choose("Close");
+        else fireEvent.keyDown(document.activeElement!, { key: "Escape" });
+
+        await waitFor(() => expect(dialog()).toBeNull());
+        expect(shop.keys).toHaveLength(2);
+        expect(push).not.toHaveBeenCalled();
+        if (field()) expect(field()).toHaveValue(3);
+
+        await view.press();
+        await screen.findByRole("alertdialog");
+        expect(shop.keys).toHaveLength(2);
+      }
+    );
+
+    it("makes one new order of the selection for Buy another, also pressed twice", async () => {
+      await asked();
+
+      const another = screen.getByRole("button", { name: "Buy another" });
+      fireEvent.click(another);
+      fireEvent.click(another);
+
+      await waitFor(() => expect(push).toHaveBeenCalledWith("/orders/order-2"));
+      expect(shop.orders.size).toBe(2);
+      expect(new Set(shop.keys).size).toBe(2);
+      if (field()) {
+        const made = records("buyer-1").find((record) => record.orderId === "order-2")!;
+        const sent = made.fields as unknown as [string, string][];
+        expect(Object.fromEntries(sent).quantity).toBe("3");
+      }
+    });
+
+    it("goes to the earlier order when that is chosen", async () => {
+      await asked();
+
+      choose("View that order");
+
+      expect(push).toHaveBeenCalledWith("/orders/order-1");
+      await waitFor(() => expect(dialog()).toBeNull());
+      expect(shop.keys).toHaveLength(2);
+    });
+
+    it("asks when the same selection is pressed again after nothing but errors", async () => {
+      shop.steps = Array(2).fill("saved, answered with an error");
+      const { press } = await open(way);
+      await press();
+      await waitFor(() => expect(shop.keys).toHaveLength(2));
+      await passes(6_000);
+
+      await press();
+
+      await screen.findByRole("alertdialog");
+      expect(push).not.toHaveBeenCalled();
+      expect(shop.keys).toHaveLength(2);
+      expect(shop.orders.size).toBe(1);
+    });
+  }
+);
+
+describe("a buyer whose order was found after a lost reply", () => {
+  const way = "general admission";
+  const question = () => screen.findByRole("alertdialog");
+
+  /** The page checks, finds the order, says so and goes to it. */
+  async function found() {
+    shop.steps = ["saved, answer lost"];
+    const view = await open(way);
+    await view.press();
+    await waitFor(() => expect(notice()).toBeInTheDocument());
+    await passes(6_000);
+    await waitFor(() => expect(push).toHaveBeenCalledWith("/orders/order-1"));
+    await screen.findByText(/Your order was placed/);
+    await waitFor(() => expect(button()).toBeEnabled());
+    push.mockClear();
+    await passes(6_000);
+    return view;
+  }
+
+  /** The same storage, and the page's modules loaded afresh. */
+  async function loadedAgain(view: Awaited<ReturnType<typeof found>>) {
+    window.dispatchEvent(new Event("pagehide"));
+    view.unmount();
+    vi.resetModules();
+    return open(way);
+  }
+
+  it("is asked by the buy button under the notice of that order", async () => {
+    const view = await found();
+
+    await view.press();
+
+    await question();
+    expect(shop.orders.size).toBe(1);
+  });
+
+  /** A tab that has never had the order on screen. */
+  async function newTab(first: Awaited<ReturnType<typeof found>>) {
+    window.sessionStorage.clear();
+    first.unmount();
+    vi.resetModules();
+    return open(way);
+  }
+
+  it("is asked in a duplicate of a tab that has been to the order", async () => {
+    const view = await loadedAgain(await found());
+
+    await view.press();
+
+    await question();
+    expect(shop.orders.size).toBe(1);
+  });
+
+  it("is told that nothing was ordered, in a new tab buying the same again", async () => {
+    const view = await newTab(await found());
+
+    await view.press();
+
+    expect(await question()).toHaveTextContent("Nothing has been ordered now.");
+    expect(push).not.toHaveBeenCalled();
+  });
+
+  it("can buy another once the hold of that order has run out", async () => {
+    const first = await found();
+    await passes(16 * 60_000);
+    const view = await newTab(first);
+
+    await view.press();
+    await question();
+    fireEvent.click(screen.getByRole("button", { name: "Buy another" }));
+
+    await waitFor(() => expect(push).toHaveBeenCalledWith("/orders/order-2"));
+  });
+});
+
 describe("an unanswered purchase", () => {
   const way = "general admission";
 
@@ -311,19 +518,33 @@ describe("an unanswered purchase", () => {
     expect(screen.getByRole("link", { name: "My orders" })).toBeInTheDocument();
     expect(shop.orders.size).toBe(0);
 
-    // The next press asks under the same key, so a saved order would be found.
+    // The next press gives that key up first, so a saved order would be found.
     shop.steps = [{ refuse: "Sold out" }, { refuse: "Sold out" }];
     const sent = shop.keys.length;
     await press();
     await waitFor(() => expect(shop.keys).toHaveLength(sent + 2));
-    expect(new Set(shop.keys).size).toBe(1);
+    expect(shop.abandoned).toContain(shop.keys[0]);
+    expect(shop.keys.at(-1)).not.toBe(shop.keys[0]);
 
-    fireEvent.click(await screen.findByRole("button", { name: "Start a new order" }));
-    expect(screen.queryByText(/couldn’t confirm an order/)).toBeNull();
     await waitFor(() => expect(button()).toBeEnabled());
+    expect(screen.queryByText(/couldn’t confirm an order/)).toBeNull();
     await press();
     await waitFor(() => expect(push).toHaveBeenCalledWith("/orders/order-1"));
-    expect(shop.keys.at(-1)).not.toBe(shop.keys[0]);
+  });
+
+  it("asks about the saved order that Start a new order turns up, and makes no second", async () => {
+    shop.steps = ["saved, answer lost", ...Array(40).fill("saved, answered with an error")];
+    const { press } = await open(way);
+    await press();
+    await passes(75_000);
+
+    fireEvent.click(await screen.findByRole("button", { name: "Start a new order" }));
+    await waitFor(() => expect(button()).toBeEnabled());
+    await press();
+
+    await screen.findByRole("alertdialog");
+    expect(push).not.toHaveBeenCalled();
+    expect(shop.orders.size).toBe(1);
   });
 
   it("stops checking by itself and leaves a button when no answer comes", async () => {
@@ -356,7 +577,9 @@ describe("an unanswered purchase", () => {
         sent.push(`${data.get("quantity")} under ${data.get("idempotencyKey")}`);
         return answer;
       };
-      return buy("t", { kind: "ga", place, identify: async () => "buyer-1" }, form, Date.now());
+      const abandon = async () => ({ abandoned: true });
+      const identify = async () => "buyer-1";
+      return buy("t", { kind: "ga", place, abandon, identify }, form, Date.now());
     };
 
     await press("1", { error: "Ticket is sold out" });
@@ -374,9 +597,10 @@ describe("an unanswered purchase", () => {
     await waitFor(() => expect(button()).toBeEnabled());
 
     await press();
-    await waitFor(() => expect(push).toHaveBeenCalledWith("/orders/order-1"));
+    await screen.findByRole("alertdialog");
+    expect(push).not.toHaveBeenCalled();
     expect(shop.orders.size).toBe(1);
-    expect(new Set(shop.keys).size).toBe(1);
+    expect(shop.keys).toHaveLength(2);
   });
 
   it("releases the button when the record expires, without a reload", async () => {
@@ -540,6 +764,46 @@ describe("two tabs pressing buy at the same instant", () => {
   });
 });
 
+describe("a press that orders nothing", () => {
+  const press = async (abandoned: object) => {
+    vi.resetModules();
+    const { buy } = await import("@/lib/purchase-intent");
+    return (answer: object) =>
+      buy(
+        "t",
+        {
+          kind: "ga",
+          place: async () => answer,
+          abandon: async () => abandoned,
+          identify: async () => "buyer-1",
+        },
+        new FormData(),
+        Date.now()
+      );
+  };
+
+  it.each([
+    ["the request turns out to be another account's", { otherBuyer: true }, {}],
+    ["the key to give up turns out to be another account's", { error: "Failed" }, { otherBuyer: true }],
+  ])("says why when %s", async (_when, first, abandoned) => {
+    const send = await press(abandoned);
+    const outcomes = [await send(first), await send({ orderId: "order-1" })];
+
+    expect(outcomes).toContainEqual({ error: expect.stringMatching(/another account/) });
+  });
+
+  it("says why when another purchase has just claimed the ticket", async () => {
+    const send = await press({ abandoned: true });
+    await send({ orderId: "order-1" });
+    // That purchase's records have not reached this tab yet.
+    window.localStorage.clear();
+
+    expect(await send({ orderId: "order-2" })).toEqual({
+      error: expect.stringMatching(/just started, so nothing new was ordered/),
+    });
+  });
+});
+
 describe("a second tab showing the same purchase", () => {
   const twoTabs = async () => {
     const PurchaseButton = await purchaseButton();
@@ -563,7 +827,7 @@ describe("a second tab showing the same purchase", () => {
     expect(shop.keys).toHaveLength(1);
   });
 
-  it("is taken to the order the first tab made", async () => {
+  it("asks before it buys what the first tab has just bought", async () => {
     const { first, second } = await twoTabs();
     await passes(10);
     fireEvent.click(first);
@@ -572,8 +836,24 @@ describe("a second tab showing the same purchase", () => {
     await waitFor(() => expect(second).toBeEnabled());
 
     fireEvent.click(second);
-    await waitFor(() => expect(push).toHaveBeenCalledWith("/orders/order-1"));
-    expect(shop.orders.size).toBe(1);
+    expect(await screen.findByRole("alertdialog")).toHaveTextContent("Nothing has been ordered now.");
+    expect(push).not.toHaveBeenCalled();
+    expect(shop.keys).toHaveLength(1);
+  });
+
+  it("does not ask about the order of a press made while that one was still out", async () => {
+    const { first } = await twoTabs();
+    await passes(10);
+    // Twice before the page has drawn the button as busy.
+    await act(async () => {
+      fireEvent.submit(first.closest("form")!);
+      fireEvent.submit(first.closest("form")!);
+    });
+    await passes(1_000);
+
+    await waitFor(() => expect(push).toHaveBeenCalledTimes(2));
+    expect(push.mock.calls).toEqual([["/orders/order-1"], ["/orders/order-1"]]);
+    expect(screen.queryByRole("alertdialog")).toBeNull();
     expect(shop.keys).toHaveLength(1);
   });
 });
@@ -592,8 +872,8 @@ describe("a refusal that is answered", () => {
       await waitFor(() => expect(button()).toBeEnabled());
       await press();
       await waitFor(() => expect(push).toHaveBeenCalledWith("/orders/order-1"));
-      // One key throughout: with no order behind it, order-service tries afresh.
-      expect(new Set(shop.keys).size).toBe(1);
+      // The refused key is given up, and the next press has its own.
+      expect(new Set(shop.keys).size).toBe(2);
       expect(shop.keys).toHaveLength(3);
     }
   );

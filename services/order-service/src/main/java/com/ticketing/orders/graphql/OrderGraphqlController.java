@@ -4,6 +4,7 @@ import com.ticketing.orders.dto.CreateOrderRequest;
 import com.ticketing.orders.dto.OrderResponse;
 import com.ticketing.orders.dto.RefundEligibilityResponse;
 import com.ticketing.orders.service.OrderService;
+import com.ticketing.orders.service.PurchaseAbandonment;
 import graphql.GraphQLContext;
 import org.springframework.graphql.data.method.annotation.Argument;
 import org.springframework.graphql.data.method.annotation.MutationMapping;
@@ -19,9 +20,11 @@ import java.util.UUID;
 public class OrderGraphqlController {
 
     private final OrderService orderService;
+    private final PurchaseAbandonment purchaseAbandonment;
 
-    public OrderGraphqlController(OrderService orderService) {
+    public OrderGraphqlController(OrderService orderService, PurchaseAbandonment purchaseAbandonment) {
         this.orderService = orderService;
+        this.purchaseAbandonment = purchaseAbandonment;
     }
 
     @QueryMapping
@@ -105,6 +108,15 @@ public class OrderGraphqlController {
         
         return orderService.createSeatedOrder(
                 UUID.fromString(userId), req, (String) input.get("idempotencyKey")).order();
+    }
+
+    @MutationMapping
+    public PurchaseAbandonment.PurchaseOutcome abandonPurchase(
+            @Argument String idempotencyKey,
+            GraphQLContext ctx) {
+        String userId = ctx.get(UserIdInterceptor.USER_ID_KEY);
+        if (userId == null) return null;
+        return purchaseAbandonment.abandon(UUID.fromString(userId), idempotencyKey);
     }
 
     @SchemaMapping(typeName = "Order", field = "payment")

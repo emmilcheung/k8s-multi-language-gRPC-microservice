@@ -38,6 +38,7 @@ import {
   createAutoAssignSeatedOrder,
 } from "@/app/actions/orders";
 import { usePurchase } from "@/components/use-purchase";
+import { EarlierOrderQuestion } from "@/components/earlier-order-question";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Card, CardContent } from "@/components/ui/card";
@@ -146,8 +147,8 @@ export function SeatMapClient({ ticketId, planId, plan, basePrice, priceTiers = 
   // Manual order action (bound below in JSX to avoid type issues with useActionState).
   const boundManual = createManualSeatedOrder.bind(null, ticketId, planId);
   const boundAutoAssign = createAutoAssignSeatedOrder.bind(null, ticketId, planId);
-  const [manualState, manualFormAction, manualPending] = usePurchase(ticketId, "seats", boundManual, planId);
-  const [autoState, autoFormAction, autoPending] = usePurchase(ticketId, "auto", boundAutoAssign, planId);
+  const [manualState, manualFormAction, manualPending, keepManualForm, manualQuestion] = usePurchase(ticketId, "seats", boundManual, planId);
+  const [autoState, autoFormAction, autoPending, keepAutoForm, autoQuestion] = usePurchase(ticketId, "auto", boundAutoAssign, planId);
 
   // ── 5 s availability polling ──────────────────────────────────────────────
 
@@ -539,7 +540,7 @@ export function SeatMapClient({ ticketId, planId, plan, basePrice, priceTiers = 
                     </div>
                   )}
 
-                  <form action={autoFormAction} className="flex flex-col gap-3">
+                  <form action={autoFormAction} ref={keepAutoForm} className="flex flex-col gap-3">
                     <input type="hidden" name="sectionId" value={activeSection?.id ?? ""} />
 
                     <div className="flex flex-col gap-1.5">
@@ -682,7 +683,7 @@ export function SeatMapClient({ ticketId, planId, plan, basePrice, priceTiers = 
                     </>
                   )}
 
-                  <form action={manualFormAction}>
+                  <form action={manualFormAction} ref={keepManualForm}>
                     <input
                       type="hidden"
                       name="seatIds"
@@ -788,7 +789,7 @@ export function SeatMapClient({ ticketId, planId, plan, basePrice, priceTiers = 
                   {autoQuantity} seat{autoQuantity > 1 ? "s" : ""} · {autoTotal}
                 </p>
               </div>
-              <form action={autoFormAction}>
+              <form action={autoFormAction} ref={keepAutoForm}>
                 <input type="hidden" name="sectionId" value={activeSection?.id ?? ""} />
                 <input type="hidden" name="quantity" value={String(autoQuantity)} />
                 <Button type="submit" size="sm" disabled={autoPending || !activeSection || noPrice}>
@@ -804,7 +805,7 @@ export function SeatMapClient({ ticketId, planId, plan, basePrice, priceTiers = 
                   {selectedArray.length} seat{selectedArray.length === 1 ? "" : "s"} · {seatTotal}
                 </p>
               </div>
-              <form action={manualFormAction}>
+              <form action={manualFormAction} ref={keepManualForm}>
                 <input type="hidden" name="seatIds" value={JSON.stringify(selectedArray)} />
                 <Button type="submit" size="sm" disabled={manualPending || selectedArray.length === 0 || noPrice}>
                   {manualPending ? "Reserving…" : "Reserve"}
@@ -814,6 +815,7 @@ export function SeatMapClient({ ticketId, planId, plan, basePrice, priceTiers = 
           )}
         </div>
       </MobileActionBar>
+      <EarlierOrderQuestion {...(isAutoAssignMode ? autoQuestion : manualQuestion)} />
     </div>
   );
 }

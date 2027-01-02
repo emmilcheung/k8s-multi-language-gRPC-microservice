@@ -41,6 +41,11 @@ public class VenueServiceClient {
         this.stub = stub;
     }
 
+    /** Connects to venue-service now if it was unreachable, see {@link TicketServiceClient#connectNow}. */
+    public void reconnect() {
+        TicketServiceClient.connectNow(stub.getChannel());
+    }
+
     // ── Plan metadata ────────────────────────────────────────────────────────
 
     /**
@@ -150,12 +155,13 @@ public class VenueServiceClient {
 
     /**
      * Releases a seat reservation — best-effort, never throws.
-     * Called when the DB transaction fails after a successful gRPC reservation.
+     * Called when the DB transaction fails after a successful gRPC reservation, and when
+     * a buyer gives a purchase up, whose release is tried again if not confirmed.
      *
      * @param reservationId the reservation to release
      * @param reason        human-readable reason (e.g. "COMPENSATION")
      */
-    public void releaseSeatReservation(UUID reservationId, String reason) {
+    public ReleaseResult releaseSeatReservation(UUID reservationId, String reason) {
         try {
             ReleaseSeatReservationRequest request = ReleaseSeatReservationRequest.newBuilder()
                     .setReservationId(reservationId.toString())
@@ -164,12 +170,22 @@ public class VenueServiceClient {
             stub.withDeadlineAfter(WRITE_DEADLINE_SECONDS, TimeUnit.SECONDS)
                     .releaseSeatReservation(request);
             log.info("Venue seat reservation released reservationId={}", reservationId);
+            return ReleaseResult.RELEASED;
         } catch (StatusRuntimeException e) {
+            if (e.getStatus().getCode() == Status.Code.NOT_FOUND) {
+                // Expected when an abandoned purchase took nothing here.
+                log.debug("No seat reservation to release reservationId={}", reservationId);
+                return ReleaseResult.NOTHING_HELD;
+            }
             log.warn("Venue releaseSeatReservation failed reservationId={} gRPC status={}",
                     reservationId, e.getStatus(), e);
+            Status.Code code = e.getStatus().getCode();
+            return code == Status.Code.UNAVAILABLE || code == Status.Code.DEADLINE_EXCEEDED
+                    ? ReleaseResult.UNREACHABLE : ReleaseResult.FAILED;
         } catch (Exception e) {
             log.warn("Venue releaseSeatReservation failed reservationId={}: {}",
                     reservationId, e.getMessage(), e);
+            return ReleaseResult.FAILED;
         }
     }
 
