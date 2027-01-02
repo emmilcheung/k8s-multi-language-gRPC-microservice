@@ -107,7 +107,7 @@ const pay = () => screen.queryByRole("button", { name: /pay now/i });
 
 it.each<[string, typeof cardsReply]>([
   ["refuses the lookup", "refused"],
-  ["is down", json({}, 502)],
+  ["cannot be read at all", json({}, 502)],
   ["never answers", hang],
   ["cannot be tied to the viewer", "anonymous"],
 ])("shows the order and a new card form when payment %s", async (_, reply) => {
