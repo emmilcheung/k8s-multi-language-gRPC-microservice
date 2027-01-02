@@ -222,6 +222,44 @@ type SeatReservationItem struct {
 
 // ── Repository interfaces ─────────────────────────────────────────────────────
 
+// PassRevocation is attendance-service's word that the unused passes of a
+// refunded order can no longer be used to enter.
+type PassRevocation struct {
+	OrderID      string
+	UsedQuantity int      // passes already used to enter
+	UsedSeatIDs  []string // the seats of those passes
+	UsedUnknown  bool     // a used pass cannot be tied to its seat
+}
+
+// ReturnOutcome says what a revocation did to the order's places.
+type ReturnOutcome string
+
+const (
+	// ReturnPending: no sold reservation for the order yet, or none at all.
+	ReturnPending ReturnOutcome = "pending"
+	// ReturnApplied: every place that was not used has been returned.
+	ReturnApplied ReturnOutcome = "returned"
+	// ReturnKeptUnknown: which places were used is unknown, so all stay sold.
+	ReturnKeptUnknown ReturnOutcome = "kept_unknown"
+	// ReturnKeptMismatch: the numbers do not fit the order, so all stay sold.
+	ReturnKeptMismatch ReturnOutcome = "kept_mismatch"
+)
+
+// ReturnedSeat is a returned seat, the reservation it was returned from and its
+// status in PostgreSQL now.
+type ReturnedSeat struct {
+	ID            string
+	ReservationID string
+	Status        SeatStatus
+}
+
+// SeatMirror copies the state of returned seats to the hot path. It runs while
+// those seats are locked in PostgreSQL, so their status cannot change under it.
+type SeatMirror func(ctx context.Context, planID string, seats []ReturnedSeat) error
+
+// ErrReturnDeferred: the revocation is stored but could not be applied yet.
+var ErrReturnDeferred = errors.New("revocation stored, return deferred")
+
 // VenueSectionRepository manages the seating layout template for a venue.
 type VenueSectionRepository interface {
 	Create(ctx context.Context, vs *VenueSection) error
@@ -340,8 +378,16 @@ type ReservationRepository interface {
 
 	// FinalizeReservation transitions RESERVED → SOLD and records the orderId.
 	// Idempotent: SOLD reservations return success.
-	// Returns ErrReservationConflict if RELEASED.
+	// Returns ErrReservationConflict if RELEASED, unless the order's places were
+	// returned after the sale, which counts as already done.
 	FinalizeReservation(ctx context.Context, reservationID, orderID string) error
+
+	// ReturnOrderPlaces stores the revocation, once per order, and returns the
+	// order's unused places if they are sold. mirror may be nil.
+	ReturnOrderPlaces(ctx context.Context, n PassRevocation, mirror SeatMirror) (ReturnOutcome, error)
+	// FinishOrderReturns applies stored revocations whose places are now sold and
+	// repeats the mirror write until settle has passed since the return.
+	FinishOrderReturns(ctx context.Context, settle time.Duration, mirror SeatMirror) error
 }
 
 // PlanOffer describes sellable sections without reading individual seats.

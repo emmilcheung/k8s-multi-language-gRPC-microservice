@@ -188,6 +188,13 @@ func main() {
 	defer resSweeperCancel()
 	go resSweeper.Start(resSweeperCtx)
 
+	// Finishes returning refunded orders' places after an early notice or a
+	// failed write.
+	returns := hold.NewReturnRecovery(reservationRepo, 30*time.Second, time.Minute, log)
+	returnsCtx, returnsCancel := context.WithCancel(context.Background())
+	defer returnsCancel()
+	go returns.Start(returnsCtx)
+
 	// Redis reconciler — re-seeds the seat state hash after a Redis restart.
 	// Only started when Redis is configured; no-op otherwise.
 	var reconcilerCancel context.CancelFunc

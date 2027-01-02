@@ -430,6 +430,7 @@ func checkSeatLimit(ctx context.Context, tx pgx.Tx, planID, userID string, seatI
 			FROM   seat_reservations r
 			JOIN   seat_reservation_items i ON i.reservation_id = r.id
 			WHERE  r.plan_id = $1 AND r.user_id = $2 AND r.status IN ('RESERVED', 'SOLD')
+			  AND  i.returned_at IS NULL
 		) AS buyer_seats
 		JOIN seats s ON s.id = buyer_seats.id
 		JOIN sections z ON z.id = s.section_id

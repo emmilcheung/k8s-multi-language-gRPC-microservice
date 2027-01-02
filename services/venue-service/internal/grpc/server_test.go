@@ -75,6 +75,14 @@ func (s *stubReservationRepo) FinalizeReservation(ctx context.Context, reservati
 	return nil
 }
 
+func (s *stubReservationRepo) ReturnOrderPlaces(context.Context, repository.PassRevocation, repository.SeatMirror) (repository.ReturnOutcome, error) {
+	return repository.ReturnPending, nil
+}
+
+func (s *stubReservationRepo) FinishOrderReturns(context.Context, time.Duration, repository.SeatMirror) error {
+	return nil
+}
+
 func (s *stubReservationRepo) CreateReservation(ctx context.Context, r *repository.SeatReservation) error {
 	if s.createReservationFn != nil {
 		return s.createReservationFn(ctx, r)

@@ -14,6 +14,7 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/acme/venue-service/internal/hold"
 	"github.com/acme/venue-service/internal/repository"
 	"github.com/redis/go-redis/v9"
 	"go.uber.org/zap"
@@ -85,7 +86,7 @@ func (r *Reconciler) Start(ctx context.Context) {
 
 // Run performs a single reconciliation pass over all active seating plans.
 // For each plan whose seats hash is absent from Redis the full seat state is
-// loaded from PostgreSQL and written back to Redis via a pipeline HSET.
+// loaded from PostgreSQL and written back to Redis by one script.
 func (r *Reconciler) Run(ctx context.Context) error {
 	plans, err := r.planRepo.ListActivePlans(ctx)
 	if err != nil {
@@ -104,6 +105,25 @@ func (r *Reconciler) Run(ctx context.Context) error {
 	}
 	return nil
 }
+
+// luaSeed writes the seat states read from PostgreSQL. A seat may have been
+// returned since it was read: then the state recorded by the return is written
+// instead, and only if nothing newer is there.
+//
+// KEYS[1]: seatsHash, KEYS[2..]: per seat, the return record of its holder
+// ARGV: pairs of (seatId, state)
+var luaSeed = redis.NewScript(`
+for i = 1, #ARGV / 2 do
+    local seatId = ARGV[i*2 - 1]
+    local after  = redis.call('HGET', KEYS[i+1], seatId)
+    if after then
+        redis.call('HSETNX', KEYS[1], seatId, after)
+    else
+        redis.call('HSET', KEYS[1], seatId, ARGV[i*2])
+    end
+end
+return 0
+`)
 
 // reconcilePlan checks whether the seats hash for planID exists in Redis.
 // If it does, the plan is skipped (hot path manages it). If it doesn't, the
@@ -126,7 +146,8 @@ func (r *Reconciler) reconcilePlan(ctx context.Context, planID string) error {
 		return fmt.Errorf("list sections for plan %s: %w", planID, err)
 	}
 
-	// Collect all seat fields for a single pipelined HSET.
+	// Collect all seat fields for a single seed script.
+	keys := []string{hashKey}
 	fieldVals := make([]interface{}, 0)
 	for _, sec := range sections {
 		seats, err := r.sectionRepo.FindSeatsBySection(ctx, sec.ID)
@@ -134,6 +155,8 @@ func (r *Reconciler) reconcilePlan(ctx context.Context, planID string) error {
 			return fmt.Errorf("find seats for section %s: %w", sec.ID, err)
 		}
 		for _, seat := range seats {
+			// HeldBy is the reservation id of a reserved or sold seat.
+			keys = append(keys, hold.ReturnRecordKey(planID, seat.HeldBy))
 			fieldVals = append(fieldVals, seat.ID, seatStateByte(seat.Status))
 		}
 	}
@@ -143,11 +166,8 @@ func (r *Reconciler) reconcilePlan(ctx context.Context, planID string) error {
 		return nil
 	}
 
-	// Write all fields in a single pipeline round-trip.
-	pipe := r.redis.Pipeline()
-	pipe.HSet(ctx, hashKey, fieldVals...)
-	if _, err := pipe.Exec(ctx); err != nil {
-		return fmt.Errorf("HSET pipeline for plan %s: %w", planID, err)
+	if err := luaSeed.Run(ctx, r.redis, keys, fieldVals...).Err(); err != nil {
+		return fmt.Errorf("seed seats of plan %s: %w", planID, err)
 	}
 
 	seatCount := len(fieldVals) / 2

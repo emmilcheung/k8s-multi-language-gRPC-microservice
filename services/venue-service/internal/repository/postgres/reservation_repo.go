@@ -185,6 +185,10 @@ func (r *ReservationRepo) FinalizeReservation(ctx context.Context, reservationID
 	case repository.ReservationStatusSold:
 		return repository.ErrReservationAlreadyDone
 	case repository.ReservationStatusReleased, repository.ReservationStatusExpired:
+		// Only a return releases a reservation that carries an order id.
+		if res.Status == repository.ReservationStatusReleased && res.OrderID == orderID && orderID != "" {
+			return repository.ErrReservationAlreadyDone
+		}
 		return repository.ErrReservationConflict
 	}
 
@@ -204,6 +208,15 @@ func (r *ReservationRepo) FinalizeReservation(ctx context.Context, reservationID
 		return err
 	}
 	if tag.RowsAffected() == 0 {
+		// Sold and returned while this call was on its way.
+		var returned bool
+		if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM seat_reservations
+			WHERE id = $1 AND status = 'RELEASED' AND order_id = $2)`, reservationID, orderID).Scan(&returned); err != nil {
+			return err
+		}
+		if returned {
+			return repository.ErrReservationAlreadyDone
+		}
 		return currentStateErr(ctx, tx, reservationID, repository.ReservationStatusSold)
 	}
 
@@ -374,7 +387,7 @@ func checkStandingLimit(ctx context.Context, tx pgx.Tx, res *repository.SeatRese
 		JOIN seat_reservation_items i ON i.reservation_id = r.id
 		JOIN sections z ON z.id = i.section_id
 		WHERE r.ticket_id = $1 AND r.user_id = $2
-		  AND r.status IN ('RESERVED', 'SOLD') AND z.type = 'ga'`,
+		  AND r.status IN ('RESERVED', 'SOLD') AND z.type = 'ga' AND i.returned_at IS NULL`,
 		res.TicketID, res.UserID).Scan(&taken)
 	if err != nil {
 		return err

@@ -15,7 +15,7 @@
 | **Test tooling** | `testify` + `testcontainers-go` |
 | **Database** | PostgreSQL (dedicated `venue_db` — NOT shared with other services) |
 | **Cache** | Redis (shared cluster, cluster-safe keys with hash tags) |
-| **Messaging** | Kafka consumer (`orders.order.cancelled`, `orders.order.completed`) |
+| **Messaging** | Kafka consumer (`orders.order.cancelled`, `orders.order.completed`, `attendance.order.passes_revoked`) |
 | **gRPC** | Server — exposes `VenueService` (proto: `/proto/venue/v1/`) |
 | **HTTP port** | 3003 |
 | **gRPC port** | 50052 |
@@ -92,13 +92,36 @@ See [`docs/plan/venue-seating-plan-design.md`](../../docs/plan/venue-seating-pla
 
 ## Kafka — Consumer Rules
 
-- Consumed topics: `orders.order.cancelled`, `orders.order.completed`.
-- Only events carrying a non-empty `reservationId` are processed; GA-only orders are skipped.
-- A record that can never be processed is dead-lettered without retries: it does not decode, names neither id, has an `orderId` or `reservationId` that is not a UUID, completes an order without an `orderId`, or targets a reservation already in a final state.
+- Consumed topics: `orders.order.cancelled`, `orders.order.completed`, `attendance.order.passes_revoked` (see [Returns](#returns-of-refunded-orders)).
+- Order events are processed only if they carry a non-empty `reservationId`; GA-only orders are skipped.
+- A record that can never be processed is dead-lettered without retries: it does not decode, names neither id, has an `orderId` or `reservationId` that is not a UUID, completes an order without an `orderId`, or targets a reservation already in a final state. A revocation is also unprocessable if its `type` is not the topic name or one of its four `data` fields is missing or malformed.
 - Values that fail validation are not logged; dead-letter logs carry topic, partition and offset, never the key.
 - Manual commit: only commit after successful processing or after `<topic>.dlq` has accepted the record.
 - If the `.dlq` rejects a record, its partition is paused and the record is tried again; see [§04](../../docs/04-asynchronous-messaging.md#consumer-rules).
 - Consumer group ID: `venue-service`.
+
+### Returns of refunded orders
+
+attendance-service publishes `attendance.order.passes_revoked` once it has voided a
+refunded order's passes: `orderId`, `usedQuantity`, `usedSeatIds`, `usedUnknown`.
+venue-service does not consume `orders.order.refunded`: places may be sold again only
+after the old passes are refused.
+
+- The revocation is stored in `order_returns` before any seat changes. The first one per order wins.
+- Seats not in `usedSeatIds` go back to `AVAILABLE`, or to `BLOCKED` if the organizer asked to close them while they were sold (`seats.close_requested_for`). Their items get `returned_at` and no longer count toward the buyer limit. The reservation becomes `RELEASED` once every item is returned.
+- Nothing is returned (`outcome` = `kept_unknown` or `kept_mismatch`) if `usedUnknown` is true, `usedQuantity` differs from the number of `usedSeatIds`, or a listed seat is not in the order. Those places stay sold until someone corrects them by hand.
+- A notice received before a matching sale is stored as pending (`applied_at` is null). `hold.ReturnRecovery` checks every 30 s for a matching sold reservation. A duplicate notice can apply the pending return sooner.
+- With Redis configured, recovery repeats a return's cache write until a successful pass at least one minute after the DB return.
+- Each such pass also records in Redis which reservation gave each seat back (kept 24 h). The finalize "sold" write and the reconciler's seed check that record in the script that writes, so one that was prepared before the return and arrives after it leaves the seat free. A missing seats hash therefore does not hold a return back.
+- An order with no seated reservation here leaves a pending row and changes nothing.
+
+Limits and assumptions:
+
+- **Assumed of order-service:** one order never gets both a refund notice and a cancellation. A refund is recorded only on a `COMPLETE` order, `COMPLETE` is written only after venue-service accepted the finalize, and no cancel path changes a terminal order (`@Version` settles the race between cancel and completion). If a cancellation could follow, then one arriving between an early notice and the sale would release every place, used ones too, for resale.
+- The return holds seat-row locks while it writes Redis. The code sets a 2 s context deadline, but the Redis client as configured does not apply it to a socket read or write, so the client's own timeouts and retries decide how long the locks are held. A 2.7 s write pause held them for 2.8 s.
+- While old and new pods run together: an old pod counts the returned places of a partly returned order in the per-buyer limit; a close of a sold seat served by an old pod is not remembered, so a refund puts the seat back on sale; and an old pod's "sold" write or seed does not check the return record.
+- Open seat maps do not show a returned seat live when Redis is not configured or the publish failed. Reloading does. (Seats freed by a cancelled order are not pushed to open maps either.)
+- A revocation without the CloudEvents `id`, `source`, `time` or `specversion` is still handled when its `type` and `data` are valid. The two order topics do not require them either.
 
 ---
 
@@ -110,6 +133,17 @@ See [`docs/plan/venue-seating-plan-design.md`](../../docs/plan/venue-seating-pla
 - UUID primary keys everywhere.
 - Optimistic concurrency on `seating_plans` via `version` column.
 - Named columns in all queries — `SELECT *` is forbidden.
+
+### Migration 014 (`order_returns`) — rollback
+
+Pods on the previous release keep working beside the new columns and table, and they
+start on a database at version 14: the runner logs that the database is newer than
+the binary and leaves it as it is. Leave the schema at 14 when rolling back. A release
+from before that runner check cannot start there. The down migration drops the stored
+revocations and return marks.
+
+Old pods do not read `attendance.order.passes_revoked`. Records published while no new
+pod runs are read later only if the topic still holds them.
 
 ### Migration 006 (`idx_seats_held_by_plan`) — deploy and recovery
 
@@ -141,6 +175,7 @@ venue:{planId}:seats                     → HASH   seatId → stateByte
 venue:{planId}:hold:{seatId}            → STRING hold metadata (TTL = holdTtlSec)
 venue:{planId}:user-holds:{userId}      → SET    seatIds held by user (TTL)
 venue:{planId}:changes                  → PUBSUB channel for SSE
+venue:{planId}:returned:{reservationId}  → HASH   seatId → stateByte after its return (TTL 24 h)
 ```
 
 This ensures all keys for a plan land on the same Redis Cluster slot.
