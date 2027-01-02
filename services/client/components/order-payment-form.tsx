@@ -14,6 +14,7 @@ import type { SavedPaymentMethod } from "@/lib/types";
 interface CardElement {
   mount(container: HTMLElement | string): void;
   unmount(): void;
+  destroy?(): void;
   on?: (event: "change", handler: (event: { error?: { message?: string }; complete: boolean }) => void) => void;
   off?: (event: "change", handler: (event: { error?: { message?: string }; complete: boolean }) => void) => void;
 }
@@ -113,7 +114,6 @@ export function OrderPaymentForm({
   const [cardElementNode, setCardElementNode] = useState<HTMLDivElement | null>(null);
   const stripeInstanceRef = useRef<StripeInstance | null>(null);
   const cardElementInstanceRef = useRef<CardElement | null>(null);
-  const stripeMountedRef = useRef(false);
 
   const router = useRouter();
   const isTimeRunningOut = secondsRemaining !== null && secondsRemaining < 60;
@@ -169,9 +169,9 @@ export function OrderPaymentForm({
   }, [needsStripe]);
 
   // Mount the card element only after both the Stripe constructor and the DOM node are ready.
+  // The node comes and goes with the new card form, and the element with it.
   useEffect(() => {
-    if (!needsStripe) return;
-    if (stripeMountedRef.current || !stripeScriptReady || !cardElementNode) return;
+    if (!stripeScriptReady || !cardElementNode) return;
 
     if (!validPublishableKey || !publishableKey) {
       // eslint-disable-next-line react-hooks/set-state-in-effect
@@ -183,7 +183,7 @@ export function OrderPaymentForm({
     }
 
     const stripeWindow = window as unknown as { Stripe?: StripeConstructor };
-    const stripe = stripeWindow.Stripe?.(publishableKey);
+    const stripe = stripeInstanceRef.current ?? stripeWindow.Stripe?.(publishableKey);
     if (!stripe) {
       setPaymentError("Failed to initialize Stripe. Please try again.");
       setStripeReady(false);
@@ -219,29 +219,22 @@ export function OrderPaymentForm({
       cardElement.on?.("change", handleCardChange);
       cardElement.mount(cardElementNode);
       cardElementInstanceRef.current = cardElement;
-      stripeMountedRef.current = true;
       setPaymentError(null);
       setStripeReady(true);
 
       return () => {
         cardElement.off?.("change", handleCardChange);
+        cardElement.unmount();
+        cardElement.destroy?.();
+        cardElementInstanceRef.current = null;
+        setStripeReady(false);
+        setIsCardComplete(false);
       };
     } catch {
       setPaymentError("Failed to initialize Stripe. Please try again.");
       setStripeReady(false);
     }
-  }, [cardElementNode, publishableKey, stripeScriptReady, validPublishableKey, needsStripe]);
-
-  useEffect(() => {
-    return () => {
-      if (cardElementInstanceRef.current) {
-        cardElementInstanceRef.current.unmount();
-      }
-      cardElementInstanceRef.current = null;
-      stripeInstanceRef.current = null;
-      stripeMountedRef.current = false;
-    };
-  }, []);
+  }, [cardElementNode, publishableKey, stripeScriptReady, validPublishableKey]);
 
   // Calculate remaining time on mount and update every second
   useEffect(() => {
@@ -530,7 +523,7 @@ export function OrderPaymentForm({
 
         {savedCardsUnavailable && (
           <p role="status" className="text-sm text-warn">
-            Your saved cards couldn’t be loaded, but you can pay with a new card.
+            Your saved cards couldn’t be loaded. You can enter a new card instead.
           </p>
         )}
 
@@ -626,7 +619,7 @@ export function OrderPaymentForm({
             <div className="relative">
               <div
                 id="card-element"
-                ref={(node) => setCardElementNode(node)}
+                ref={setCardElementNode}
                 className="border border-line rounded px-4 py-3 bg-subtle focus-within:bg-card focus-within:border-accent transition-colors min-h-12"
               />
               {!stripeReady && (

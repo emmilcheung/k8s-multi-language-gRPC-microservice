@@ -3,9 +3,10 @@
  * faked, and it answers as the production Router does: a failing subgraph shows
  * up as "Subgraph errors redacted", with no code to tell one failure from another.
  */
-import { cleanup, render, screen } from "@testing-library/react";
-import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import OrderDetailPage from "@/app/orders/[orderId]/page";
+import { OrderPaymentForm } from "@/components/order-payment-form";
 
 const session = vi.hoisted(() => ({ token: "token" as string | undefined }));
 vi.mock("next/headers", () => ({
@@ -48,6 +49,21 @@ let restReply: Reply;
 
 const unexpected: Reply = async () => { throw new Error("the page was not expected to ask"); };
 
+/** Answers after `ms`, unless the page stops waiting first. */
+const after = (ms: number, reply: Reply): Reply => signal => new Promise((resolve, reject) => {
+  const timer = setTimeout(() => reply(signal).then(resolve, reject), ms);
+  signal?.addEventListener("abort", () => {
+    clearTimeout(timer);
+    reject(signal.reason);
+  });
+});
+/** Answers each request in turn with the next reply, then keeps to the last. */
+const inTurn = (...replies: Reply[]): Reply => {
+  let asked = 0;
+  return signal => replies[Math.min(asked++, replies.length - 1)](signal);
+};
+const foundOrder = json({ data: { order: { __typename: "Order", ...ORDER } } });
+
 /** One GraphQL request, whether or not it asks for the saved cards along with the order. */
 async function graphql(body: { operationName?: string; variables?: { withCards?: boolean } }, signal?: AbortSignal) {
   const wantsOrder = body.operationName === "OrderPage";
@@ -72,6 +88,12 @@ beforeEach(() => {
   cardsReply = "ok";
   restReply = unexpected;
   vi.spyOn(console, "error").mockImplementation(() => {});
+  // The client's own per-request limit has to run on the faked clock too.
+  vi.spyOn(AbortSignal, "timeout").mockImplementation(ms => {
+    const control = new AbortController();
+    setTimeout(() => control.abort(new DOMException("The operation timed out.", "TimeoutError")), ms);
+    return control.signal;
+  });
   vi.stubGlobal("fetch", vi.fn(async (url: RequestInfo | URL, init?: RequestInit) => {
     const signal = init?.signal ?? undefined;
     if (String(url).endsWith("/graphql")) return graphql(JSON.parse(String(init?.body)), signal);
@@ -81,6 +103,7 @@ beforeEach(() => {
 });
 afterEach(() => {
   cleanup();
+  delete (window as Window & { Stripe?: unknown }).Stripe;
   vi.useRealTimers();
   vi.unstubAllGlobals();
   vi.restoreAllMocks();
@@ -102,7 +125,7 @@ async function visit(orderId = ID) {
   return { waited };
 }
 
-const NOTICE = /saved cards couldn’t be loaded/i;
+const NOTICE = "Your saved cards couldn’t be loaded. You can enter a new card instead.";
 const pay = () => screen.queryByRole("button", { name: /pay now/i });
 
 it.each<[string, typeof cardsReply]>([
@@ -183,4 +206,109 @@ it("does not hold the page more than a second for the saved cards", async () => 
   const { waited } = await visit();
   expect(waited).toBeLessThanOrEqual(1_000);
   expect(pay()).toBeInTheDocument();
+});
+
+const retryNotice = () => screen.queryByRole("heading", { name: /couldn’t load this order/i });
+
+it.each<[string, Reply]>([
+  ["never answers", hang],
+  ["keeps failing in transit", json({}, 502)],
+  ["fails just before the limit", after(9_000, failedOrder)],
+])("stops waiting after ten seconds when the order read %s", async (_, reply) => {
+  orderReply = reply;
+  restReply = hang;
+  cardsReply = hang;
+  const { waited } = await visit();
+  expect(waited).toBeLessThanOrEqual(10_000);
+  expect(retryNotice()).toBeInTheDocument();
+});
+
+it.each<[string, Reply]>([
+  ["takes nine seconds", after(9_000, foundOrder)],
+  ["is answered only when asked again", inTurn(hang, after(1_000, foundOrder))],
+  ["fails once in transit", inTurn(json({}, 502), foundOrder)],
+])("opens the order when its read %s", async (_, reply) => {
+  orderReply = reply;
+  restReply = json(ORDER);
+  const { waited } = await visit();
+  expect(waited).toBeLessThanOrEqual(10_000);
+  expect(screen.getByText("Harbour Lights")).toBeInTheDocument();
+  expect(retryNotice()).not.toBeInTheDocument();
+});
+
+it.each<[string, Reply]>([
+  ["never answers", hang],
+  ["fails late", after(9_000, failedOrder)],
+])("still says not found for a missing order when its read %s", async (_, reply) => {
+  orderReply = reply;
+  restReply = json({ error: { code: "X", message: "X" } }, 404);
+  await expect(visit()).rejects.toThrow("NEXT_NOT_FOUND");
+});
+
+describe("the card field when the new card form comes back", () => {
+  const originalKey = process.env.NEXT_PUBLIC_STRIPE_PUBLISHABLE_KEY;
+  const saved = [{ id: "pm-1", brand: "visa", label: "Visa ending 4242", isDefault: true }];
+  const props = { orderId: "ord-1", amount: "$25.50", expiresAt: "2099-12-31T23:59:59.000Z" };
+  let completeCard: () => void;
+
+  beforeEach(() => {
+    process.env.NEXT_PUBLIC_STRIPE_PUBLISHABLE_KEY = "pk_test_mock";
+    Object.defineProperty(window, "Stripe", {
+      configurable: true,
+      writable: true,
+      value: () => ({
+        elements: () => ({
+          create: () => {
+            const field = document.createElement("input");
+            field.setAttribute("aria-label", "Card number");
+            return {
+              mount: (container: HTMLElement) => container.append(field),
+              unmount: () => field.remove(),
+              on: (_: string, handler: (event: { complete: boolean }) => void) => {
+                completeCard = () => act(() => handler({ complete: true }));
+              },
+            };
+          },
+        }),
+        createPaymentMethod: vi.fn(),
+      }),
+    });
+  });
+
+  afterEach(() => {
+    if (originalKey === undefined) delete process.env.NEXT_PUBLIC_STRIPE_PUBLISHABLE_KEY;
+    else process.env.NEXT_PUBLIC_STRIPE_PUBLISHABLE_KEY = originalKey;
+  });
+
+  const click = (name: RegExp) => fireEvent.click(screen.getByRole("button", { name }));
+  const payNow = () => screen.getByRole("button", { name: /pay now/i });
+
+  async function enterCardThenGoBackToSaved() {
+    click(/use a new card instead/i);
+    await screen.findByLabelText("Card number");
+    completeCard();
+    expect(payNow()).toBeEnabled();
+    click(/use saved card/i);
+  }
+
+  async function expectEmptyUsableField() {
+    expect(await screen.findByLabelText("Card number")).toBeInTheDocument();
+    expect(payNow()).toBeDisabled();
+    completeCard();
+    expect(payNow()).toBeEnabled();
+  }
+
+  it("works when the buyer chooses a new card again", async () => {
+    render(<OrderPaymentForm {...props} savedPaymentMethods={saved} />);
+    await enterCardThenGoBackToSaved();
+    click(/use a new card instead/i);
+    await expectEmptyUsableField();
+  });
+
+  it("works when a refresh comes without the saved cards", async () => {
+    const { rerender } = render(<OrderPaymentForm {...props} savedPaymentMethods={saved} />);
+    await enterCardThenGoBackToSaved();
+    rerender(<OrderPaymentForm {...props} savedPaymentMethods={[]} savedCardsUnavailable />);
+    await expectEmptyUsableField();
+  });
 });

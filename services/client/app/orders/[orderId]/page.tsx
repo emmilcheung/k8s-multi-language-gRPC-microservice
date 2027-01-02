@@ -42,8 +42,13 @@ export async function generateMetadata({ params }: Props) {
   return { title: `Order ${orderId.slice(0, 8)} — Ticketing` };
 }
 
-async function getOrder(orderId: string, cookie: string): Promise<Order | null> {
-  const data = await executeQuery(OrderPageDocument, { id: orderId, withCards: false }, { cookie });
+async function getOrder(orderId: string, cookie: string, signal: AbortSignal): Promise<Order | null> {
+  // One attempt may use the whole wait, so that a slow answer is not cut off.
+  const data = await executeQuery(
+    OrderPageDocument,
+    { id: orderId, withCards: false },
+    { cookie, signal, timeoutMs: ORDER_WAIT_MS }
+  );
   const raw = data.order;
   return raw
     ? {
@@ -100,21 +105,73 @@ async function getSavedCards(cookie: string): Promise<SavedPaymentMethod[] | nul
 const UUID = /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
 
 /**
- * Whether a failed order read means this viewer has no such order. GraphQL cannot
- * tell: order-service reports a missing or foreign order as an internal error, and
- * the Router redacts subgraph errors. The REST read of the same order answers with
- * a status. Anything it cannot settle counts as a failure, not as "not found".
+ * Whether the order service says this viewer has no such order. GraphQL cannot
+ * tell: a missing or foreign order comes back as an internal error, and the Router
+ * redacts subgraph errors. The REST read of the same order answers with a status.
  */
-async function hasNoSuchOrder(orderId: string, error: unknown): Promise<boolean> {
-  // A refused sign-in, and an address that cannot name an order, stay "not found".
-  if (error instanceof ApiError && (error.status === 401 || error.status === 403)) return true;
+async function saysNoSuchOrder(orderId: string, signal: AbortSignal): Promise<boolean> {
+  // An address that cannot name an order.
   if (!UUID.test(orderId)) return true;
   try {
-    await withTimeLimit(3_000, (signal) => serverApi(`/api/orders/${orderId}`, { signal }));
+    await serverApi(`/api/orders/${orderId}`, { signal });
     return false;
-  } catch (lookup) {
-    return lookup instanceof ApiError && [401, 403, 404].includes(lookup.status);
+  } catch (error) {
+    return error instanceof ApiError && [401, 403, 404].includes(error.status);
   }
+}
+
+/**
+ * The longest a buyer waits for an order that cannot be read. The read, its
+ * retries and the status check share this one limit.
+ */
+const ORDER_WAIT_MS = 10_000;
+
+/**
+ * After this much silence the order is asked for a second time, in case the first
+ * request was lost, and its status is checked alongside. Waiting for the read to
+ * fail before checking would leave the check no time.
+ */
+const ASK_AGAIN_MS = 5_000;
+
+/** Null when this viewer has no such order. Rejects when the order cannot be read. */
+function readOrder(orderId: string, cookie: string): Promise<Order | null> {
+  return withTimeLimit(ORDER_WAIT_MS, async (deadline) => {
+    const settled = new AbortController();
+    const signal = AbortSignal.any([deadline, settled.signal]);
+    let lookup: Promise<boolean> | undefined;
+    const missing = () => (lookup ??= saysNoSuchOrder(orderId, signal));
+    let askAgain: ReturnType<typeof setTimeout> | undefined;
+    try {
+      return await new Promise<Order | null>((resolve, reject) => {
+        let reading = 0;
+        const read = () => {
+          reading += 1;
+          getOrder(orderId, cookie, signal).then(resolve, async (error) => {
+            reading -= 1;
+            // A refused sign-in stays "not found".
+            if (error instanceof ApiError && (error.status === 401 || error.status === 403)) {
+              resolve(null);
+              return;
+            }
+            if (reading > 0) return;
+            clearTimeout(askAgain);
+            if (await missing()) resolve(null);
+            else reject(error);
+          });
+        };
+        read();
+        askAgain = setTimeout(() => {
+          read();
+          void missing().then((gone) => {
+            if (gone) resolve(null);
+          });
+        }, ASK_AGAIN_MS);
+      });
+    } finally {
+      clearTimeout(askAgain);
+      settled.abort();
+    }
+  });
 }
 
 // Steps for the stepper (linear happy path — cancelled shown differently)
@@ -145,9 +202,8 @@ export default async function OrderDetailPage({ params }: Props) {
   const savedCards = getSavedCards(cookieHeader);
   let order: Order | null;
   try {
-    order = await getOrder(orderId, cookieHeader);
-  } catch (error) {
-    if (await hasNoSuchOrder(orderId, error)) notFound();
+    order = await readOrder(orderId, cookieHeader);
+  } catch {
     return (
       <PassNotice
         title="We couldn’t load this order"
