@@ -7,7 +7,9 @@ import Link from "next/link";
 import { executeQuery } from "@/lib/graphql/execute";
 import { OrderPageDocument, SavedCardsDocument } from "@/lib/graphql/generated";
 import { ApiError } from "@/lib/api-error";
-import { serverApi } from "@/lib/api";
+import { base } from "@/lib/server-utils";
+import { traceHeaders } from "@/lib/tracing";
+import { organizerAccountHeaders } from "@/lib/organizer-account";
 import { withTimeLimit } from "@/lib/time-limit";
 import type { Order, SavedPaymentMethod } from "@/lib/types";
 import { STATUS_LABEL, STATUS_BADGE, coerceOrderStatus } from "@/lib/order-status";
@@ -107,16 +109,25 @@ const UUID = /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
 /**
  * Whether the order service says this viewer has no such order. GraphQL cannot
  * tell: a missing or foreign order comes back as an internal error, and the Router
- * redacts subgraph errors. The REST read of the same order answers with a status.
+ * redacts subgraph errors. The REST read of the same order answers with a status,
+ * and only that status is used.
+ *
+ * One request, without serverApi: its retries go on after the signal has stopped
+ * them, waiting as long as the server asks, though the page has answered by then.
  */
-async function saysNoSuchOrder(orderId: string, signal: AbortSignal): Promise<boolean> {
+async function saysNoSuchOrder(orderId: string, cookie: string, signal: AbortSignal): Promise<boolean> {
   // An address that cannot name an order.
   if (!UUID.test(orderId)) return true;
   try {
-    await serverApi(`/api/orders/${orderId}`, { signal });
+    const response = await fetch(`${base()}/api/orders/${orderId}`, {
+      cache: "no-store",
+      headers: { ...traceHeaders(), ...(await organizerAccountHeaders()), Cookie: cookie },
+      signal,
+    });
+    await response.body?.cancel();
+    return [401, 403, 404].includes(response.status);
+  } catch {
     return false;
-  } catch (error) {
-    return error instanceof ApiError && [401, 403, 404].includes(error.status);
   }
 }
 
@@ -126,50 +137,18 @@ async function saysNoSuchOrder(orderId: string, signal: AbortSignal): Promise<bo
  */
 const ORDER_WAIT_MS = 10_000;
 
-/**
- * After this much silence the order is asked for a second time, in case the first
- * request was lost, and its status is checked alongside. Waiting for the read to
- * fail before checking would leave the check no time.
- */
-const ASK_AGAIN_MS = 5_000;
-
 /** Null when this viewer has no such order. Rejects when the order cannot be read. */
 function readOrder(orderId: string, cookie: string): Promise<Order | null> {
-  return withTimeLimit(ORDER_WAIT_MS, async (deadline) => {
-    const settled = new AbortController();
-    const signal = AbortSignal.any([deadline, settled.signal]);
-    let lookup: Promise<boolean> | undefined;
-    const missing = () => (lookup ??= saysNoSuchOrder(orderId, signal));
-    let askAgain: ReturnType<typeof setTimeout> | undefined;
+  return withTimeLimit(ORDER_WAIT_MS, async (signal) => {
     try {
-      return await new Promise<Order | null>((resolve, reject) => {
-        let reading = 0;
-        const read = () => {
-          reading += 1;
-          getOrder(orderId, cookie, signal).then(resolve, async (error) => {
-            reading -= 1;
-            // A refused sign-in stays "not found".
-            if (error instanceof ApiError && (error.status === 401 || error.status === 403)) {
-              resolve(null);
-              return;
-            }
-            if (reading > 0) return;
-            clearTimeout(askAgain);
-            if (await missing()) resolve(null);
-            else reject(error);
-          });
-        };
-        read();
-        askAgain = setTimeout(() => {
-          read();
-          void missing().then((gone) => {
-            if (gone) resolve(null);
-          });
-        }, ASK_AGAIN_MS);
-      });
-    } finally {
-      clearTimeout(askAgain);
-      settled.abort();
+      return await getOrder(orderId, cookie, signal);
+    } catch (error) {
+      // A refused sign-in stays "not found".
+      if (error instanceof ApiError && (error.status === 401 || error.status === 403)) return null;
+      // The status is only asked for once the read has failed, so that it cannot
+      // overrule a read that is still going to answer.
+      if (!signal.aborted && (await saysNoSuchOrder(orderId, cookie, signal))) return null;
+      throw error;
     }
   });
 }

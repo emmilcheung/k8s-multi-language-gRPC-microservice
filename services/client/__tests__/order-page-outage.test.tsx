@@ -225,7 +225,6 @@ it.each<[string, Reply]>([
 
 it.each<[string, Reply]>([
   ["takes nine seconds", after(9_000, foundOrder)],
-  ["is answered only when asked again", inTurn(hang, after(1_000, foundOrder))],
   ["fails once in transit", inTurn(json({}, 502), foundOrder)],
 ])("opens the order when its read %s", async (_, reply) => {
   orderReply = reply;
@@ -236,13 +235,48 @@ it.each<[string, Reply]>([
   expect(retryNotice()).not.toBeInTheDocument();
 });
 
-it.each<[string, Reply]>([
-  ["never answers", hang],
-  ["fails late", after(9_000, failedOrder)],
-])("still says not found for a missing order when its read %s", async (_, reply) => {
-  orderReply = reply;
+it("still says not found for a missing order when its read fails late", async () => {
+  orderReply = after(9_000, failedOrder);
   restReply = json({ error: { code: "X", message: "X" } }, 404);
   await expect(visit()).rejects.toThrow("NEXT_NOT_FOUND");
+});
+
+it("offers another try for a missing order whose read stays silent", async () => {
+  orderReply = hang;
+  restReply = json({ error: { code: "X", message: "X" } }, 404);
+  await visit();
+  expect(retryNotice()).toBeInTheDocument();
+});
+
+// The sign-in runs out while the read is open: anything asked from then on is refused.
+it.each<[string, Reply]>([
+  ["is refused", json({ message: "Unauthorized" }, 401)],
+  ["finds no order", json({ data: { order: null } })],
+])("opens a slow order although a later request %s", async (_, later) => {
+  orderReply = inTurn(after(8_000, foundOrder), later);
+  restReply = later;
+  await visit();
+  expect(screen.getByText("Harbour Lights")).toBeInTheDocument();
+});
+
+/** The addresses asked for, leaving out the saved cards. */
+const asked = () =>
+  vi.mocked(fetch).mock.calls
+    .filter(([, init]) => !String(init?.body).includes("SavedCards"))
+    .map(([url]) => String(url).replace(/^.*(\/graphql|\/api\/).*$/, "$1"));
+
+it("asks once for an order that answers slowly, and nothing else", async () => {
+  orderReply = after(8_000, foundOrder);
+  await visit();
+  expect(asked()).toEqual(["/graphql"]);
+});
+
+it.each([429, 500])("checks the status once when that check answers %s", async (status) => {
+  orderReply = failedOrder;
+  restReply = json({}, status);
+  await visit();
+  expect(asked()).toEqual(["/graphql", "/api/"]);
+  expect(retryNotice()).toBeInTheDocument();
 });
 
 describe("the card field when the new card form comes back", () => {
