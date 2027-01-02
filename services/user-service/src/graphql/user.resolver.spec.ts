@@ -6,6 +6,11 @@ import {
   UserProfileResolver,
 } from "./user.resolver";
 import { UserLoader } from "./users.loader";
+import { UserIdSignatureValidator } from "../common/security/user-id-signature.validator";
+
+// With no key every signature is accepted; entity-signature.spec.ts uses one.
+const unchecked = new UserIdSignatureValidator("");
+const logger = { error: vi.fn() } as any;
 
 describe("UserResolver", () => {
   let resolver: UserResolver;
@@ -20,16 +25,21 @@ describe("UserResolver", () => {
   } as unknown as UserLoader;
 
   beforeEach(() => {
-    resolver = new UserResolver(mockUserSettingsService as any, mockUserLoader);
+    resolver = new UserResolver(
+      mockUserSettingsService as any,
+      mockUserLoader,
+      unchecked,
+      logger,
+    );
     vi.clearAllMocks();
   });
 
   describe("resolveReference", () => {
     it("returns user stub with id for federation", async () => {
-      const result = await resolver.resolveReference({
-        __typename: "User",
-        id: "user-123",
-      });
+      const result = await resolver.resolveReference(
+        { __typename: "User", id: "user-123" },
+        { req: { headers: {} } } as any,
+      );
       expect(result).toEqual({ id: "user-123" });
     });
   });
@@ -104,6 +114,38 @@ describe("UserResolver", () => {
   });
 });
 
+// Every path to these fields is checked earlier, so only a direct call can
+// show that each field checks too.
+describe("field resolvers with an unsigned user id", () => {
+  const service = {
+    getProfile: vi.fn(),
+    getPreferences: vi.fn(),
+    getBillingAddress: vi.fn(),
+  };
+  const signed = new UserIdSignatureValidator("k".repeat(32));
+  const users = new UserResolver(
+    service as any,
+    {} as UserLoader,
+    signed,
+    logger,
+  );
+  const profiles = new UserProfileResolver(service as any, signed, logger);
+  const user = { id: "u-1" };
+  const ctx = { req: { headers: { "x-user-id": "u-1" } } } as any;
+
+  it.each([
+    ["User.profile", () => users.profile(user, ctx)],
+    ["User.preferences", () => users.preferences(user, ctx)],
+    ["User.billingAddress", () => users.billingAddress(user, ctx)],
+    ["UserProfile.billingAddress", () => profiles.billingAddress(ctx)],
+  ])("%s refuses it", async (_field, resolve) => {
+    await expect(resolve()).rejects.toThrow("Invalid user identity signature");
+    for (const fn of Object.values(service)) {
+      expect(fn).not.toHaveBeenCalled();
+    }
+  });
+});
+
 describe("UserSettingsMutationResolver", () => {
   const mockService = {
     updateProfile: vi.fn(),
@@ -167,7 +209,7 @@ describe("UserProfileResolver", () => {
   let resolver: UserProfileResolver;
 
   beforeEach(() => {
-    resolver = new UserProfileResolver(mockService as any);
+    resolver = new UserProfileResolver(mockService as any, unchecked, logger);
     vi.clearAllMocks();
   });
 

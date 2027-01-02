@@ -8,6 +8,19 @@ import { GqlExecutionContext } from "@nestjs/graphql";
 import type { Request } from "express";
 import { UserIdSignatureValidator } from "../../common/security/user-id-signature.validator";
 
+// Shared with the resolvers Nest runs no guard for.
+export function assertUserIdSignature(
+  signatureValidator: UserIdSignatureValidator,
+  headers: Request["headers"],
+): void {
+  const userId = headers["x-user-id"] as string | undefined;
+  const sig = headers["x-user-id-sig"] as string | undefined;
+
+  if (userId && !signatureValidator.isValidSignature(userId, sig)) {
+    throw new UnauthorizedException("Invalid user identity signature");
+  }
+}
+
 @Injectable()
 export class UserIdSigGuard implements CanActivate {
   constructor(private readonly signatureValidator: UserIdSignatureValidator) {}
@@ -23,17 +36,7 @@ export class UserIdSigGuard implements CanActivate {
       return true;
     }
 
-    const userId = req.headers["x-user-id"] as string | undefined;
-
-    const sig = req.headers["x-user-id-sig"] as string | undefined;
-
-    if (!userId) {
-      return true;
-    }
-
-    if (!this.signatureValidator.isValidSignature(userId, sig)) {
-      throw new UnauthorizedException("Invalid user identity signature");
-    }
+    assertUserIdSignature(this.signatureValidator, req.headers);
 
     return true;
   }
