@@ -127,7 +127,7 @@ export function PurchaseRecovery({ ticketId }: { ticketId: string }) {
       </>
     );
   } else if (purchase?.status === "refused" && purchase.settledAt! > openedAt) {
-    // Trying again asks about the same purchase; the button gives it up.
+    // Buying again gives this purchase up first; the button only sets it aside.
     message = (
       <>
         <p>

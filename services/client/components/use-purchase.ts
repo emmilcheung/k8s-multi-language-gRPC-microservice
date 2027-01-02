@@ -41,6 +41,13 @@ export function useStoredPurchase(ticketId: string) {
   return purchase;
 }
 
+/** A press of the buy button, or the answer to what an earlier one asked. */
+interface Press {
+  form: FormData;
+  pressedAt: number;
+  answered?: Question;
+}
+
 /** A question on screen, with the form whose press it held back. */
 interface Asked {
   question: Question;
@@ -78,11 +85,9 @@ export function usePurchase(
   const [state, submit, pending] = useActionState(
     async (
       _previous: PlaceOrderState,
-      press: FormData | { form: FormData; answered: Question }
+      { form, pressedAt, answered }: Press
     ): Promise<PlaceOrderState> => {
       const opener = document.activeElement;
-      const { form, answered } =
-        press instanceof FormData ? { form: press, answered: undefined } : press;
       keepForm.current = false;
       const outcome = await buy(
         ticketId,
@@ -93,6 +98,7 @@ export function usePurchase(
           abandon: (key, buyer) => abandonPurchase(ticketId, kind !== "ga", key, buyer),
           identify: () => purchaseBuyer(ticketId, kind !== "ga"),
           answered,
+          pressedAt,
         },
         form,
         openedAt
@@ -127,7 +133,8 @@ export function usePurchase(
     onBuyAnother: () => {
       const open = close();
       if (!open) return;
-      startTransition(() => submit({ form: open.form, answered: open.question }));
+      const press = { form: open.form, pressedAt: Date.now(), answered: open.question };
+      startTransition(() => submit(press));
     },
   };
   // A refusal learned by checking afterwards shows where an immediate one would.
@@ -136,5 +143,10 @@ export function usePurchase(
       ? purchase.error
       : undefined;
   const shown = useMemo(() => (late ? { error: late } : state), [late, state]);
-  return [shown, submit, pending || purchase?.status === "checking", formRef, dialog] as const;
+  // Timed at the press: one made while another is running waits for its turn.
+  const press = useCallback(
+    (form: FormData) => submit({ form, pressedAt: Date.now() }),
+    [submit]
+  );
+  return [shown, press, pending || purchase?.status === "checking", formRef, dialog] as const;
 }
