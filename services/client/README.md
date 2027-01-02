@@ -42,6 +42,7 @@ Copy `.env.example` to `.env` and fill in values.
 | `REFRESH_COOKIE_PATH` | Fallback path for refresh cookie parsing |
 | `SESSION_REFRESH_SKEW_SECONDS` | Seconds before access-token expiry to trigger refresh |
 | `NEXT_TELEMETRY_DISABLED` | Set to `1` to disable Next.js telemetry |
+| `SUPPORT_CONTACT` | Support contact shown to buyers: an email address or an `https://` URL. Empty by default, which shows none; an invalid value is logged once and treated as empty. Server-side and read at runtime, so a change needs a restart, not a new image. In Helm: `client.env.SUPPORT_CONTACT` |
 
 ## Development
 
