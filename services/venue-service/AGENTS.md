@@ -110,8 +110,18 @@ after the old passes are refused.
 - The revocation is stored in `order_returns` before any seat changes. The first one per order wins.
 - Seats not in `usedSeatIds` go back to `AVAILABLE`, or to `BLOCKED` if the organizer asked to close them while they were sold (`seats.close_requested_for`). Their items get `returned_at` and no longer count toward the buyer limit. The reservation becomes `RELEASED` once every item is returned.
 - Nothing is returned (`outcome` = `kept_unknown` or `kept_mismatch`) if `usedUnknown` is true, `usedQuantity` differs from the number of `usedSeatIds`, or a listed seat is not in the order. Those places stay sold until someone corrects them by hand.
-- A revocation that arrives before the sale is recorded waits (`applied_at` is null). `hold.ReturnRecovery` runs every 30 s, applies it then, and repeats the Redis write of a return until a minute after it.
+- A notice received before a matching sale is stored as pending (`applied_at` is null). `hold.ReturnRecovery` checks every 30 s for a matching sold reservation. A duplicate notice can apply the pending return sooner.
+- With Redis configured, recovery repeats a return's cache write until a successful pass at least one minute after the DB return.
+- Each such pass also records in Redis which reservation gave each seat back (kept 24 h). The finalize "sold" write and the reconciler's seed check that record in the script that writes, so one that was prepared before the return and arrives after it leaves the seat free. A missing seats hash therefore does not hold a return back.
 - An order with no seated reservation here leaves a pending row and changes nothing.
+
+Limits and assumptions:
+
+- **Assumed of order-service:** one order never gets both a refund notice and a cancellation. A refund is recorded only on a `COMPLETE` order, `COMPLETE` is written only after venue-service accepted the finalize, and no cancel path changes a terminal order (`@Version` settles the race between cancel and completion). If a cancellation could follow, then one arriving between an early notice and the sale would release every place, used ones too, for resale.
+- The return holds seat-row locks while it writes Redis. The code sets a 2 s context deadline, but the Redis client as configured does not apply it to a socket read or write, so the client's own timeouts and retries decide how long the locks are held. A 2.7 s write pause held them for 2.8 s.
+- While old and new pods run together: an old pod counts the returned places of a partly returned order in the per-buyer limit; a close of a sold seat served by an old pod is not remembered, so a refund puts the seat back on sale; and an old pod's "sold" write or seed does not check the return record.
+- Open seat maps do not show a returned seat live when Redis is not configured or the publish failed. Reloading does. (Seats freed by a cancelled order are not pushed to open maps either.)
+- A revocation without the CloudEvents `id`, `source`, `time` or `specversion` is still handled when its `type` and `data` are valid. The two order topics do not require them either.
 
 ---
 
@@ -165,6 +175,7 @@ venue:{planId}:seats                     → HASH   seatId → stateByte
 venue:{planId}:hold:{seatId}            → STRING hold metadata (TTL = holdTtlSec)
 venue:{planId}:user-holds:{userId}      → SET    seatIds held by user (TTL)
 venue:{planId}:changes                  → PUBSUB channel for SSE
+venue:{planId}:returned:{reservationId}  → HASH   seatId → stateByte after its return (TTL 24 h)
 ```
 
 This ensures all keys for a plan land on the same Redis Cluster slot.

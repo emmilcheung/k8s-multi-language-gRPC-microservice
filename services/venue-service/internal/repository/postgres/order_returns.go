@@ -14,7 +14,8 @@ import (
 // returnBatch bounds how many orders one recovery pass works on per step.
 const returnBatch = 100
 
-// mirrorTimeout bounds how long the mirror write may keep seats locked.
+// mirrorTimeout is the context deadline of the mirror write, which runs with the
+// seats locked. The Redis client does not apply it to a socket read or write.
 const mirrorTimeout = 2 * time.Second
 
 // ReturnOrderPlaces stores the revocation in its own transaction first, so a
@@ -204,8 +205,7 @@ func placesToReturn(n repository.PassRevocation, sold []string) ([]string, repos
 
 // mirrorReturn copies the current state of the order's returned seats to the
 // mirror while holding their row locks, and records the copy as final once
-// settle has passed: a sale recorded just before the return may still write
-// "sold" to the hot path after the first copy.
+// settle has passed, so that a write that overtook the first copy is corrected.
 func (r *ReservationRepo) mirrorReturn(ctx context.Context, orderID string, settle time.Duration, mirror repository.SeatMirror) error {
 	tx, err := r.pool.Begin(ctx)
 	if err != nil {
@@ -227,12 +227,11 @@ func (r *ReservationRepo) mirrorReturn(ctx context.Context, orderID string, sett
 	}
 	if mirror != nil {
 		rows, err := tx.Query(ctx, `
-			SELECT s.plan_id, s.id, s.status FROM seats s
-			WHERE s.id IN (
-				SELECT i.seat_id FROM seat_reservation_items i
-				JOIN seat_reservations r ON r.id = i.reservation_id
-				WHERE r.order_id = $1 AND i.returned_at IS NOT NULL)
-			ORDER BY s.id FOR UPDATE`, orderID)
+			SELECT s.plan_id, s.id, r.id, s.status FROM seats s
+			JOIN seat_reservation_items i ON i.seat_id = s.id
+			JOIN seat_reservations r ON r.id = i.reservation_id
+			WHERE r.order_id = $1 AND i.returned_at IS NOT NULL
+			ORDER BY s.id FOR UPDATE OF s`, orderID)
 		if err != nil {
 			return err
 		}
@@ -240,7 +239,7 @@ func (r *ReservationRepo) mirrorReturn(ctx context.Context, orderID string, sett
 		for rows.Next() {
 			var planID string
 			var seat repository.ReturnedSeat
-			if err := rows.Scan(&planID, &seat.ID, &seat.Status); err != nil {
+			if err := rows.Scan(&planID, &seat.ID, &seat.ReservationID, &seat.Status); err != nil {
 				rows.Close()
 				return err
 			}

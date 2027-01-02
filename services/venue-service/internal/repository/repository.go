@@ -245,10 +245,12 @@ const (
 	ReturnKeptMismatch ReturnOutcome = "kept_mismatch"
 )
 
-// ReturnedSeat is a returned seat and its status in PostgreSQL now.
+// ReturnedSeat is a returned seat, the reservation it was returned from and its
+// status in PostgreSQL now.
 type ReturnedSeat struct {
-	ID     string
-	Status SeatStatus
+	ID            string
+	ReservationID string
+	Status        SeatStatus
 }
 
 // SeatMirror copies the state of returned seats to the hot path. It runs while

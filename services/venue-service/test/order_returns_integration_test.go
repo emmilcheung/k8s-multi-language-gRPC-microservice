@@ -719,6 +719,17 @@ type redisFault struct {
 	onSold func()
 }
 
+// marksSold reports whether cmd is the script that writes a finalized
+// reservation: its third argument after the keys is the sold state.
+func marksSold(cmd redis.Cmder) bool {
+	args := cmd.Args()
+	if cmd.Name() != "evalsha" && cmd.Name() != "eval" {
+		return false
+	}
+	first := 3 + args[2].(int)
+	return len(args) > first+2 && args[first+2] == "3"
+}
+
 func (f *redisFault) DialHook(next redis.DialHook) redis.DialHook {
 	return func(ctx context.Context, network, addr string) (net.Conn, error) { return next(ctx, network, addr) }
 }
@@ -730,6 +741,11 @@ func (f *redisFault) ProcessHook(next redis.ProcessHook) redis.ProcessHook {
 			cmd.SetErr(err)
 			return err
 		}
+		if f.onSold != nil && marksSold(cmd) {
+			run := f.onSold
+			f.onSold = nil
+			run()
+		}
 		return next(ctx, cmd)
 	}
 }
@@ -738,14 +754,6 @@ func (f *redisFault) ProcessPipelineHook(next redis.ProcessPipelineHook) redis.P
 	return func(ctx context.Context, cmds []redis.Cmder) error {
 		if f.down.Load() {
 			return errors.New("redis is down")
-		}
-		for _, cmd := range cmds {
-			if args := cmd.Args(); f.onSold != nil && cmd.Name() == "hset" && args[len(args)-1] == "3" {
-				run := f.onSold
-				f.onSold = nil
-				run()
-				break
-			}
 		}
 		return next(ctx, cmds)
 	}
@@ -786,7 +794,7 @@ func TestOrderReturnsAndRedis(t *testing.T) {
 		fault.onSold = func() { r.revoked(o) }
 		r.completed(o)
 		require.Equal(t, "RELEASED", r.reservationStatus(o))
-		r.expectPlaces(o, "AVAILABLE/3") // the late write
+		r.expectPlaces(o, "AVAILABLE/0") // the late write changed nothing
 		require.NoError(t, r.repo.FinishOrderReturns(r.ctx, time.Hour, nil))
 		r.expectPlaces(o, "AVAILABLE/0")
 		// Still repeated until it has settled.
